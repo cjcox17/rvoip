@@ -1519,6 +1519,12 @@ pub struct MediaAdapter {
     /// `srtp_required` and `rtcp_mux_required` for that call.
     accept_plain_rtp_offers: bool,
 
+    /// Video policy, from `Config::video`. `None`: every video section is
+    /// declined.
+    video_config: Option<crate::adapters::video::VideoConfig>,
+    /// Per-session video switch and negotiated video sections.
+    video: Arc<crate::adapters::video::VideoRegistry>,
+
     /// AMR discontinuous transmission, from `Config::amr_dtx`. Sender-side
     /// local policy: it is stamped into the media configuration when the
     /// negotiated codec is applied, and media-core turns it into the codec's
@@ -1728,6 +1734,8 @@ impl MediaAdapter {
             ice_tuning: crate::adapters::ice_adapter::IceTuning::default(),
             srtp_required: false,
             accept_plain_rtp_offers: false,
+            video_config: None,
+            video: Arc::new(crate::adapters::video::VideoRegistry::default()),
             amr_dtx: false,
             amr_auto_cmr: false,
             srtp_offered_suites: vec![
@@ -2608,6 +2616,54 @@ impl MediaAdapter {
         self.rtcp_mux_required = required;
     }
 
+    /// Wired from `Config::video`.
+    pub(crate) fn set_video_config(&mut self, config: Option<crate::adapters::video::VideoConfig>) {
+        self.video_config = config;
+    }
+
+    /// Take or decline offered video on one session, overriding
+    /// `VideoConfig::enabled_by_default`. Applies to the next offer the
+    /// session answers.
+    pub(crate) fn set_video_enabled(&self, session_id: &SessionId, enabled: bool) {
+        self.video.set_enabled(session_id, enabled);
+    }
+
+    /// Whether this endpoint's next offers on the session carry a video
+    /// section. `false` takes a live one out.
+    pub(crate) fn set_video_offered(&self, session_id: &SessionId, offered: bool) {
+        self.video.set_offered(session_id, offered);
+        if offered {
+            self.video.set_enabled(session_id, true);
+        }
+    }
+
+    /// The video sections the session's last answer agreed to.
+    pub(crate) fn negotiated_video(
+        &self,
+        session_id: &SessionId,
+    ) -> Vec<crate::adapters::video::NegotiatedVideo> {
+        self.video.negotiated(session_id)
+    }
+
+    /// Open the session's video: delivery of what arrives on its negotiated
+    /// sections, and sending on them.
+    pub(crate) async fn video_stream(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<crate::adapters::video::VideoStream> {
+        let media = self.current_media(session_id).ok_or_else(|| {
+            SessionError::SessionNotFound(format!("No media session for {}", session_id.0))
+        })?;
+        let transport = self
+            .controller
+            .ice_transport(&media.dialog_id)
+            .await
+            .ok_or_else(|| {
+                SessionError::MediaError(format!("No media transport for {}", session_id.0))
+            })?;
+        crate::adapters::video::VideoStream::open(transport, self.video.negotiated(session_id))
+    }
+
     /// Wired from `Config::accept_plain_rtp_offers`.
     pub(crate) fn set_accept_plain_rtp_offers(&mut self, accept: bool) {
         self.accept_plain_rtp_offers = accept;
@@ -2797,6 +2853,42 @@ impl MediaAdapter {
     }
 
     pub(crate) async fn negotiate_sdp_as_uac_lane_owned(
+        &self,
+        session: &mut SessionState,
+        remote_sdp: &str,
+    ) -> SrtpDetailedResult<NegotiatedConfig> {
+        let config = self
+            .negotiate_audio_section_as_uac_lane_owned(session, remote_sdp)
+            .await?;
+        // The video this endpoint offered and the answer took.
+        if self.video_config.is_some() {
+            let mut video = session
+                .local_sdp
+                .as_deref()
+                .map(|offer| crate::adapters::video::answered_video(offer, remote_sdp))
+                .unwrap_or_default();
+            // A section the peer first offered keeps what that offer agreed
+            // (simulcast layers, header extensions) through this endpoint's
+            // own re-offers, which repeat the section unchanged.
+            let previous = self.video.negotiated(&session.session_id);
+            for section in &mut video {
+                if let Some(earlier) = previous.iter().find(|earlier| earlier.mid == section.mid) {
+                    section.rids.clone_from(&earlier.rids);
+                    section.rid_extension_id = earlier.rid_extension_id;
+                    section.mid_extension_id = earlier.mid_extension_id;
+                }
+            }
+            if let Ok(media) = self.lane_owned_media(session) {
+                if let Some(transport) = self.controller.ice_transport(&media.dialog_id).await {
+                    crate::adapters::video::divert(&transport, &video);
+                }
+            }
+            self.video.set_negotiated(&session.session_id, video);
+        }
+        Ok(config)
+    }
+
+    async fn negotiate_audio_section_as_uac_lane_owned(
         &self,
         session: &mut SessionState,
         remote_sdp: &str,
@@ -3239,10 +3331,51 @@ impl MediaAdapter {
         let (answer, config) = self
             .negotiate_audio_section_as_uas_lane_owned(session, remote_sdp)
             .await?;
-        // RFC 3264 §6: one answer section per offered section. Every section
-        // other than the negotiated audio one is declined with port 0.
-        let answer =
-            crate::adapters::sdp_sections::answer_every_offered_section(remote_sdp, &answer);
+        // RFC 3264 §6: one answer section per offered section. A video
+        // section this session may take is bundled on the audio transport;
+        // every other section is declined with port 0.
+        let session_id = session.session_id.clone();
+        let video_config = self
+            .video_config
+            .as_ref()
+            .filter(|config| self.video.enabled(&session_id, Some(config)));
+        let mut video = Vec::new();
+        let answer = match video_config {
+            None => {
+                crate::adapters::sdp_sections::answer_every_offered_section(remote_sdp, &answer)
+            }
+            Some(video_config) => {
+                let audio_mid = crate::adapters::sdp_sections::audio_mid(remote_sdp);
+                crate::adapters::sdp_sections::answer_sections(
+                    remote_sdp,
+                    &answer,
+                    |offer_session, offered, built_audio| {
+                        let context = crate::adapters::video::VideoAnswerContext {
+                            config: video_config,
+                            audio_mid: audio_mid.as_deref()?,
+                            accepted: video.len(),
+                            local_ssrc: rand::random::<u32>() | 1,
+                        };
+                        let (lines, negotiated) = crate::adapters::video::answer_video_section(
+                            &context,
+                            offer_session,
+                            offered,
+                            built_audio,
+                        )?;
+                        video.push(negotiated);
+                        Some(lines)
+                    },
+                )
+            }
+        };
+        // Divert the video payload types before the peer's first packet, so
+        // none of it reaches the audio stream.
+        if let Ok(media) = self.lane_owned_media(session) {
+            if let Some(transport) = self.controller.ice_transport(&media.dialog_id).await {
+                crate::adapters::video::divert(&transport, &video);
+            }
+        }
+        self.video.set_negotiated(&session_id, video);
         Ok((answer, config))
     }
 
@@ -5425,10 +5558,26 @@ impl MediaAdapter {
         let offer = self
             .generate_audio_section_offer_lane_owned(session, direction, offered_codecs)
             .await?;
-        Ok(crate::adapters::sdp_sections::offer_keeps_session_sections(
+        let offer = crate::adapters::sdp_sections::offer_keeps_session_sections(
             stable_local.as_deref(),
             &offer,
-        ))
+        );
+        // This endpoint's own video section, when the application asked for
+        // one on this session (or asked for it to be taken out).
+        Ok(
+            match (
+                self.video_config.as_ref(),
+                self.video.offered(&session.session_id),
+            ) {
+                (Some(config), Some(want)) => crate::adapters::video::offer_video(
+                    &offer,
+                    want,
+                    config,
+                    rand::random::<u32>() | 1,
+                ),
+                _ => offer,
+            },
+        )
     }
 
     async fn generate_audio_section_offer_lane_owned(
@@ -6313,6 +6462,7 @@ impl MediaAdapter {
                 ))
             })?;
         let session_id = handle.session_id();
+        self.video.forget(session_id);
         // The ICE pump must not outlive the media session it steers.
         self.ice.stop(session_id);
         self.discard_pending_srtp_offer_exact(handle);
@@ -6712,6 +6862,8 @@ impl Clone for MediaAdapter {
             ice_tuning: self.ice_tuning,
             srtp_required: self.srtp_required,
             accept_plain_rtp_offers: self.accept_plain_rtp_offers,
+            video_config: self.video_config.clone(),
+            video: Arc::clone(&self.video),
             amr_dtx: self.amr_dtx,
             amr_auto_cmr: self.amr_auto_cmr,
             amr_mode_set: self.amr_mode_set.clone(),

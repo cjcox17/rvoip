@@ -9,6 +9,7 @@ pub(crate) mod sdp_sections;
 pub mod session_api_event;
 pub mod session_event_handler;
 pub mod srtp_negotiator;
+pub mod video;
 
 // Re-export adapters
 pub use dialog_adapter::{strip_record_route_below_self, strip_via_below_top, DialogAdapter};

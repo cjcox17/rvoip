@@ -14,22 +14,22 @@
 //! ever had one section gets its SDP back unchanged.
 
 /// One media section of an SDP body, as text.
-struct Section<'a> {
+pub(super) struct Section<'a> {
     /// The lines of the section, starting with its `m=` line.
-    lines: Vec<&'a str>,
+    pub(super) lines: Vec<&'a str>,
 }
 
 impl<'a> Section<'a> {
-    fn m_line(&self) -> &'a str {
+    pub(super) fn m_line(&self) -> &'a str {
         self.lines[0]
     }
 
     /// `<media> <port> <proto> <fmt>...` split into its fields.
-    fn fields(&self) -> Vec<&'a str> {
+    pub(super) fn fields(&self) -> Vec<&'a str> {
         self.m_line()[2..].split_ascii_whitespace().collect()
     }
 
-    fn media(&self) -> &'a str {
+    pub(super) fn media(&self) -> &'a str {
         self.fields().first().copied().unwrap_or("")
     }
 
@@ -37,14 +37,14 @@ impl<'a> Section<'a> {
         self.media().eq_ignore_ascii_case("audio")
     }
 
-    fn port_is_zero(&self) -> bool {
+    pub(super) fn port_is_zero(&self) -> bool {
         self.fields()
             .get(1)
             .map(|port| port.split('/').next().unwrap_or("") == "0")
             .unwrap_or(false)
     }
 
-    fn mid(&self) -> Option<&'a str> {
+    pub(super) fn mid(&self) -> Option<&'a str> {
         self.lines
             .iter()
             .find_map(|line| line.strip_prefix("a=mid:"))
@@ -74,7 +74,7 @@ impl<'a> Section<'a> {
 }
 
 /// Split an SDP body into its session-level lines and its media sections.
-fn split(sdp: &str) -> (Vec<&str>, Vec<Section<'_>>) {
+pub(super) fn split(sdp: &str) -> (Vec<&str>, Vec<Section<'_>>) {
     let mut session = Vec::new();
     let mut sections: Vec<Section<'_>> = Vec::new();
     for line in sdp.lines() {
@@ -141,13 +141,35 @@ fn negotiated_index(sections: &[Section<'_>]) -> Option<usize> {
     sections.iter().position(Section::is_audio)
 }
 
+/// The `a=mid` of the offer's negotiated (first audio) section.
+pub(super) fn audio_mid(offer: &str) -> Option<String> {
+    let (_, offered) = split(offer);
+    let negotiated = negotiated_index(&offered)?;
+    offered[negotiated].mid().map(str::to_string)
+}
+
 /// Complete `answer`, built for the first audio section of `offer`, with one
 /// declined section for every other section of `offer`, in the offered order.
 ///
 /// Returns `answer` unchanged when the offer has a single section, has no
 /// audio section, or when `answer` is not a single-section SDP.
 pub(crate) fn answer_every_offered_section(offer: &str, answer: &str) -> String {
-    let (_, offered) = split(offer);
+    answer_sections(offer, answer, |_, _, _| None)
+}
+
+/// As [`answer_every_offered_section`], but `accept` may take a section
+/// instead of declining it. It is given the offer's session-level lines, the
+/// offered section and the built audio section, and returns the answer
+/// lines of a section bundled on the audio section's transport (RFC 8843).
+/// Accepted sections are named, with the audio section, in an
+/// `a=group:BUNDLE` line. Nothing is accepted when the audio section itself
+/// was declined or has no `a=mid` to bundle with.
+pub(super) fn answer_sections(
+    offer: &str,
+    answer: &str,
+    mut accept: impl FnMut(&[&str], &Section<'_>, &Section<'_>) -> Option<Vec<String>>,
+) -> String {
+    let (offer_session, offered) = split(offer);
     let (session, mut built) = split(answer);
     if offered.len() < 2 || built.len() != 1 {
         return answer.to_string();
@@ -157,17 +179,33 @@ pub(crate) fn answer_every_offered_section(offer: &str, answer: &str) -> String 
     };
     let built = built.remove(0);
     let connection = section_connection(&session, &built);
+    let audio_mid = offered[negotiated].mid();
+    let may_bundle = audio_mid.is_some() && !built.port_is_zero();
+    let mut bundled = Vec::new();
     let sections = offered
         .iter()
         .enumerate()
         .map(|(index, section)| {
             if index == negotiated {
-                negotiated_lines(&built, section.mid())
-            } else {
-                section.declined(connection)
+                return negotiated_lines(&built, section.mid());
+            }
+            let accepted = (may_bundle && section.mid().is_some())
+                .then(|| accept(&offer_session, section, &built))
+                .flatten();
+            match accepted {
+                Some(lines) => {
+                    bundled.extend(section.mid());
+                    lines
+                }
+                None => section.declined(connection),
             }
         })
         .collect();
+    let mut session: Vec<String> = session.iter().map(|line| (*line).to_string()).collect();
+    if let (Some(audio_mid), false) = (audio_mid, bundled.is_empty()) {
+        session.push(format!("a=group:BUNDLE {audio_mid} {}", bundled.join(" ")));
+    }
+    let session: Vec<&str> = session.iter().map(String::as_str).collect();
     join(&session, sections)
 }
 
@@ -190,6 +228,13 @@ pub(crate) fn offer_keeps_session_sections(previous_local: Option<&str>, offer: 
     };
     let built = built.remove(0);
     let connection = section_connection(&session, &built);
+    // The bundle the session has, kept only while the audio section lives.
+    let (previous_session, _) = split(previous_local);
+    let bundle = previous_session
+        .iter()
+        .copied()
+        .find(|line| line.starts_with("a=group:BUNDLE "))
+        .filter(|_| !built.port_is_zero());
     let sections = previous
         .iter()
         .enumerate()
@@ -202,12 +247,79 @@ pub(crate) fn offer_keeps_session_sections(previous_local: Option<&str>, offer: 
                     .iter()
                     .map(|line| (*line).to_string())
                     .collect()
+            } else if bundle.is_some() {
+                rebundled_lines(section, &built)
             } else {
                 section.declined(connection)
             }
         })
         .collect();
+    let mut session: Vec<&str> = session;
+    session.extend(bundle);
     join(&session, sections)
+}
+
+/// Attribute lines that describe a section's transport. In a bundle they
+/// are the tagged (audio) section's, repeated on every other section.
+const TRANSPORT_ATTRIBUTES: [&str; 7] = [
+    "a=ice-ufrag:",
+    "a=ice-pwd:",
+    "a=ice-options:",
+    "a=candidate:",
+    "a=end-of-candidates",
+    "a=fingerprint:",
+    "a=setup:",
+];
+
+fn is_transport_line(line: &str) -> bool {
+    TRANSPORT_ATTRIBUTES
+        .iter()
+        .any(|attribute| line.starts_with(attribute))
+}
+
+/// The transport lines of the built audio section, for a section bundled
+/// with it.
+pub(super) fn transport_lines(built: &Section<'_>) -> Vec<String> {
+    built
+        .lines
+        .iter()
+        .filter(|line| is_transport_line(line))
+        .map(|line| (*line).to_string())
+        .collect()
+}
+
+/// The audio section's port, as written on its `m=` line.
+pub(super) fn section_port<'a>(section: &Section<'a>) -> &'a str {
+    section.fields().get(1).copied().unwrap_or("9")
+}
+
+/// A section this session bundled earlier, moved onto the transport of the
+/// newly built audio section: its port and transport attributes follow the
+/// audio section's, everything else is kept.
+fn rebundled_lines(section: &Section<'_>, built: &Section<'_>) -> Vec<String> {
+    let fields = section.fields();
+    let mut lines = vec![format!(
+        "m={} {} {}",
+        fields.first().copied().unwrap_or("video"),
+        section_port(built),
+        fields
+            .get(2..)
+            .map(|rest| rest.join(" "))
+            .unwrap_or_default()
+    )];
+    let mut transport = Some(transport_lines(built));
+    for line in &section.lines[1..] {
+        if is_transport_line(line) {
+            continue;
+        }
+        // Attributes follow `c=` and `b=`; the transport goes first of them.
+        if line.starts_with("a=") {
+            lines.extend(transport.take().into_iter().flatten());
+        }
+        lines.push((*line).to_string());
+    }
+    lines.extend(transport.take().into_iter().flatten());
+    lines
 }
 
 #[cfg(test)]

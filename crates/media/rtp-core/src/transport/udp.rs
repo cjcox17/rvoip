@@ -3691,7 +3691,9 @@ mod tests {
             buffer_config: Default::default(),
         };
         let sender = UdpRtpTransport::new(config("extra-sender")).await.unwrap();
-        let receiver = UdpRtpTransport::new(config("extra-receiver")).await.unwrap();
+        let receiver = UdpRtpTransport::new(config("extra-receiver"))
+            .await
+            .unwrap();
         let (send, recv) = make_srtp_ctx_pair();
         let (unused_send, unused_recv) = make_srtp_ctx_pair();
         sender.set_srtp_contexts(send, unused_recv).await.unwrap();
@@ -3707,7 +3709,9 @@ mod tests {
         let mut video_header = RtpHeader::new(96, 7, 90_000, 0x0bad_cafe);
         video_header.marker = true;
         let mut extensions = crate::packet::extension::RtpHeaderExtensions::new_one_byte();
-        extensions.add_extension(4, Bytes::from_static(b"q")).unwrap();
+        extensions
+            .add_extension(4, Bytes::from_static(b"q"))
+            .unwrap();
         video_header.extension = true;
         video_header.extensions = Some(extensions);
         let video = RtpPacket::new(video_header, Bytes::from_static(b"vp8 payload"));
@@ -3759,7 +3763,10 @@ mod tests {
         let mut again = RtpHeader::new(96, 8, 93_000, 0x0bad_cafe);
         again.marker = false;
         sender
-            .send_rtp(&RtpPacket::new(again, Bytes::from_static(b"x")), receiver_addr)
+            .send_rtp(
+                &RtpPacket::new(again, Bytes::from_static(b"x")),
+                receiver_addr,
+            )
             .await
             .unwrap();
         let event = tokio::time::timeout(Duration::from_secs(2), async {

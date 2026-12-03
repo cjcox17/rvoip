@@ -535,6 +535,7 @@ pub use profiled_adapter::{
     SipProfiledAdapterError, MAX_INSTALLED_SIP_EGRESS_PROFILES,
 };
 
+pub use adapters::video::{NegotiatedVideo, VideoConfig, VideoEvent, VideoFeedback, VideoStream};
 pub use api::callback_peer::{
     CallHandler, CallHandlerDecision, CallbackPeer, CallbackPeerBuilder, CallbackPeerControl,
     ClosureHandler, EndReason, ShutdownHandle,
