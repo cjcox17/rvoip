@@ -3236,6 +3236,23 @@ impl MediaAdapter {
         session: &mut SessionState,
         remote_sdp: &str,
     ) -> SrtpDetailedResult<(String, NegotiatedConfig)> {
+        let (answer, config) = self
+            .negotiate_audio_section_as_uas_lane_owned(session, remote_sdp)
+            .await?;
+        // RFC 3264 §6: one answer section per offered section. Every section
+        // other than the negotiated audio one is declined with port 0.
+        let answer =
+            crate::adapters::sdp_sections::answer_every_offered_section(remote_sdp, &answer);
+        Ok((answer, config))
+    }
+
+    /// Negotiate the offer's first audio section and build the answer for
+    /// that section alone.
+    async fn negotiate_audio_section_as_uas_lane_owned(
+        &self,
+        session: &mut SessionState,
+        remote_sdp: &str,
+    ) -> SrtpDetailedResult<(String, NegotiatedConfig)> {
         let session_id = session.session_id.clone();
         let negotiation_key = Self::media_negotiation_key(session)?;
         let stable_local_direction = session.local_media_direction;
@@ -5397,6 +5414,24 @@ impl MediaAdapter {
     }
 
     async fn generate_local_sdp_offer_lane_owned_with_formats(
+        &self,
+        session: &mut SessionState,
+        direction: crate::types::MediaDirection,
+        offered_codecs: Option<&[u8]>,
+    ) -> Result<String> {
+        // RFC 3264 §8: a re-offer keeps every section the session has. The
+        // ones this endpoint declined stay in place with port 0.
+        let stable_local = session.local_sdp.clone();
+        let offer = self
+            .generate_audio_section_offer_lane_owned(session, direction, offered_codecs)
+            .await?;
+        Ok(crate::adapters::sdp_sections::offer_keeps_session_sections(
+            stable_local.as_deref(),
+            &offer,
+        ))
+    }
+
+    async fn generate_audio_section_offer_lane_owned(
         &self,
         session: &mut SessionState,
         direction: crate::types::MediaDirection,
@@ -9565,6 +9600,69 @@ a=fmtp:101 0-15\r\n";
         assert!(!answer.contains("a=rtpmap:0 "));
         assert_eq!(config.codec, "PCMA");
         assert_eq!(config.payload_type, 8);
+    }
+
+    /// RFC 3264 §6 and §8: an offered section the adapter does not negotiate
+    /// is answered with port 0 in its offered place, and the adapter's own
+    /// later offer keeps it there.
+    #[tokio::test]
+    async fn an_offered_video_section_is_declined_and_kept_in_later_offers() {
+        use crate::session_store::SessionStore;
+        use crate::state_table::types::Role;
+        use rvoip_media_core::relay::controller::MediaSessionController;
+        use std::net::Ipv4Addr;
+
+        let mut adapter = MediaAdapter::new(
+            Arc::new(MediaSessionController::new()),
+            Arc::new(SessionStore::new()),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            16_000,
+            16_100,
+        );
+        adapter.set_media_mode(MediaMode::SignalingOnly { sdp_rtp_port: 9 });
+        adapter.set_offered_codecs(vec![0, 8, 101]);
+        let mut session = SessionState::new(SessionId("audio-and-video".into()), Role::UAS);
+        let offer = "v=0\r\no=- 1 0 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+m=video 18002 RTP/AVP 96\r\na=mid:cam\r\na=rtpmap:96 VP8/90000\r\n\
+m=audio 18000 RTP/AVP 0 101\r\na=mid:mic\r\na=rtpmap:0 PCMU/8000\r\n\
+a=rtpmap:101 telephone-event/8000\r\n";
+
+        let (answer, config) = adapter
+            .negotiate_sdp_as_uas_lane_owned(&mut session, offer)
+            .await
+            .unwrap();
+        let m_lines = |sdp: &str| -> Vec<String> {
+            sdp.lines()
+                .filter(|line| line.starts_with("m="))
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(
+            m_lines(&answer),
+            vec!["m=video 0 RTP/AVP 96", "m=audio 9 RTP/AVP 0 101"],
+            "{answer}"
+        );
+        assert!(answer.contains("m=video 0 RTP/AVP 96\r\na=mid:cam\r\n"));
+        assert!(answer.contains("m=audio 9 RTP/AVP 0 101\r\na=mid:mic\r\n"));
+        assert_eq!(config.codec, "PCMU");
+        adapter
+            .validate_local_sdp_offer(&answer)
+            .expect("the completed SDP is a usable audio description");
+
+        session.local_sdp = Some(answer);
+        let hold = adapter
+            .generate_local_sdp_offer_lane_owned(
+                &mut session,
+                crate::types::MediaDirection::SendOnly,
+            )
+            .await
+            .unwrap();
+        let lines = m_lines(&hold);
+        assert_eq!(lines.len(), 2, "{hold}");
+        assert_eq!(lines[0], "m=video 0 RTP/AVP 96");
+        assert!(lines[1].starts_with("m=audio 9 RTP/AVP "), "{hold}");
+        assert!(hold.contains("a=mid:cam\r\n") && hold.contains("a=mid:mic\r\n"));
+        assert!(hold.contains("a=sendonly\r\n"), "{hold}");
     }
 
     #[tokio::test]
