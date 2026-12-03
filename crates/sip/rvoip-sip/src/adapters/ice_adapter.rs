@@ -600,7 +600,18 @@ pub(crate) fn extract_remote_ice(sdp: &SdpSession) -> Option<RemoteIce> {
     };
 
     scan(&sdp.generic_attributes);
-    for media in &sdp.media_descriptions {
+    // This endpoint negotiates the first audio section only. The ICE
+    // attributes of a section it declines (a video section with its own
+    // candidates and port, or one already at port 0) say nothing about the
+    // transport of the one it takes.
+    let negotiated = sdp
+        .media_descriptions
+        .iter()
+        .position(|media| media.media.eq_ignore_ascii_case("audio"));
+    for (index, media) in sdp.media_descriptions.iter().enumerate() {
+        if negotiated.is_some_and(|negotiated| negotiated != index) {
+            continue;
+        }
         scan(&media.generic_attributes);
         if default_addr.is_none() {
             let connection = media
@@ -1073,6 +1084,28 @@ mod tests {
         ));
         let remote = extract_remote_ice(&sdp).expect("ice present");
         assert!(remote.mismatch);
+    }
+
+    #[test]
+    fn only_the_audio_section_is_read_when_other_sections_are_offered() {
+        // A video section with its own candidate and port, and one already
+        // declined, sit around the audio section. Neither changes the
+        // candidates, the credentials or the default-address check.
+        let sdp = parse(
+            "v=0\r\no=- 1 2 IN IP4 198.51.100.7\r\ns=-\r\nc=IN IP4 198.51.100.7\r\nt=0 0\r\n\
+             m=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+             m=audio 5004 UDP/TLS/RTP/SAVPF 0\r\n\
+             a=ice-ufrag:8hhY\r\na=ice-pwd:asd88fgpdd777uzjYhagZg1x\r\n\
+             a=candidate:1 1 UDP 2130706431 198.51.100.7 5004 typ host\r\n\
+             m=video 5006 UDP/TLS/RTP/SAVPF 96\r\n\
+             a=ice-ufrag:vvvv\r\na=ice-pwd:vvvvvvvvvvvvvvvvvvvvvvvv\r\n\
+             a=candidate:1 1 UDP 2130706431 198.51.100.7 5006 typ host\r\n",
+        );
+        let remote = extract_remote_ice(&sdp).expect("ice present");
+        assert_eq!(remote.credentials.ufrag, "8hhY");
+        assert_eq!(remote.candidates.len(), 1);
+        assert_eq!(remote.candidates[0].addr.port(), 5004);
+        assert!(!remote.mismatch);
     }
 
     #[test]
