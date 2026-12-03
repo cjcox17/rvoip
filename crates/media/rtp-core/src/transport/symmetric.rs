@@ -160,6 +160,11 @@ impl SymmetricRtpLearner {
         }
     }
 
+    /// The source the stream is latched to, if any.
+    pub(crate) fn latched_address(&self) -> Option<SocketAddr> {
+        self.latched.map(|latched| latched.address)
+    }
+
     pub(crate) fn reset(&mut self) {
         self.latched = None;
         self.candidate = None;

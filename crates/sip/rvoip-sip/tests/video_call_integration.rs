@@ -19,6 +19,7 @@ use rvoip_sip::api::events::Event;
 use rvoip_sip::api::stream_peer::EventReceiver;
 use rvoip_sip::api::unified::{Config, SrtpKeyingMode, UnifiedCoordinator};
 use rvoip_sip::types::MediaDirection;
+use rvoip_sip::AudioFrame;
 use rvoip_sip::{NegotiatedVideo, SessionId, VideoConfig, VideoEvent, VideoFeedback, VideoStream};
 
 fn reserve_loopback_port() -> u16 {
@@ -181,12 +182,57 @@ fn video_packet(
     RtpPacket::new(header, Bytes::copy_from_slice(payload))
 }
 
+/// Audio sent by `from` is heard by `to`: a full-scale tone arrives as
+/// decoded frames that are not silence.
+async fn assert_audio_flows(
+    from: &Arc<UnifiedCoordinator>,
+    from_session: &SessionId,
+    to: &Arc<UnifiedCoordinator>,
+    to_session: &SessionId,
+    when: &str,
+) {
+    let mut heard = to
+        .subscribe_to_audio(to_session)
+        .await
+        .expect("audio subscription");
+    let sender = {
+        let from = Arc::clone(from);
+        let session = from_session.clone();
+        tokio::spawn(async move {
+            for frame in 0..150_u32 {
+                let samples = (0..160)
+                    .map(|sample| if sample / 4 % 2 == 0 { 20_000 } else { -20_000 })
+                    .collect();
+                let _ = from
+                    .send_audio(&session, AudioFrame::new(samples, 8_000, 1, frame * 160))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    let loud = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let frame = heard.receiver.recv().await.expect("audio ended");
+            if frame
+                .samples
+                .iter()
+                .any(|sample| sample.unsigned_abs() > 5_000)
+            {
+                return;
+            }
+        }
+    })
+    .await;
+    sender.abort();
+    assert!(loud.is_ok(), "no audio {when}");
+}
+
 async fn next_rtp(stream: &mut VideoStream) -> RtpPacket {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match stream.recv().await.expect("video stream ended") {
                 VideoEvent::Rtp(packet) => return packet,
-                VideoEvent::Feedback(_) => {}
+                VideoEvent::Feedback(_) | VideoEvent::Lagged(_) => {}
             }
         }
     })
@@ -202,7 +248,7 @@ async fn next_feedback(stream: &mut VideoStream) -> VideoFeedback {
                     VideoFeedback::Other => {}
                     feedback => return feedback,
                 },
-                VideoEvent::Rtp(_) => {}
+                VideoEvent::Rtp(_) | VideoEvent::Lagged(_) => {}
             }
         }
     })
@@ -219,6 +265,14 @@ async fn end(call: Call) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn video_is_added_flows_both_ways_with_keyframe_requests_and_is_removed() {
     let call = secure_audio_call(video_policy()).await;
+    assert_audio_flows(
+        &call.alice,
+        &call.alice_session,
+        &call.bob,
+        &call.bob_session,
+        "before video",
+    )
+    .await;
     assert!(call.alice.negotiated_video(&call.alice_session).is_empty());
     assert!(call.bob.negotiated_video(&call.bob_session).is_empty());
     assert!(
@@ -312,6 +366,51 @@ async fn video_is_added_flows_both_ways_with_keyframe_requests_and_is_removed() 
     assert_eq!(from_bob.header.ssrc, bob_ssrc);
     assert_eq!(&from_bob.payload[..], b"bob frame");
 
+    // Simulcast shape: a second SSRC on the section, each packet naming its
+    // layer in a header extension, reaches the consumer as sent.
+    for (ssrc, rid, sequence) in [(alice_ssrc, "q", 13_u16), (alice_ssrc ^ 0x5555, "f", 700)] {
+        let mut layer = video_packet(&alice_video, sequence, true, rid.as_bytes());
+        layer.header.ssrc = ssrc;
+        let mut extensions = rvoip_rtp_core::packet::extension::RtpHeaderExtensions::new_one_byte();
+        extensions
+            .add_extension(10, Bytes::copy_from_slice(rid.as_bytes()))
+            .unwrap();
+        layer.header.extension = true;
+        layer.header.extensions = Some(extensions);
+        alice_stream
+            .send_rtp(&layer)
+            .await
+            .expect("alice sends a layer");
+        let got = next_rtp(&mut bob_stream).await;
+        assert_eq!(got.header.ssrc, ssrc);
+        assert_eq!(got.header.sequence_number, sequence);
+        let named = got
+            .header
+            .extensions
+            .as_ref()
+            .and_then(|extensions| extensions.get_extension(10))
+            .expect("the layer's header extension");
+        assert_eq!(&named.data[..], rid.as_bytes());
+    }
+
+    // Audio is untouched by the video beside it, in both directions.
+    assert_audio_flows(
+        &call.alice,
+        &call.alice_session,
+        &call.bob,
+        &call.bob_session,
+        "from alice during video",
+    )
+    .await;
+    assert_audio_flows(
+        &call.bob,
+        &call.bob_session,
+        &call.alice,
+        &call.alice_session,
+        "from bob during video",
+    )
+    .await;
+
     // bob asks alice for a keyframe and caps her bitrate.
     bob_stream
         .send_rtcp(&VideoFeedback::pli(bob_ssrc, alice_ssrc))
@@ -344,6 +443,14 @@ async fn video_is_added_flows_both_ways_with_keyframe_requests_and_is_removed() 
     negotiated(&call.alice, &call.alice_session, 0).await;
     negotiated(&call.bob, &call.bob_session, 0).await;
     assert!(call.bob.video_stream(&call.bob_session).await.is_err());
+    assert_audio_flows(
+        &call.alice,
+        &call.alice_session,
+        &call.bob,
+        &call.bob_session,
+        "after video was removed",
+    )
+    .await;
     end(call).await;
 }
 
@@ -364,5 +471,66 @@ async fn a_peer_without_video_declines_it_and_the_call_stays_audio() {
         .renegotiate_video(&call.alice_session, false)
         .await
         .expect("the call survives a declined video offer");
+    end(call).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_peer_removes_video_and_a_re_added_section_keeps_its_ssrcs() {
+    let call = secure_audio_call(video_policy()).await;
+    call.alice
+        .renegotiate_video(&call.alice_session, true)
+        .await
+        .expect("alice offers video");
+    let alice_first = negotiated(&call.alice, &call.alice_session, 1)
+        .await
+        .remove(0);
+    let bob_first = negotiated(&call.bob, &call.bob_session, 1).await.remove(0);
+
+    // bob, who did not add it, takes the video out.
+    call.bob
+        .renegotiate_video(&call.bob_session, false)
+        .await
+        .expect("bob removes video");
+    negotiated(&call.bob, &call.bob_session, 0).await;
+    negotiated(&call.alice, &call.alice_session, 0).await;
+    assert!(call.alice.video_stream(&call.alice_session).await.is_err());
+    assert_audio_flows(
+        &call.bob,
+        &call.bob_session,
+        &call.alice,
+        &call.alice_session,
+        "after the peer removed video",
+    )
+    .await;
+
+    // bob adds it back: the declined slot is reused under the same name.
+    call.bob
+        .renegotiate_video(&call.bob_session, true)
+        .await
+        .expect("bob offers video again");
+    let bob_again = negotiated(&call.bob, &call.bob_session, 1).await.remove(0);
+    let alice_again = negotiated(&call.alice, &call.alice_session, 1)
+        .await
+        .remove(0);
+    assert_eq!(bob_again.mid, bob_first.mid);
+    assert_eq!(alice_again.mid, alice_first.mid);
+
+    // A hold and resume from alice re-offers and re-answers the section;
+    // nobody's SSRC changes, so no receiver has to start over.
+    call.alice.hold(&call.alice_session).await.expect("hold");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    call.alice
+        .resume(&call.alice_session)
+        .await
+        .expect("resume");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let alice_held = negotiated(&call.alice, &call.alice_session, 1)
+        .await
+        .remove(0);
+    let bob_held = negotiated(&call.bob, &call.bob_session, 1).await.remove(0);
+    assert_eq!(alice_held.local_ssrc, alice_again.local_ssrc);
+    assert_eq!(bob_held.local_ssrc, bob_again.local_ssrc);
+    assert_eq!(alice_held.remote_ssrcs, alice_again.remote_ssrcs);
+    assert_eq!(bob_held.remote_ssrcs, bob_again.remote_ssrcs);
     end(call).await;
 }

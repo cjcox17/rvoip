@@ -2661,7 +2661,11 @@ impl MediaAdapter {
             .ok_or_else(|| {
                 SessionError::MediaError(format!("No media transport for {}", session_id.0))
             })?;
-        crate::adapters::video::VideoStream::open(transport, self.video.negotiated(session_id))
+        crate::adapters::video::VideoStream::open(
+            transport,
+            self.video.negotiated(session_id),
+            &self.video.diverted_payload_types(session_id),
+        )
     }
 
     /// Wired from `Config::accept_plain_rtp_offers`.
@@ -2878,12 +2882,8 @@ impl MediaAdapter {
                     section.mid_extension_id = earlier.mid_extension_id;
                 }
             }
-            if let Ok(media) = self.lane_owned_media(session) {
-                if let Some(transport) = self.controller.ice_transport(&media.dialog_id).await {
-                    crate::adapters::video::divert(&transport, &video);
-                }
-            }
-            self.video.set_negotiated(&session.session_id, video);
+            self.video.stage(&session.session_id, video);
+            self.divert_video_payload_types(session).await;
         }
         Ok(config)
     }
@@ -3340,6 +3340,8 @@ impl MediaAdapter {
             .as_ref()
             .filter(|config| self.video.enabled(&session_id, Some(config)));
         let mut video = Vec::new();
+        let previous = self.video.negotiated(&session_id);
+        let offered_audio = crate::adapters::video::audio_payload_types(remote_sdp);
         let answer = match video_config {
             None => {
                 crate::adapters::sdp_sections::answer_every_offered_section(remote_sdp, &answer)
@@ -3354,7 +3356,9 @@ impl MediaAdapter {
                             config: video_config,
                             audio_mid: audio_mid.as_deref()?,
                             accepted: video.len(),
-                            local_ssrc: rand::random::<u32>() | 1,
+                            offered_audio: &offered_audio,
+                            previous: &previous,
+                            fresh_ssrc: rand::random::<u32>() | 1,
                         };
                         let (lines, negotiated) = crate::adapters::video::answer_video_section(
                             &context,
@@ -3368,14 +3372,12 @@ impl MediaAdapter {
                 )
             }
         };
-        // Divert the video payload types before the peer's first packet, so
-        // none of it reaches the audio stream.
-        if let Ok(media) = self.lane_owned_media(session) {
-            if let Some(transport) = self.controller.ice_transport(&media.dialog_id).await {
-                crate::adapters::video::divert(&transport, &video);
-            }
+        // The negotiation is only staged here: the video becomes the
+        // session's when it commits, and is dropped when it is discarded.
+        if self.video_config.is_some() {
+            self.video.stage(&session_id, video);
+            self.divert_video_payload_types(session).await;
         }
-        self.video.set_negotiated(&session_id, video);
         Ok((answer, config))
     }
 
@@ -3926,6 +3928,7 @@ impl MediaAdapter {
 
     /// Drop every pre-commit media artifact for an offer/answer exchange.
     pub(crate) fn discard_staged_media_negotiation_for_session(&self, session: &SessionState) {
+        self.video.discard_staged(&session.session_id);
         if let Ok(key) = Self::media_negotiation_key(session) {
             self.staged_media_negotiations.remove(&key);
             self.negotiated_srtp.remove(&key);
@@ -3935,6 +3938,7 @@ impl MediaAdapter {
     }
 
     fn discard_staged_media_negotiation_exact(&self, handle: &SessionRegistryHandle) {
+        self.video.discard_staged(handle.session_id());
         let key = Self::exact_media_negotiation_key(handle);
         self.staged_media_negotiations.remove(&key);
         self.negotiated_srtp.remove(&key);
@@ -4400,6 +4404,25 @@ impl MediaAdapter {
         session: &mut SessionState,
         prepared: PreparedMediaNegotiation,
     ) -> Result<()> {
+        let session_id = session.session_id.clone();
+        let finalized = self
+            .finalize_prepared_audio_negotiation_lane_owned(session, prepared)
+            .await;
+        // The staged video follows the negotiation it was staged with.
+        match &finalized {
+            Ok(()) => {
+                self.video.commit_staged(&session_id);
+            }
+            Err(_) => self.video.discard_staged(&session_id),
+        }
+        finalized
+    }
+
+    async fn finalize_prepared_audio_negotiation_lane_owned(
+        &self,
+        session: &mut SessionState,
+        prepared: PreparedMediaNegotiation,
+    ) -> Result<()> {
         let mut prepared = prepared;
         if prepared.session_id != session.session_id {
             return Err(SessionError::InvalidTransition(
@@ -4630,13 +4653,23 @@ impl MediaAdapter {
     ) -> Result<()> {
         #[cfg(test)]
         if self.fail_staged_media_commit.swap(false, Ordering::AcqRel) {
+            self.video.discard_staged(&session.session_id);
             return Err(SessionError::MediaError(
                 "injected staged media commit failure".to_string(),
             ));
         }
-        let prepared = self
+        let prepared = match self
             .prepare_staged_media_negotiation_lane_owned(session)
-            .await?;
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // A negotiation that cannot be prepared never commits: its
+                // staged video goes with it.
+                self.video.discard_staged(&session.session_id);
+                return Err(error);
+            }
+        };
         self.finalize_prepared_media_negotiation_lane_owned(session, prepared)
             .await
     }
@@ -5564,20 +5597,40 @@ impl MediaAdapter {
         );
         // This endpoint's own video section, when the application asked for
         // one on this session (or asked for it to be taken out).
-        Ok(
-            match (
-                self.video_config.as_ref(),
-                self.video.offered(&session.session_id),
-            ) {
-                (Some(config), Some(want)) => crate::adapters::video::offer_video(
-                    &offer,
-                    want,
-                    config,
-                    rand::random::<u32>() | 1,
-                ),
-                _ => offer,
-            },
-        )
+        let offer = match (
+            self.video_config.as_ref(),
+            self.video.offered(&session.session_id),
+        ) {
+            (Some(config), Some(want)) => {
+                crate::adapters::video::offer_video(&offer, want, config, rand::random::<u32>() | 1)
+            }
+            _ => offer,
+        };
+        // A payload type this endpoint offers for video is kept away from
+        // the audio stream from now on, whatever the answer says.
+        if self.video_config.is_some() {
+            let offered = crate::adapters::video::video_payload_types(&offer);
+            if !offered.is_empty() {
+                self.video.note_payload_types(&session.session_id, offered);
+                self.divert_video_payload_types(session).await;
+            }
+        }
+        Ok(offer)
+    }
+
+    /// Keep every payload type the session used for video away from its
+    /// audio stream. Packets of a section that is not (or no longer)
+    /// negotiated are dropped by the video stream.
+    async fn divert_video_payload_types(&self, session: &SessionState) {
+        let payload_types = self.video.diverted_payload_types(&session.session_id);
+        if payload_types.is_empty() {
+            return;
+        }
+        if let Ok(media) = self.lane_owned_media(session) {
+            if let Some(transport) = self.controller.ice_transport(&media.dialog_id).await {
+                crate::adapters::video::divert(&transport, &payload_types);
+            }
+        }
     }
 
     async fn generate_audio_section_offer_lane_owned(
@@ -9752,6 +9805,82 @@ a=fmtp:101 0-15\r\n";
         assert!(!answer.contains("a=rtpmap:0 "));
         assert_eq!(config.codec, "PCMA");
         assert_eq!(config.payload_type, 8);
+    }
+
+    /// Video follows the negotiation it was staged with: a negotiation that
+    /// fails to commit, or is discarded, leaves the session's video as it
+    /// was; one that commits replaces it.
+    #[tokio::test]
+    async fn video_is_rolled_back_with_a_negotiation_that_does_not_commit() {
+        use crate::adapters::video::{NegotiatedVideo, VideoConfig};
+        use crate::session_store::SessionStore;
+        use crate::state_table::types::Role;
+        use rvoip_media_core::relay::controller::MediaSessionController;
+        use std::net::Ipv4Addr;
+
+        let mut adapter = MediaAdapter::new(
+            Arc::new(MediaSessionController::new()),
+            Arc::new(SessionStore::new()),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            16_000,
+            16_100,
+        );
+        adapter.set_media_mode(MediaMode::SignalingOnly { sdp_rtp_port: 9 });
+        adapter.set_offered_codecs(vec![0, 8, 101]);
+        adapter.set_video_config(Some(VideoConfig {
+            enabled_by_default: true,
+            ..VideoConfig::default()
+        }));
+        let mut session = SessionState::new(SessionId("video-rollback".into()), Role::UAS);
+        // The session has video from an earlier, committed negotiation.
+        let established = vec![NegotiatedVideo {
+            mid: "cam".to_string(),
+            payload_type: 96,
+            direction: crate::types::MediaDirection::SendRecv,
+            rids: Vec::new(),
+            rid_extension_id: None,
+            mid_extension_id: None,
+            local_ssrc: Some(7),
+            remote_ssrcs: vec![8],
+        }];
+        adapter
+            .video
+            .stage(&session.session_id, established.clone());
+        adapter.video.commit_staged(&session.session_id);
+
+        // A re-offer without usable video (plain RTP here) stages "no
+        // video". Until it commits, the session still has its video.
+        let reoffer = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+m=audio 18000 RTP/AVP 0 101\r\na=mid:mic\r\na=rtpmap:0 PCMU/8000\r\n\
+a=rtpmap:101 telephone-event/8000\r\n\
+m=video 0 RTP/AVP 96\r\na=mid:cam\r\n";
+        adapter
+            .negotiate_sdp_as_uas_lane_owned(&mut session, reoffer)
+            .await
+            .unwrap();
+        assert_eq!(adapter.negotiated_video(&session.session_id), established);
+
+        // The re-INVITE fails: discarded, nothing changes.
+        adapter.discard_staged_media_negotiation_for_session(&session);
+        assert_eq!(adapter.negotiated_video(&session.session_id), established);
+
+        // The same re-offer again, and this time its commit fails.
+        adapter
+            .negotiate_sdp_as_uas_lane_owned(&mut session, reoffer)
+            .await
+            .unwrap();
+        adapter.fail_next_staged_media_commit_for_test();
+        adapter
+            .commit_staged_media_negotiation_lane_owned(&mut session)
+            .await
+            .expect_err("injected commit failure");
+        assert_eq!(adapter.negotiated_video(&session.session_id), established);
+
+        // The removed section's payload type stays away from audio.
+        assert_eq!(
+            adapter.video.diverted_payload_types(&session.session_id),
+            vec![96]
+        );
     }
 
     /// RFC 3264 §6 and §8: an offered section the adapter does not negotiate
