@@ -163,7 +163,7 @@ pub use symmetric::{SymmetricRtpDiagnostics, SymmetricRtpPolicy};
 pub use tcp::TcpRtpTransport;
 pub use udp::{
     set_diagnostics as set_udp_diagnostics, SrtpContextRollback, TransportReceiveDiagnostics,
-    UdpRtpTransport,
+    ExtraMediaPacket, UdpRtpTransport,
 };
 pub use validation::{PlatformSocketStrategy, PlatformType, RtpSocketValidator};
 
