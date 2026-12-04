@@ -1,0 +1,1506 @@
+//! Video sections on a SIP session.
+//!
+//! The media adapter negotiates and runs one audio stream. A video section
+//! is carried beside it without a second transport: it is bundled on the
+//! audio section's ICE and DTLS-SRTP association (RFC 8843), its packets are
+//! told apart by payload type, and the application moves them itself. This
+//! endpoint never decodes or encodes video. It:
+//!
+//! - answers an offered VP8 section that is bundled with the audio section
+//!   (anything else is declined with port 0, see `sdp_sections`);
+//! - hands the application every RTP packet of an accepted section, whole,
+//!   and every RTCP feedback packet ([`VideoStream::recv`]);
+//! - sends the RTP and RTCP the application gives it through the leg's SRTP
+//!   context ([`VideoStream::send_rtp`], [`VideoStream::send_rtcp`]).
+//!
+//! Only DTLS-SRTP legs carry video. Simulcast offered with `a=rid` /
+//! `a=simulcast` (RFC 8853) is accepted for receiving: the layers arrive as
+//! separate SSRCs whose `rid` header extension names the layer.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use bytes::{BufMut, Bytes, BytesMut};
+use dashmap::DashMap;
+use rvoip_rtp_core::packet::RtpPacket;
+use rvoip_rtp_core::traits::RtpEvent;
+use rvoip_rtp_core::transport::{ExtraMediaPacket, RtpTransport, UdpRtpTransport};
+use tokio::sync::broadcast;
+
+use super::sdp_sections::{section_port, transport_lines, Section};
+use crate::errors::{Result, SessionError};
+use crate::state_table::types::SessionId;
+use crate::types::MediaDirection;
+
+/// The one video codec this endpoint takes.
+pub const VIDEO_CODEC: &str = "VP8";
+const VIDEO_CLOCK_RATE: u32 = 90_000;
+const MID_EXTENSION: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
+const RID_EXTENSION: &str = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
+/// RTCP feedback this endpoint agrees to when it is offered.
+const FEEDBACK: [&str; 4] = ["nack", "nack pli", "ccm fir", "goog-remb"];
+
+/// Video policy of an endpoint, from [`Config::video`](crate::api::unified::Config::video).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoConfig {
+    /// Whether a session takes offered video unless told otherwise with
+    /// [`UnifiedCoordinator::set_video_enabled`](crate::api::unified::UnifiedCoordinator::set_video_enabled).
+    pub enabled_by_default: bool,
+    /// Most video sections accepted on one session. The rest are declined.
+    pub max_sections: usize,
+    /// `b=TIAS` written on an accepted section (bits per second), the most
+    /// the peer should send on it.
+    pub max_bitrate_bps: Option<u32>,
+}
+
+impl Default for VideoConfig {
+    fn default() -> Self {
+        Self {
+            enabled_by_default: false,
+            max_sections: 1,
+            max_bitrate_bps: None,
+        }
+    }
+}
+
+/// One video section a session agreed to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegotiatedVideo {
+    /// The section's `a=mid`.
+    pub mid: String,
+    /// VP8's payload type on this leg.
+    pub payload_type: u8,
+    /// This endpoint's direction on the section.
+    pub direction: MediaDirection,
+    /// Simulcast layers the peer sends, by `rid`, in the offered order.
+    /// Empty when the peer sends one unnamed stream.
+    pub rids: Vec<String>,
+    /// Header extension id that carries the `rid`, when agreed.
+    pub rid_extension_id: Option<u8>,
+    /// Header extension id that carries the `mid`, when agreed.
+    pub mid_extension_id: Option<u8>,
+    /// The SSRC this endpoint announced for what it sends on the section.
+    /// `None` on a section it only receives on.
+    pub local_ssrc: Option<u32>,
+    /// SSRCs the peer announced for the section (`a=ssrc`), possibly none.
+    pub remote_ssrcs: Vec<u32>,
+}
+
+/// Per-session video state of a media adapter.
+///
+/// A `SessionId` can be used again by a new session generation while a
+/// late cleanup, or a stale negotiation, of the old one is still to run. So
+/// everything a negotiation produces belongs to the generation that
+/// produced it (`K`, the adapter's negotiation key): staged video,
+/// committed video and diverted payload types are all keyed by it, and
+/// discarding or cleaning up one generation cannot touch another's. Reads
+/// name the generation too: the registry does not know which generation of
+/// a `SessionId` is the current one, only the session store does, so a
+/// caller without a key resolves the session's lifecycle handle first.
+pub(crate) struct VideoRegistry<K> {
+    enabled: DashMap<SessionId, bool>,
+    /// Whether this endpoint's own offers carry a video section.
+    offered: DashMap<SessionId, bool>,
+    /// Committed video.
+    negotiated: DashMap<K, Vec<NegotiatedVideo>>,
+    /// Video of a negotiation that is staged and not yet committed.
+    staged: DashMap<K, Vec<NegotiatedVideo>>,
+    /// Every payload type the generation ever offered or agreed to for
+    /// video. They stay diverted for its life, so a late packet of a removed
+    /// section is dropped instead of reaching the audio stream. They are
+    /// never released: RFC 3264 §8.3.2 forbids mapping a payload type to
+    /// another codec within a session anyway.
+    seen_payload_types: DashMap<K, Vec<u8>>,
+}
+
+impl<K: Eq + std::hash::Hash> Default for VideoRegistry<K> {
+    fn default() -> Self {
+        Self {
+            enabled: DashMap::new(),
+            offered: DashMap::new(),
+            negotiated: DashMap::new(),
+            staged: DashMap::new(),
+            seen_payload_types: DashMap::new(),
+        }
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash> VideoRegistry<K> {
+    pub(crate) fn set_enabled(&self, session: &SessionId, enabled: bool) {
+        self.enabled.insert(session.clone(), enabled);
+    }
+
+    pub(crate) fn enabled(&self, session: &SessionId, config: Option<&VideoConfig>) -> bool {
+        let Some(config) = config else {
+            return false;
+        };
+        self.enabled
+            .get(session)
+            .map_or(config.enabled_by_default, |entry| *entry.value())
+    }
+
+    /// The committed video of `owner`'s generation.
+    pub(crate) fn negotiated(&self, owner: &K) -> Vec<NegotiatedVideo> {
+        self.negotiated
+            .get(owner)
+            .map(|entry| entry.value().clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn set_offered(&self, session: &SessionId, offered: bool) {
+        self.offered.insert(session.clone(), offered);
+    }
+
+    pub(crate) fn offered(&self, session: &SessionId) -> Option<bool> {
+        self.offered.get(session).map(|entry| *entry.value())
+    }
+
+    /// Hold the video of `owner`'s negotiation until it commits or is
+    /// discarded.
+    pub(crate) fn stage(&self, owner: &K, sections: Vec<NegotiatedVideo>) {
+        self.note_payload_types(owner, sections.iter().map(|video| video.payload_type));
+        self.staged.insert(owner.clone(), sections);
+    }
+
+    /// `owner`'s staged negotiation committed: its video is that
+    /// generation's video. `None` when it had staged nothing.
+    pub(crate) fn commit_staged(&self, owner: &K) -> Option<Vec<NegotiatedVideo>> {
+        let (_, sections) = self.staged.remove(owner)?;
+        if sections.is_empty() {
+            self.negotiated.remove(owner);
+        } else {
+            self.negotiated.insert(owner.clone(), sections.clone());
+        }
+        Some(sections)
+    }
+
+    /// `owner`'s staged negotiation failed or was rolled back.
+    pub(crate) fn discard_staged(&self, owner: &K) {
+        self.staged.remove(owner);
+    }
+
+    /// Remember payload types `owner`'s generation used for video.
+    pub(crate) fn note_payload_types(
+        &self,
+        owner: &K,
+        payload_types: impl IntoIterator<Item = u8>,
+    ) {
+        let mut seen = self.seen_payload_types.entry(owner.clone()).or_default();
+        for payload_type in payload_types {
+            if !seen.contains(&payload_type) {
+                seen.push(payload_type);
+            }
+        }
+    }
+
+    /// Every payload type to keep away from the audio stream of `owner`'s
+    /// generation.
+    pub(crate) fn diverted_payload_types(&self, owner: &K) -> Vec<u8> {
+        self.seen_payload_types
+            .get(owner)
+            .map(|entry| entry.value().clone())
+            .unwrap_or_default()
+    }
+
+    /// The generation `owner` of `session` is gone: drop what it staged,
+    /// its committed video and its diverted payload types, and nothing of
+    /// any other generation. The per-session switches go only when `owner`
+    /// is the session's current generation, or the session has none
+    /// (`last`): a newer one that reuses the `SessionId` keeps those set
+    /// for it.
+    pub(crate) fn forget(&self, owner: &K, session: &SessionId, last: bool) {
+        self.staged.remove(owner);
+        self.negotiated.remove(owner);
+        self.seen_payload_types.remove(owner);
+        if last {
+            self.offered.remove(session);
+            self.enabled.remove(session);
+        }
+    }
+
+    /// Whether nothing is held for `owner`'s generation.
+    #[cfg(test)]
+    pub(crate) fn holds_nothing_of(&self, owner: &K) -> bool {
+        !self.staged.contains_key(owner)
+            && !self.negotiated.contains_key(owner)
+            && !self.seen_payload_types.contains_key(owner)
+    }
+}
+
+fn attribute<'a>(lines: &[&'a str], name: &str) -> Vec<&'a str> {
+    lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("a="))
+        .filter_map(|line| line.strip_prefix(name))
+        .filter_map(|line| line.strip_prefix(':'))
+        .map(str::trim)
+        .collect()
+}
+
+fn has_flag(lines: &[&str], name: &str) -> bool {
+    lines.iter().any(|line| {
+        line.strip_prefix("a=")
+            .is_some_and(|flag| flag.trim() == name)
+    })
+}
+
+/// The answerer's direction for an offered section.
+fn answer_direction(offered: &[&str]) -> Option<MediaDirection> {
+    if has_flag(offered, "inactive") {
+        None
+    } else if has_flag(offered, "sendonly") {
+        Some(MediaDirection::RecvOnly)
+    } else if has_flag(offered, "recvonly") {
+        Some(MediaDirection::SendOnly)
+    } else {
+        Some(MediaDirection::SendRecv)
+    }
+}
+
+fn direction_line(direction: MediaDirection) -> &'static str {
+    match direction {
+        MediaDirection::SendRecv => "a=sendrecv",
+        MediaDirection::SendOnly => "a=sendonly",
+        MediaDirection::RecvOnly => "a=recvonly",
+        MediaDirection::Inactive => "a=inactive",
+    }
+}
+
+/// Whether the offer bundles `mid` with `audio_mid` (`a=group:BUNDLE`).
+fn bundled_with(offer_session: &[&str], audio_mid: &str, mid: &str) -> bool {
+    attribute(offer_session, "group").iter().any(|group| {
+        let mut tokens = group.split_ascii_whitespace();
+        tokens.next() == Some("BUNDLE") && {
+            let mids: Vec<&str> = tokens.collect();
+            mids.contains(&audio_mid) && mids.contains(&mid)
+        }
+    })
+}
+
+/// VP8's payload type in an offered section.
+fn vp8_payload_type(section: &Section<'_>) -> Option<u8> {
+    let offered: Vec<&str> = section.fields().into_iter().skip(3).collect();
+    attribute(&section.lines, "rtpmap")
+        .into_iter()
+        .find_map(|mapping| {
+            let (payload_type, encoding) = mapping.split_once(char::is_whitespace)?;
+            let mut encoding = encoding.trim().split('/');
+            let named_vp8 = encoding.next()?.eq_ignore_ascii_case(VIDEO_CODEC)
+                && encoding.next()?.parse() == Ok(VIDEO_CLOCK_RATE);
+            (named_vp8 && offered.contains(&payload_type)).then_some(payload_type)
+        })
+        .and_then(|payload_type| payload_type.parse().ok())
+        .filter(|payload_type| (96..=127).contains(payload_type))
+}
+
+/// Whether `payload_type` may carry video beside the audio section: it must
+/// not be one of the audio section's payload types (the two streams are
+/// told apart by payload type alone) nor 101, which the transport reads as
+/// RFC 4733 telephone events.
+fn free_for_video(audio: &Section<'_>, payload_type: u8) -> bool {
+    payload_type != 101 && !section_payload_types(audio).contains(&payload_type)
+}
+
+fn section_payload_types(section: &Section<'_>) -> Vec<u8> {
+    section
+        .fields()
+        .into_iter()
+        .skip(3)
+        .filter_map(|format| format.parse().ok())
+        .collect()
+}
+
+/// The payload types on the first audio section of an SDP body.
+pub(crate) fn audio_payload_types(sdp: &str) -> Vec<u8> {
+    let (_, sections) = super::sdp_sections::split(sdp);
+    sections
+        .iter()
+        .find(|section| section.media().eq_ignore_ascii_case("audio"))
+        .map(section_payload_types)
+        .unwrap_or_default()
+}
+
+fn extension_id(section: &Section<'_>, uri: &str) -> Option<u8> {
+    attribute(&section.lines, "extmap")
+        .into_iter()
+        .find_map(|extension| {
+            let (id, rest) = extension.split_once(char::is_whitespace)?;
+            (rest.split_ascii_whitespace().next() == Some(uri))
+                // A direction suffix (`3/recvonly`) is not part of the id.
+                .then(|| id.split('/').next())
+                .flatten()
+        })
+        .and_then(|id| id.parse().ok())
+        .filter(|id| (1..=14).contains(id))
+}
+
+/// The `rid`s the offerer sends, in the order of its `a=simulcast:send`.
+fn offered_send_rids(section: &Section<'_>) -> Vec<String> {
+    let send_rids: Vec<&str> = attribute(&section.lines, "rid")
+        .into_iter()
+        .filter_map(|rid| {
+            let mut tokens = rid.split_ascii_whitespace();
+            let id = tokens.next()?;
+            (tokens.next() == Some("send")).then_some(id)
+        })
+        .collect();
+    let Some(simulcast) = attribute(&section.lines, "simulcast").into_iter().next() else {
+        return Vec::new();
+    };
+    let mut tokens = simulcast.split_ascii_whitespace();
+    let mut listed = Vec::new();
+    while let Some(direction) = tokens.next() {
+        let Some(list) = tokens.next() else { break };
+        if direction == "send" {
+            // Alternatives (`,`) and paused layers (`~`) are not taken.
+            listed = list
+                .split(';')
+                .filter(|rid| !rid.contains(',') && !rid.starts_with('~'))
+                .filter(|rid| send_rids.contains(rid))
+                .map(str::to_string)
+                .collect();
+        }
+    }
+    if listed.len() < 2 {
+        Vec::new()
+    } else {
+        listed
+    }
+}
+
+fn remote_ssrcs(section: &Section<'_>) -> Vec<u32> {
+    let mut ssrcs = Vec::new();
+    for ssrc in attribute(&section.lines, "ssrc")
+        .into_iter()
+        .filter_map(|line| line.split_ascii_whitespace().next()?.parse().ok())
+    {
+        if !ssrcs.contains(&ssrc) {
+            ssrcs.push(ssrc);
+        }
+    }
+    ssrcs
+}
+
+/// What the answerer needs to decide on one offered video section.
+pub(super) struct VideoAnswerContext<'a> {
+    pub(crate) config: &'a VideoConfig,
+    /// The `a=mid` of the offered audio section.
+    pub(crate) audio_mid: &'a str,
+    /// Sections accepted so far in this answer.
+    pub(crate) accepted: usize,
+    /// The payload types of the offered audio section.
+    pub(crate) offered_audio: &'a [u8],
+    /// What the session has negotiated so far: a section answered again
+    /// keeps the SSRC this endpoint announced for it.
+    pub(crate) previous: &'a [NegotiatedVideo],
+    /// SSRC to announce on a section this endpoint has not sent on before.
+    pub(crate) fresh_ssrc: u32,
+}
+
+/// Answer one offered section with video, when it is a VP8 section bundled
+/// with the audio section on a DTLS-SRTP transport. `None` declines it.
+pub(super) fn answer_video_section(
+    context: &VideoAnswerContext<'_>,
+    offer_session: &[&str],
+    offered: &Section<'_>,
+    built_audio: &Section<'_>,
+) -> Option<(Vec<String>, NegotiatedVideo)> {
+    if !offered.media().eq_ignore_ascii_case("video")
+        || offered.port_is_zero()
+        || context.accepted >= context.config.max_sections
+    {
+        return None;
+    }
+    let fields = offered.fields();
+    let protocol = fields.get(2).copied()?;
+    let secure = |protocol: &str| {
+        protocol.eq_ignore_ascii_case("UDP/TLS/RTP/SAVPF")
+            || protocol.eq_ignore_ascii_case("UDP/TLS/RTP/SAVP")
+    };
+    // Video rides the audio leg's DTLS-SRTP association or not at all.
+    if !secure(protocol) || !secure(built_audio.fields().get(2).copied()?) {
+        return None;
+    }
+    let mid = offered.mid()?;
+    if !bundled_with(offer_session, context.audio_mid, mid)
+        || !has_flag(&offered.lines, "rtcp-mux")
+        || !has_flag(&built_audio.lines, "rtcp-mux")
+    {
+        return None;
+    }
+    let payload_type = vp8_payload_type(offered)?;
+    // The offered audio section's payload types matter too: the peer sends
+    // audio on them. They are a superset of the built answer's.
+    if !free_for_video(built_audio, payload_type) || context.offered_audio.contains(&payload_type) {
+        return None;
+    }
+    let direction = answer_direction(&offered.lines)?;
+    let rids = offered_send_rids(offered);
+    let rid_extension_id = extension_id(offered, RID_EXTENSION);
+    let mid_extension_id = extension_id(offered, MID_EXTENSION);
+    // Layers cannot be told apart without the rid extension.
+    let rids = if rid_extension_id.is_some() {
+        rids
+    } else {
+        Vec::new()
+    };
+    let sends = matches!(
+        direction,
+        MediaDirection::SendRecv | MediaDirection::SendOnly
+    );
+
+    let mut lines = vec![format!(
+        "m=video {} {protocol} {payload_type}",
+        section_port(built_audio)
+    )];
+    if let Some(bitrate) = context.config.max_bitrate_bps {
+        lines.push(format!("b=TIAS:{bitrate}"));
+    }
+    lines.push(format!("a=mid:{mid}"));
+    lines.extend(transport_lines(built_audio));
+    lines.push("a=rtcp-mux".to_string());
+    lines.push(format!(
+        "a=rtpmap:{payload_type} {VIDEO_CODEC}/{VIDEO_CLOCK_RATE}"
+    ));
+    let offered_feedback = attribute(&offered.lines, "rtcp-fb");
+    for feedback in FEEDBACK {
+        let wanted = format!("{payload_type} {feedback}");
+        if offered_feedback
+            .iter()
+            .any(|line| *line == wanted || *line == format!("* {feedback}"))
+        {
+            lines.push(format!("a=rtcp-fb:{wanted}"));
+        }
+    }
+    if let Some(id) = mid_extension_id {
+        lines.push(format!("a=extmap:{id} {MID_EXTENSION}"));
+    }
+    if let Some(id) = rid_extension_id {
+        lines.push(format!("a=extmap:{id} {RID_EXTENSION}"));
+    }
+    if !rids.is_empty() {
+        for rid in &rids {
+            lines.push(format!("a=rid:{rid} recv"));
+        }
+        lines.push(format!("a=simulcast:recv {}", rids.join(";")));
+    }
+    lines.push(direction_line(direction).to_string());
+    let local_ssrc = sends.then(|| {
+        context
+            .previous
+            .iter()
+            .find(|earlier| earlier.mid == mid)
+            .and_then(|earlier| earlier.local_ssrc)
+            .unwrap_or(context.fresh_ssrc)
+    });
+    if let Some(ssrc) = local_ssrc {
+        lines.push(format!("a=msid:rvoip {mid}"));
+        lines.push(format!("a=ssrc:{ssrc} cname:rvoip"));
+    }
+
+    Some((
+        lines,
+        NegotiatedVideo {
+            mid: mid.to_string(),
+            payload_type,
+            direction,
+            rids,
+            rid_extension_id,
+            mid_extension_id,
+            local_ssrc,
+            remote_ssrcs: remote_ssrcs(offered),
+        },
+    ))
+}
+
+/// The payload type this endpoint offers VP8 on, unless the audio section
+/// uses it; then the next free one.
+const OFFERED_PAYLOAD_TYPE: u8 = 96;
+
+fn dtls_protocol(section: &Section<'_>) -> bool {
+    section.fields().get(2).is_some_and(|protocol| {
+        protocol.eq_ignore_ascii_case("UDP/TLS/RTP/SAVPF")
+            || protocol.eq_ignore_ascii_case("UDP/TLS/RTP/SAVP")
+    })
+}
+
+fn is_video(section: &Section<'_>) -> bool {
+    section.media().eq_ignore_ascii_case("video")
+}
+
+fn owned(lines: &[&str]) -> Vec<String> {
+    lines.iter().map(|line| (*line).to_string()).collect()
+}
+
+fn render(session: &[String], sections: &[Vec<String>]) -> String {
+    let mut out = String::new();
+    for line in session.iter().chain(sections.iter().flatten()) {
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// Put one bundled VP8 section into a local offer (`want`), or take the
+/// offer's live video sections out of it (`!want`).
+///
+/// The offer is what the adapter built, with the session's earlier sections
+/// already in place. A video section the offer already carries is left as
+/// it is. A new one reuses the slot of a declined video section (RFC 3264
+/// §8.2) or is appended, and is bundled on the audio section's transport.
+/// Video is only offered on a DTLS-SRTP audio section with `a=rtcp-mux`;
+/// otherwise the offer is returned unchanged.
+pub(crate) fn offer_video(
+    offer: &str,
+    want: bool,
+    config: &VideoConfig,
+    local_ssrc: u32,
+) -> String {
+    let (session, sections) = super::sdp_sections::split(offer);
+    let Some(audio) = sections
+        .iter()
+        .position(|section| section.media().eq_ignore_ascii_case("audio"))
+    else {
+        return offer.to_string();
+    };
+    let live: Vec<usize> = sections
+        .iter()
+        .enumerate()
+        .filter(|(_, section)| is_video(section) && !section.port_is_zero())
+        .map(|(index, _)| index)
+        .collect();
+    // Nothing to do: video is wanted and present, or unwanted and absent.
+    if want != live.is_empty() {
+        return offer.to_string();
+    }
+    let mut session = owned(&session);
+    let mut out: Vec<Vec<String>> = sections
+        .iter()
+        .map(|section| owned(&section.lines))
+        .collect();
+    let group = session
+        .iter()
+        .position(|line| line.starts_with("a=group:BUNDLE"));
+    let mut bundle: Vec<String> = group
+        .map(|index| {
+            session[index]
+                .split_ascii_whitespace()
+                .skip(1)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if !want {
+        for index in live {
+            let fields = sections[index].fields();
+            let mut declined = vec![format!(
+                "m=video 0 {} {}",
+                fields.get(2).copied().unwrap_or("UDP/TLS/RTP/SAVPF"),
+                fields.get(3).copied().unwrap_or("96")
+            )];
+            if let Some(mid) = sections[index].mid() {
+                declined.push(format!("a=mid:{mid}"));
+                bundle.retain(|bundled| bundled != mid);
+            }
+            out[index] = declined;
+        }
+    } else {
+        let audio_section = &sections[audio];
+        if audio_section.port_is_zero()
+            || !dtls_protocol(audio_section)
+            || !has_flag(&audio_section.lines, "rtcp-mux")
+        {
+            return offer.to_string();
+        }
+        let audio_mid = match audio_section.mid() {
+            Some(mid) => mid.to_string(),
+            None => {
+                let at = out[audio]
+                    .iter()
+                    .position(|line| line.starts_with("a="))
+                    .unwrap_or(out[audio].len());
+                out[audio].insert(at, "a=mid:audio".to_string());
+                "audio".to_string()
+            }
+        };
+        let slot = sections
+            .iter()
+            .position(|section| is_video(section) && section.port_is_zero());
+        // A reused slot keeps its name; a new section gets a free one.
+        let mid = slot
+            .and_then(|index| sections[index].mid())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let taken: Vec<&str> = sections.iter().filter_map(Section::mid).collect();
+                (0..)
+                    .map(|n| {
+                        if n == 0 {
+                            "video".to_string()
+                        } else {
+                            format!("video{n}")
+                        }
+                    })
+                    .find(|candidate| {
+                        candidate != &audio_mid && !taken.contains(&candidate.as_str())
+                    })
+                    .unwrap_or_else(|| "video".to_string())
+            });
+        // The first dynamic payload type the audio section does not use.
+        let Some(payload_type) = (OFFERED_PAYLOAD_TYPE..=127)
+            .find(|payload_type| free_for_video(audio_section, *payload_type))
+        else {
+            return offer.to_string();
+        };
+        let mut lines = vec![format!(
+            "m=video {} UDP/TLS/RTP/SAVPF {payload_type}",
+            section_port(audio_section)
+        )];
+        if let Some(bitrate) = config.max_bitrate_bps {
+            lines.push(format!("b=TIAS:{bitrate}"));
+        }
+        lines.push(format!("a=mid:{mid}"));
+        lines.extend(transport_lines(audio_section));
+        lines.push("a=rtcp-mux".to_string());
+        lines.push(format!(
+            "a=rtpmap:{payload_type} {VIDEO_CODEC}/{VIDEO_CLOCK_RATE}"
+        ));
+        for feedback in FEEDBACK {
+            lines.push(format!("a=rtcp-fb:{payload_type} {feedback}"));
+        }
+        lines.push("a=sendrecv".to_string());
+        lines.push(format!("a=msid:rvoip {mid}"));
+        lines.push(format!("a=ssrc:{local_ssrc} cname:rvoip"));
+        match slot {
+            Some(index) => out[index] = lines,
+            None => out.push(lines),
+        }
+        if !bundle.contains(&audio_mid) {
+            bundle.insert(0, audio_mid);
+        }
+        if !bundle.contains(&mid) {
+            bundle.push(mid);
+        }
+    }
+
+    let group_line = (bundle.len() > 1).then(|| format!("a=group:BUNDLE {}", bundle.join(" ")));
+    match (group, group_line) {
+        (Some(index), Some(line)) => session[index] = line,
+        (Some(index), None) => {
+            session.remove(index);
+        }
+        (None, Some(line)) => session.push(line),
+        (None, None) => {}
+    }
+    render(&session, &out)
+}
+
+/// The payload types of the live video sections of an SDP body.
+pub(crate) fn video_payload_types(sdp: &str) -> Vec<u8> {
+    let (_, sections) = super::sdp_sections::split(sdp);
+    sections
+        .iter()
+        .filter(|section| is_video(section) && !section.port_is_zero())
+        .flat_map(|section| section.fields().into_iter().skip(3))
+        .filter_map(|format| format.parse().ok())
+        .collect()
+}
+
+/// The video this endpoint offered that the peer's answer took: for each
+/// live video section of `offer`, the answer's section at the same place
+/// when it is a live VP8 section.
+pub(crate) fn answered_video(offer: &str, answer: &str) -> Vec<NegotiatedVideo> {
+    let (_, offered) = super::sdp_sections::split(offer);
+    let (_, answered) = super::sdp_sections::split(answer);
+    let audio_sections: Vec<&Section<'_>> = offered
+        .iter()
+        .chain(&answered)
+        .filter(|section| section.media().eq_ignore_ascii_case("audio"))
+        .collect();
+    offered
+        .iter()
+        .zip(&answered)
+        .filter(|(ours, theirs)| {
+            is_video(ours) && !ours.port_is_zero() && is_video(theirs) && !theirs.port_is_zero()
+        })
+        .filter_map(|(ours, theirs)| {
+            let payload_type = vp8_payload_type(theirs)?;
+            // An answer that puts VP8 on an audio payload type (or on 101)
+            // cannot be told from audio: the section is not used.
+            if !audio_sections
+                .iter()
+                .all(|audio| free_for_video(audio, payload_type))
+            {
+                return None;
+            }
+            // The answer states the peer's direction; ours is its mirror.
+            let direction = answer_direction(&theirs.lines)?;
+            let sends = matches!(
+                direction,
+                MediaDirection::SendRecv | MediaDirection::SendOnly
+            );
+            Some(NegotiatedVideo {
+                mid: ours.mid()?.to_string(),
+                payload_type,
+                direction,
+                rids: Vec::new(),
+                rid_extension_id: None,
+                mid_extension_id: None,
+                local_ssrc: remote_ssrcs(ours).first().copied().filter(|_| sends),
+                remote_ssrcs: remote_ssrcs(theirs),
+            })
+        })
+        .collect()
+}
+
+/// What a video stream delivers.
+#[derive(Debug, Clone)]
+pub enum VideoEvent {
+    /// One RTP packet of an accepted video section, as received.
+    Rtp(RtpPacket),
+    /// One RTCP feedback packet (RTPFB or PSFB: NACK, PLI, FIR, REMB),
+    /// header included, already through SRTCP.
+    Feedback(Bytes),
+    /// The consumer fell behind and this many video packets were dropped
+    /// before the next one. The picture is broken until a keyframe: ask the
+    /// sender for one.
+    Lagged(u64),
+}
+
+/// RTCP feedback an application acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoFeedback {
+    /// Picture loss indication for `media_ssrc`.
+    Pli { media_ssrc: u32 },
+    /// Full intra request (RFC 5104); treat as a PLI for `media_ssrc`.
+    Fir { media_ssrc: u32 },
+    /// Generic NACK for `media_ssrc`.
+    Nack { media_ssrc: u32 },
+    /// Receiver estimated maximum bitrate, in bits per second.
+    Remb { bitrate_bps: u64 },
+    /// Any other feedback message.
+    Other,
+}
+
+impl VideoFeedback {
+    /// Classify one RTCP feedback packet as [`VideoEvent::Feedback`] carries it.
+    pub fn parse(packet: &[u8]) -> Self {
+        if packet.len() < 12 {
+            return Self::Other;
+        }
+        let format = packet[0] & 0x1f;
+        let media_ssrc = u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]);
+        match (packet[1], format) {
+            (205, 1) => Self::Nack { media_ssrc },
+            (206, 1) => Self::Pli { media_ssrc },
+            (206, 4) if packet.len() >= 16 => Self::Fir {
+                media_ssrc: u32::from_be_bytes([packet[12], packet[13], packet[14], packet[15]]),
+            },
+            (206, 15) if packet.len() >= 20 && &packet[12..16] == b"REMB" => {
+                let exponent = u32::from(packet[17] >> 2);
+                let mantissa = (u64::from(packet[17] & 0x03) << 16)
+                    | (u64::from(packet[18]) << 8)
+                    | u64::from(packet[19]);
+                Self::Remb {
+                    bitrate_bps: mantissa.checked_shl(exponent).unwrap_or(u64::MAX),
+                }
+            }
+            _ => Self::Other,
+        }
+    }
+
+    /// A PLI from `sender_ssrc` asking the source of `media_ssrc` for a
+    /// keyframe.
+    pub fn pli(sender_ssrc: u32, media_ssrc: u32) -> Bytes {
+        let mut packet = BytesMut::with_capacity(12);
+        packet.put_u8(0x81);
+        packet.put_u8(206);
+        packet.put_u16(2);
+        packet.put_u32(sender_ssrc);
+        packet.put_u32(media_ssrc);
+        packet.freeze()
+    }
+
+    /// A REMB from `sender_ssrc` limiting the sources `media_ssrcs` to
+    /// `bitrate_bps` in total.
+    pub fn remb(sender_ssrc: u32, bitrate_bps: u64, media_ssrcs: &[u32]) -> Bytes {
+        let media_ssrcs = &media_ssrcs[..media_ssrcs.len().min(255)];
+        let mut exponent = 0_u8;
+        let mut mantissa = bitrate_bps;
+        while mantissa > 0x3_ffff && exponent < 63 {
+            mantissa >>= 1;
+            exponent += 1;
+        }
+        let mantissa = mantissa.min(0x3_ffff);
+        let mut packet = BytesMut::with_capacity(20 + 4 * media_ssrcs.len());
+        packet.put_u8(0x8f);
+        packet.put_u8(206);
+        packet.put_u16(4 + media_ssrcs.len() as u16);
+        packet.put_u32(sender_ssrc);
+        packet.put_u32(0);
+        packet.put_slice(b"REMB");
+        packet.put_u8(media_ssrcs.len() as u8);
+        packet.put_u8((exponent << 2) | ((mantissa >> 16) as u8 & 0x03));
+        packet.put_u16((mantissa & 0xffff) as u16);
+        for ssrc in media_ssrcs {
+            packet.put_u32(*ssrc);
+        }
+        packet.freeze()
+    }
+}
+
+/// The feedback packets of one compound RTCP datagram.
+fn feedback_packets(compound: &Bytes) -> Vec<Bytes> {
+    let mut packets = Vec::new();
+    let mut offset = 0;
+    while compound.len() >= offset + 4 {
+        let words = usize::from(u16::from_be_bytes([
+            compound[offset + 2],
+            compound[offset + 3],
+        ]));
+        let end = offset + 4 * (words + 1);
+        if compound[offset] >> 6 != 2 || end > compound.len() {
+            break;
+        }
+        if matches!(compound[offset + 1], 205 | 206) {
+            packets.push(compound.slice(offset..end));
+        }
+        offset = end;
+    }
+    packets
+}
+
+/// The video of one session: what arrives on its accepted sections, and a
+/// way to send on them. Dropping it stops delivery; the sections stay
+/// negotiated.
+pub struct VideoStream {
+    sections: Vec<NegotiatedVideo>,
+    transport: Arc<dyn RtpTransport>,
+    media: broadcast::Receiver<ExtraMediaPacket>,
+    events: broadcast::Receiver<RtpEvent>,
+    pending_feedback: std::collections::VecDeque<Bytes>,
+}
+
+impl std::fmt::Debug for VideoStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoStream")
+            .field("sections", &self.sections)
+            .finish_non_exhaustive()
+    }
+}
+
+fn udp(transport: &Arc<dyn RtpTransport>) -> Result<&UdpRtpTransport> {
+    transport
+        .as_any()
+        .downcast_ref::<UdpRtpTransport>()
+        .ok_or_else(|| SessionError::MediaError("video needs a UDP media transport".to_string()))
+}
+
+/// Keep `payload_types` away from the audio stream on `transport`.
+pub(crate) fn divert(transport: &Arc<dyn RtpTransport>, payload_types: &[u8]) {
+    if let Ok(transport) = udp(transport) {
+        transport.set_extra_payload_types(payload_types);
+    }
+}
+
+impl VideoStream {
+    pub(crate) fn open(
+        transport: Arc<dyn RtpTransport>,
+        sections: Vec<NegotiatedVideo>,
+        diverted: &[u8],
+    ) -> Result<Self> {
+        if sections.is_empty() {
+            return Err(SessionError::MediaError(
+                "the session has no negotiated video section".to_string(),
+            ));
+        }
+        let (media, events) = {
+            let udp = udp(&transport)?;
+            udp.set_extra_payload_types(diverted);
+            (udp.subscribe_extra_media(), udp.subscribe())
+        };
+        Ok(Self {
+            sections,
+            transport,
+            media,
+            events,
+            pending_feedback: std::collections::VecDeque::new(),
+        })
+    }
+
+    fn carries(&self, payload_type: u8) -> bool {
+        self.sections
+            .iter()
+            .any(|video| video.payload_type == payload_type)
+    }
+
+    /// The sections this stream carries, as negotiated when it was opened.
+    pub fn sections(&self) -> &[NegotiatedVideo] {
+        &self.sections
+    }
+
+    /// The next video packet or feedback packet. `None` when the leg's
+    /// media is gone. A consumer that falls behind loses the oldest packets
+    /// and should ask the sender for a keyframe.
+    pub async fn recv(&mut self) -> Option<VideoEvent> {
+        loop {
+            if let Some(feedback) = self.pending_feedback.pop_front() {
+                return Some(VideoEvent::Feedback(feedback));
+            }
+            tokio::select! {
+                media = self.media.recv() => match media {
+                    // Payload types of removed sections stay diverted and
+                    // are dropped here.
+                    Ok(extra) if self.carries(extra.packet.header.payload_type) => {
+                        return Some(VideoEvent::Rtp(extra.packet));
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(lost)) => {
+                        return Some(VideoEvent::Lagged(lost));
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                },
+                event = self.events.recv() => match event {
+                    Ok(RtpEvent::RtcpReceived { data, .. }) => {
+                        self.pending_feedback.extend(feedback_packets(&data));
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                },
+            }
+        }
+    }
+
+    async fn destination(&self) -> Result<SocketAddr> {
+        udp(&self.transport)?
+            .remote_rtp_addr()
+            .await
+            .ok_or_else(|| SessionError::MediaError("the leg has no media address yet".to_string()))
+    }
+
+    /// Send one RTP packet on the leg, through its SRTP context. The caller
+    /// owns the header: payload type, SSRC, sequence number, timestamp and
+    /// marker go out as given.
+    pub async fn send_rtp(&self, packet: &RtpPacket) -> Result<()> {
+        let destination = self.destination().await?;
+        self.transport
+            .send_rtp(packet, destination)
+            .await
+            .map_err(|error| SessionError::MediaError(format!("video RTP send failed: {error}")))
+    }
+
+    /// Send one RTCP packet (a PLI or REMB from [`VideoFeedback`], or a
+    /// feedback packet relayed from the other leg) through SRTCP.
+    pub async fn send_rtcp(&self, packet: &[u8]) -> Result<()> {
+        let destination = self.destination().await?;
+        self.transport
+            .send_rtcp_bytes(packet, destination)
+            .await
+            .map_err(|error| SessionError::MediaError(format!("video RTCP send failed: {error}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::sdp_sections::answer_sections;
+    use super::*;
+
+    const AUDIO: &str = "m=audio 50000 UDP/TLS/RTP/SAVPF 111\r\n\
+c=IN IP4 192.0.2.10\r\na=mid:0\r\na=rtcp-mux\r\na=sendrecv\r\n\
+a=rtpmap:111 opus/48000/2\r\n";
+
+    fn offer(group: &str, video: &str) -> String {
+        format!("v=0\r\no=- 1 2 IN IP4 192.0.2.10\r\ns=-\r\nt=0 0\r\n{group}{AUDIO}{video}")
+    }
+
+    const CAMERA: &str = "m=video 9 UDP/TLS/RTP/SAVPF 102 96 97\r\n\
+c=IN IP4 0.0.0.0\r\na=mid:1\r\na=rtcp-mux\r\na=sendrecv\r\n\
+a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id\r\n\
+a=extmap:3 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\r\n\
+a=rtpmap:102 H264/90000\r\na=rtpmap:96 VP8/90000\r\n\
+a=rtcp-fb:96 goog-remb\r\na=rtcp-fb:96 transport-cc\r\na=rtcp-fb:96 ccm fir\r\n\
+a=rtcp-fb:96 nack\r\na=rtcp-fb:96 nack pli\r\n\
+a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n\
+a=ssrc:1111 cname:x\r\na=ssrc:1111 msid:s t\r\n";
+
+    const ANSWER: &str = "v=0\r\no=- 9 1 IN IP4 198.51.100.5\r\ns=Session\r\n\
+c=IN IP4 198.51.100.5\r\nt=0 0\r\na=ice-lite\r\n\
+a=fingerprint:sha-256 AA:BB\r\n\
+m=audio 20000 UDP/TLS/RTP/SAVP 111\r\na=rtcp-mux\r\na=setup:passive\r\n\
+a=ice-ufrag:uf\r\na=ice-pwd:pw\r\n\
+a=candidate:1 1 UDP 2130706431 198.51.100.5 20000 typ host\r\n\
+a=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n";
+
+    fn answer(offer: &str, config: &VideoConfig) -> (String, Vec<NegotiatedVideo>) {
+        let mut negotiated = Vec::new();
+        let text = answer_sections(offer, ANSWER, |session, offered, audio| {
+            let context = VideoAnswerContext {
+                config,
+                audio_mid: "0",
+                accepted: negotiated.len(),
+                offered_audio: &[],
+                previous: &[],
+                fresh_ssrc: 4242,
+            };
+            let (lines, video) = answer_video_section(&context, session, offered, audio)?;
+            negotiated.push(video);
+            Some(lines)
+        });
+        (text, negotiated)
+    }
+
+    fn one() -> VideoConfig {
+        VideoConfig {
+            enabled_by_default: true,
+            max_sections: 1,
+            max_bitrate_bps: Some(1_500_000),
+        }
+    }
+
+    #[test]
+    fn a_bundled_vp8_section_is_answered_on_the_audio_transport() {
+        let (text, negotiated) = answer(&offer("a=group:BUNDLE 0 1\r\n", CAMERA), &one());
+        assert!(text.contains("a=group:BUNDLE 0 1\r\n"), "{text}");
+        let video = &text[text.find("m=video").expect("video section")..];
+        assert_eq!(
+            video,
+            "m=video 20000 UDP/TLS/RTP/SAVPF 96\r\n\
+b=TIAS:1500000\r\n\
+a=mid:1\r\n\
+a=setup:passive\r\n\
+a=ice-ufrag:uf\r\n\
+a=ice-pwd:pw\r\n\
+a=candidate:1 1 UDP 2130706431 198.51.100.5 20000 typ host\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:96 VP8/90000\r\n\
+a=rtcp-fb:96 nack\r\n\
+a=rtcp-fb:96 nack pli\r\n\
+a=rtcp-fb:96 ccm fir\r\n\
+a=rtcp-fb:96 goog-remb\r\n\
+a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id\r\n\
+a=sendrecv\r\n\
+a=msid:rvoip 1\r\n\
+a=ssrc:4242 cname:rvoip\r\n"
+        );
+        assert_eq!(
+            negotiated,
+            vec![NegotiatedVideo {
+                mid: "1".to_string(),
+                payload_type: 96,
+                direction: MediaDirection::SendRecv,
+                rids: Vec::new(),
+                rid_extension_id: Some(10),
+                mid_extension_id: Some(4),
+                local_ssrc: Some(4242),
+                remote_ssrcs: vec![1111],
+            }]
+        );
+        use rvoip_sip_core::types::sdp::SdpSession;
+        use std::str::FromStr;
+        let parsed = SdpSession::from_str(&text).expect("the answer parses");
+        assert_eq!(parsed.media_descriptions.len(), 2);
+    }
+
+    #[test]
+    fn video_is_declined_without_vp8_bundle_dtls_or_room() {
+        let declined = |offer: String, config: &VideoConfig| {
+            let (text, negotiated) = answer(&offer, config);
+            assert!(negotiated.is_empty(), "{text}");
+            assert!(text.contains("m=video 0 "), "{text}");
+            assert!(!text.contains("a=group:BUNDLE"), "{text}");
+        };
+        // H.264 only.
+        declined(
+            offer(
+                "a=group:BUNDLE 0 1\r\n",
+                &CAMERA.replace("a=rtpmap:96 VP8/90000\r\n", ""),
+            ),
+            &one(),
+        );
+        // VP8 mapped but not on the m= line.
+        declined(
+            offer(
+                "a=group:BUNDLE 0 1\r\n",
+                &CAMERA.replace("SAVPF 102 96 97", "SAVPF 102 97"),
+            ),
+            &one(),
+        );
+        // Not bundled with the audio section.
+        declined(offer("", CAMERA), &one());
+        declined(offer("a=group:BUNDLE 1\r\n", CAMERA), &one());
+        // Not DTLS-SRTP.
+        declined(
+            offer(
+                "a=group:BUNDLE 0 1\r\n",
+                &CAMERA.replace("UDP/TLS/RTP/SAVPF", "RTP/SAVPF"),
+            ),
+            &one(),
+        );
+        // No rtcp-mux, inactive, or no room.
+        declined(
+            offer(
+                "a=group:BUNDLE 0 1\r\n",
+                &CAMERA.replace("a=rtcp-mux\r\n", ""),
+            ),
+            &one(),
+        );
+        declined(
+            offer(
+                "a=group:BUNDLE 0 1\r\n",
+                &CAMERA.replace("a=sendrecv", "a=inactive"),
+            ),
+            &one(),
+        );
+        declined(
+            offer("a=group:BUNDLE 0 1\r\n", CAMERA),
+            &VideoConfig {
+                max_sections: 0,
+                ..one()
+            },
+        );
+    }
+
+    #[test]
+    fn vp8_on_an_audio_payload_type_or_on_101_is_declined() {
+        // VP8 on 101 would be read as telephone events.
+        let on_101 = CAMERA
+            .replace("SAVPF 102 96 97", "SAVPF 102 101 97")
+            .replace("a=rtpmap:96 VP8", "a=rtpmap:101 VP8");
+        let (text, negotiated) = answer(&offer("a=group:BUNDLE 0 1\r\n", &on_101), &one());
+        assert!(negotiated.is_empty(), "{text}");
+        assert!(text.contains("m=video 0 "), "{text}");
+        // VP8 on the audio codec's payload type would swallow the audio.
+        let on_111 = CAMERA
+            .replace("SAVPF 102 96 97", "SAVPF 102 111 97")
+            .replace("a=rtpmap:96 VP8", "a=rtpmap:111 VP8");
+        let (text, negotiated) = answer(&offer("a=group:BUNDLE 0 1\r\n", &on_111), &one());
+        assert!(negotiated.is_empty(), "{text}");
+        assert!(text.contains("m=video 0 "), "{text}");
+
+        // This endpoint's own offer steps over a payload type audio uses.
+        let audio_on_96 = LOCAL_OFFER
+            .replace("SAVP 111", "SAVP 96 97")
+            .replace("a=rtpmap:111", "a=rtpmap:96");
+        let offered = offer_video(&audio_on_96, true, &one(), 5);
+        assert!(
+            offered.contains("m=video 20000 UDP/TLS/RTP/SAVPF 98\r\n"),
+            "{offered}"
+        );
+        assert!(offered.contains("a=rtpmap:98 VP8/90000\r\n"), "{offered}");
+
+        // An answer that moves VP8 onto an audio payload type is not used.
+        let ours = offer_video(LOCAL_OFFER, true, &one(), 77);
+        let colliding = "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\n\
+m=audio 4000 UDP/TLS/RTP/SAVP 111\r\na=mid:audio\r\n\
+m=video 4000 UDP/TLS/RTP/SAVPF 111\r\na=mid:video\r\na=rtpmap:111 VP8/90000\r\n";
+        assert!(answered_video(&ours, colliding).is_empty());
+        assert!(answered_video(
+            &ours,
+            &colliding
+                .replace("111 VP8", "101 VP8")
+                .replace("SAVPF 111", "SAVPF 101")
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn a_section_answered_again_keeps_its_ssrc() {
+        let offered = offer("a=group:BUNDLE 0 1\r\n", CAMERA);
+        let (_, first) = answer(&offered, &one());
+        let mut again = Vec::new();
+        let text = answer_sections(&offered, ANSWER, |session, section, audio| {
+            let context = VideoAnswerContext {
+                config: &one(),
+                audio_mid: "0",
+                accepted: again.len(),
+                offered_audio: &[],
+                previous: &first,
+                fresh_ssrc: 9999,
+            };
+            let (lines, video) = answer_video_section(&context, session, section, audio)?;
+            again.push(video);
+            Some(lines)
+        });
+        assert_eq!(again[0].local_ssrc, Some(4242));
+        assert!(text.contains("a=ssrc:4242 cname:rvoip"), "{text}");
+        assert!(!text.contains("9999"), "{text}");
+    }
+
+    #[test]
+    fn staged_video_becomes_the_sessions_only_on_commit() {
+        let registry: VideoRegistry<u8> = VideoRegistry::default();
+        let session = SessionId("staged".into());
+        let (_, video) = answer(&offer("a=group:BUNDLE 0 1\r\n", CAMERA), &one());
+        registry.stage(&1, video.clone());
+        assert!(registry.negotiated(&1).is_empty());
+        // The payload type is kept away from audio from the moment it is
+        // staged, and stays so after a rollback.
+        assert_eq!(registry.diverted_payload_types(&1), vec![96]);
+        registry.discard_staged(&1);
+        assert!(registry.negotiated(&1).is_empty());
+        assert!(registry.commit_staged(&1).is_none());
+        assert_eq!(registry.diverted_payload_types(&1), vec![96]);
+
+        registry.stage(&1, video.clone());
+        assert_eq!(registry.commit_staged(&1), Some(video.clone()));
+        assert_eq!(registry.negotiated(&1), video);
+        // A later negotiation that fails leaves the committed video alone.
+        registry.stage(&1, Vec::new());
+        registry.discard_staged(&1);
+        assert_eq!(registry.negotiated(&1), video);
+        // One that commits without video removes it; the payload type stays
+        // diverted.
+        registry.stage(&1, Vec::new());
+        registry.commit_staged(&1);
+        assert!(registry.negotiated(&1).is_empty());
+        assert_eq!(registry.diverted_payload_types(&1), vec![96]);
+        registry.forget(&1, &session, true);
+        assert!(registry.diverted_payload_types(&1).is_empty());
+    }
+
+    #[test]
+    fn one_generations_discard_and_cleanup_leave_the_next_generations_video() {
+        // Generation 1 of a session is being cleaned up late; generation 2
+        // already reuses its SessionId.
+        let registry: VideoRegistry<u8> = VideoRegistry::default();
+        let session = SessionId("reused".into());
+        let (_, video) = answer(&offer("a=group:BUNDLE 0 1\r\n", CAMERA), &one());
+
+        // 2 has video staged: a discard or a cleanup of 1 does not drop it.
+        registry.stage(&1, video.clone());
+        registry.set_offered(&session, true);
+        registry.stage(&2, video.clone());
+        registry.discard_staged(&1);
+        registry.forget(&1, &session, false);
+        assert_eq!(registry.diverted_payload_types(&2), vec![96]);
+        assert_eq!(registry.offered(&session), Some(true));
+        assert_eq!(registry.commit_staged(&2), Some(video.clone()));
+
+        // 2 has video committed: the same holds, also for a stale
+        // negotiation of 1 that is discarded.
+        registry.stage(&1, Vec::new());
+        registry.discard_staged(&1);
+        registry.forget(&1, &session, false);
+        assert_eq!(registry.negotiated(&2), video);
+        assert_eq!(registry.diverted_payload_types(&2), vec![96]);
+
+        // 2's own cleanup, as the last generation, clears everything.
+        registry.forget(&2, &session, true);
+        assert!(registry.negotiated(&2).is_empty());
+        assert!(registry.diverted_payload_types(&2).is_empty());
+        assert!(registry.offered(&session).is_none());
+    }
+
+    #[test]
+    fn a_stale_generation_touching_video_later_does_not_shadow_the_current_one() {
+        // Generation 2 reuses the SessionId of generation 1, which is stale
+        // but still running: it stages and offers video after 2 did, also
+        // after its own cleanup.
+        let registry: VideoRegistry<u8> = VideoRegistry::default();
+        let session = SessionId("shadowed".into());
+        let (_, video) = answer(&offer("a=group:BUNDLE 0 1\r\n", CAMERA), &one());
+        registry.set_offered(&session, true);
+        registry.set_enabled(&session, true);
+        registry.stage(&2, video.clone());
+        registry.commit_staged(&2);
+        registry.note_payload_types(&2, [97]);
+
+        // 1 stages "no video" and offers another payload type after 2.
+        registry.stage(&1, Vec::new());
+        registry.commit_staged(&1);
+        registry.note_payload_types(&1, [100]);
+        assert_eq!(registry.negotiated(&2), video);
+        assert_eq!(registry.diverted_payload_types(&2), vec![96, 97]);
+        assert_eq!(registry.diverted_payload_types(&1), vec![100]);
+
+        // 1's cleanup runs, not as the current generation, and 1 touches
+        // video once more after it.
+        registry.forget(&1, &session, false);
+        assert!(registry.holds_nothing_of(&1));
+        registry.stage(&1, Vec::new());
+        registry.note_payload_types(&1, [101]);
+        assert_eq!(registry.negotiated(&2), video);
+        assert_eq!(registry.diverted_payload_types(&2), vec![96, 97]);
+        assert_eq!(registry.offered(&session), Some(true));
+        assert!(registry.enabled(&session, Some(&VideoConfig::default())));
+        // 2 staging again is still 2's own.
+        registry.stage(&2, video.clone());
+        assert_eq!(registry.commit_staged(&2), Some(video.clone()));
+        assert_eq!(registry.negotiated(&2), video);
+
+        // 2's cleanup, as the current generation, leaves nothing of 2 and
+        // no switch for a later generation to inherit.
+        registry.forget(&2, &session, true);
+        assert!(registry.holds_nothing_of(&2));
+        assert!(registry.negotiated(&2).is_empty());
+        assert!(registry.diverted_payload_types(&2).is_empty());
+        assert!(registry.offered(&session).is_none());
+        assert!(!registry.enabled(&session, Some(&VideoConfig::default())));
+        // What 1 left after its own cleanup goes with a repeat of it.
+        registry.forget(&1, &session, false);
+        assert!(registry.holds_nothing_of(&1));
+    }
+
+    #[test]
+    fn simulcast_layers_and_receive_only_slots_are_answered() {
+        let camera = CAMERA.replace(
+            "a=sendrecv\r\n",
+            "a=sendonly\r\na=rid:q send\r\na=rid:f send\r\na=simulcast:send q;f\r\n",
+        );
+        let slot = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:2\r\n\
+a=rtcp-mux\r\na=recvonly\r\na=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 nack pli\r\n";
+        let config = VideoConfig {
+            max_sections: 2,
+            max_bitrate_bps: None,
+            ..one()
+        };
+        let (text, negotiated) = answer(
+            &offer("a=group:BUNDLE 0 1 2\r\n", &format!("{camera}{slot}")),
+            &config,
+        );
+        assert!(text.contains("a=group:BUNDLE 0 1 2\r\n"), "{text}");
+        assert!(
+            text.contains("a=rid:q recv\r\na=rid:f recv\r\na=simulcast:recv q;f\r\na=recvonly\r\n"),
+            "{text}"
+        );
+        assert_eq!(negotiated.len(), 2);
+        assert_eq!(negotiated[0].direction, MediaDirection::RecvOnly);
+        assert_eq!(negotiated[0].rids, vec!["q".to_string(), "f".to_string()]);
+        assert_eq!(negotiated[0].local_ssrc, None);
+        // The slot is the peer's receive-only section: this endpoint sends.
+        assert_eq!(negotiated[1].mid, "2");
+        assert_eq!(negotiated[1].direction, MediaDirection::SendOnly);
+        assert_eq!(negotiated[1].local_ssrc, Some(4242));
+        assert!(
+            text.ends_with("a=rtcp-fb:96 nack pli\r\na=sendonly\r\na=msid:rvoip 2\r\na=ssrc:4242 cname:rvoip\r\n"),
+            "{text}"
+        );
+    }
+
+    const LOCAL_OFFER: &str = "v=0\r\no=- 9 1 IN IP4 198.51.100.5\r\ns=Session\r\n\
+c=IN IP4 198.51.100.5\r\nt=0 0\r\n\
+m=audio 20000 UDP/TLS/RTP/SAVP 111\r\na=rtcp-mux\r\na=setup:actpass\r\n\
+a=fingerprint:sha-256 AA:BB\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n";
+
+    #[test]
+    fn a_local_offer_gains_one_bundled_video_section_and_can_drop_it() {
+        let with_video = offer_video(LOCAL_OFFER, true, &one(), 77);
+        assert!(
+            with_video.contains("a=group:BUNDLE audio video\r\n"),
+            "{with_video}"
+        );
+        assert!(
+            with_video
+                .contains("m=audio 20000 UDP/TLS/RTP/SAVP 111\r\na=mid:audio\r\na=rtcp-mux\r\n"),
+            "{with_video}"
+        );
+        assert!(
+            with_video.ends_with(
+                "m=video 20000 UDP/TLS/RTP/SAVPF 96\r\nb=TIAS:1500000\r\na=mid:video\r\n\
+a=setup:actpass\r\na=fingerprint:sha-256 AA:BB\r\na=rtcp-mux\r\n\
+a=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 nack\r\na=rtcp-fb:96 nack pli\r\n\
+a=rtcp-fb:96 ccm fir\r\na=rtcp-fb:96 goog-remb\r\na=sendrecv\r\n\
+a=msid:rvoip video\r\na=ssrc:77 cname:rvoip\r\n"
+            ),
+            "{with_video}"
+        );
+        // Asking again changes nothing: the section and its SSRC are stable.
+        assert_eq!(offer_video(&with_video, true, &one(), 78), with_video);
+
+        let without = offer_video(&with_video, false, &one(), 79);
+        assert!(
+            without.ends_with("m=video 0 UDP/TLS/RTP/SAVPF 96\r\na=mid:video\r\n"),
+            "{without}"
+        );
+        assert!(!without.contains("a=group:BUNDLE"), "{without}");
+        assert_eq!(offer_video(&without, false, &one(), 80), without);
+
+        // Offering again reuses the declined slot and its name.
+        let again = offer_video(&without, true, &one(), 81);
+        assert_eq!(again.matches("m=video").count(), 1, "{again}");
+        assert!(again.contains("a=group:BUNDLE audio video\r\n"), "{again}");
+        assert!(again.contains("a=ssrc:81 cname:rvoip\r\n"), "{again}");
+
+        // No video on a plain-RTP offer.
+        let plain = LOCAL_OFFER.replace("UDP/TLS/RTP/SAVP", "RTP/AVP");
+        assert_eq!(offer_video(&plain, true, &one(), 1), plain);
+    }
+
+    #[test]
+    fn the_peers_answer_decides_what_was_taken() {
+        let ours = offer_video(LOCAL_OFFER, true, &one(), 77);
+        let taken = "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\n\
+m=audio 4000 UDP/TLS/RTP/SAVP 111\r\na=mid:audio\r\n\
+m=video 4000 UDP/TLS/RTP/SAVPF 96\r\na=mid:video\r\na=rtpmap:96 VP8/90000\r\n\
+a=recvonly\r\na=ssrc:5 cname:y\r\n";
+        assert_eq!(
+            answered_video(&ours, taken),
+            vec![NegotiatedVideo {
+                mid: "video".to_string(),
+                payload_type: 96,
+                // The peer only receives, so this endpoint only sends.
+                direction: MediaDirection::SendOnly,
+                rids: Vec::new(),
+                rid_extension_id: None,
+                mid_extension_id: None,
+                local_ssrc: Some(77),
+                remote_ssrcs: vec![5],
+            }]
+        );
+        let declined = taken.replace("m=video 4000", "m=video 0");
+        assert!(answered_video(&ours, &declined).is_empty());
+        let audio_only_answer = "v=0\r\nm=audio 4000 UDP/TLS/RTP/SAVP 111\r\n";
+        assert!(answered_video(&ours, audio_only_answer).is_empty());
+    }
+
+    #[test]
+    fn feedback_packets_are_classified_and_built() {
+        let pli = VideoFeedback::pli(1, 0x0bad_cafe);
+        assert_eq!(pli.len(), 12);
+        assert_eq!(
+            VideoFeedback::parse(&pli),
+            VideoFeedback::Pli {
+                media_ssrc: 0x0bad_cafe
+            }
+        );
+        for bitrate in [0_u64, 150_000, 600_000, 1_500_000, 50_000_000] {
+            let remb = VideoFeedback::remb(1, bitrate, &[7, 8]);
+            assert_eq!(remb.len(), 28);
+            let VideoFeedback::Remb { bitrate_bps } = VideoFeedback::parse(&remb) else {
+                panic!("not a REMB");
+            };
+            // The mantissa has 18 bits: at most 1/2^17 is lost.
+            assert!(bitrate_bps <= bitrate && bitrate - bitrate_bps <= bitrate >> 17);
+        }
+        let nack = [0x81, 205, 0, 3, 0, 0, 0, 1, 0, 0, 0, 9, 0, 5, 0, 0];
+        assert_eq!(
+            VideoFeedback::parse(&nack),
+            VideoFeedback::Nack { media_ssrc: 9 }
+        );
+        let fir = [
+            0x84, 206, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9, 1, 0, 0, 0,
+        ];
+        assert_eq!(
+            VideoFeedback::parse(&fir),
+            VideoFeedback::Fir { media_ssrc: 9 }
+        );
+        assert_eq!(
+            VideoFeedback::parse(&[0x80, 201, 0, 1]),
+            VideoFeedback::Other
+        );
+
+        // A compound datagram: receiver report, then PLI, then NACK.
+        let mut compound = BytesMut::new();
+        compound.put_slice(&[0x80, 201, 0, 1, 0, 0, 0, 1]);
+        compound.put_slice(&pli);
+        compound.put_slice(&nack);
+        let found = feedback_packets(&compound.freeze());
+        assert_eq!(found.len(), 2);
+        assert_eq!(&found[0][..], &pli[..]);
+        assert_eq!(&found[1][..], &nack[..]);
+        // A truncated packet ends the walk without a panic.
+        assert!(feedback_packets(&Bytes::from_static(&[0x81, 206, 0, 9, 0, 0])).is_empty());
+    }
+}

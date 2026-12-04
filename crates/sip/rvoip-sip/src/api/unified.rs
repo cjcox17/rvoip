@@ -2460,6 +2460,13 @@ pub struct Config {
     /// ```
     pub accept_plain_rtp_offers: bool,
 
+    /// Video policy. `None` (the default) declines every offered video
+    /// section. With a policy, a VP8 section bundled with the audio section
+    /// on a DTLS-SRTP leg can be answered; the application moves the packets
+    /// through [`UnifiedCoordinator::video_stream`]. See
+    /// [`VideoConfig`](crate::adapters::video::VideoConfig).
+    pub video: Option<crate::adapters::video::VideoConfig>,
+
     /// How often to sample per-call media quality and publish
     /// [`Event::MediaQualityChanged`](crate::Event::MediaQualityChanged) for
     /// every call that has sent or received RTP.
@@ -3285,6 +3292,7 @@ impl std::fmt::Debug for Config {
             .field("offer_rtcp_mux", &self.offer_rtcp_mux)
             .field("rtcp_mux_required", &self.rtcp_mux_required)
             .field("accept_plain_rtp_offers", &self.accept_plain_rtp_offers)
+            .field("video", &self.video)
             .field("rtcp_non_mux", &self.rtcp_non_mux)
             .field("srtp_keying", &self.srtp_keying)
             .field("dtls_setup_role", &self.dtls_setup_role)
@@ -3475,6 +3483,7 @@ impl Config {
             offer_rtcp_mux: true,
             rtcp_mux_required: false,
             accept_plain_rtp_offers: false,
+            video: None,
             media_quality_interval: None,
             rtcp_non_mux: false,
             rtcp_xr_voip_metrics: false,
@@ -3610,6 +3619,7 @@ impl Config {
             offer_rtcp_mux: true,
             rtcp_mux_required: false,
             accept_plain_rtp_offers: false,
+            video: None,
             media_quality_interval: None,
             rtcp_non_mux: false,
             rtcp_xr_voip_metrics: false,
@@ -9940,6 +9950,7 @@ impl UnifiedCoordinator {
         media_adapter_inner.set_offer_rtcp_mux(config.offer_rtcp_mux);
         media_adapter_inner.set_rtcp_mux_required(config.rtcp_mux_required);
         media_adapter_inner.set_accept_plain_rtp_offers(config.accept_plain_rtp_offers);
+        media_adapter_inner.set_video_config(config.video.clone());
         media_adapter_inner.set_rtcp_non_mux(config.rtcp_non_mux);
         media_adapter_inner.set_rtcp_reporting_policy(
             config.rtcp_xr_voip_metrics,
@@ -12852,6 +12863,64 @@ impl UnifiedCoordinator {
                     fmtp: config.fmtp,
                 },
             ))
+    }
+
+    /// Take or decline offered video on one session, overriding
+    /// [`VideoConfig::enabled_by_default`](crate::adapters::video::VideoConfig::enabled_by_default).
+    /// Call it before the session answers the offer (before accepting an
+    /// incoming call); it applies to every later offer too.
+    pub fn set_video_enabled(&self, session: &SessionId, enabled: bool) {
+        self.media_adapter.set_video_enabled(session, enabled);
+    }
+
+    /// Add video to an established call, or take it out, with a re-INVITE
+    /// from this endpoint. `true` offers one `sendrecv` VP8 section bundled
+    /// on the audio transport; `false` declines the session's live video
+    /// sections. Returns when the re-INVITE is sent; read
+    /// [`negotiated_video`](Self::negotiated_video) after the answer to see
+    /// what the peer took. Needs [`Config::video`] and a DTLS-SRTP leg: on any
+    /// other leg the re-INVITE carries no video.
+    pub async fn renegotiate_video(
+        self: &Arc<Self>,
+        session: &SessionId,
+        video: bool,
+    ) -> Result<()> {
+        self.media_adapter.set_video_offered(session, video);
+        let direction = self
+            .helpers
+            .state_machine
+            .store
+            .get_session(session)
+            .await
+            .map(|state| state.local_media_direction)
+            .unwrap_or(crate::types::MediaDirection::SendRecv);
+        let sdp = self
+            .media_adapter
+            .generate_local_sdp_offer(session, direction)
+            .await?;
+        crate::api::send::ReInviteBuilder::new(Arc::clone(self), session.clone())
+            .with_sdp(sdp)
+            .send()
+            .await
+    }
+
+    /// The video sections the session's last answer agreed to. Empty when it
+    /// has none.
+    pub fn negotiated_video(
+        &self,
+        session: &SessionId,
+    ) -> Vec<crate::adapters::video::NegotiatedVideo> {
+        self.media_adapter.negotiated_video(session)
+    }
+
+    /// Open the session's video: every RTP and RTCP feedback packet that
+    /// arrives on its negotiated video sections, and sending on them.
+    /// Fails when the session has no negotiated video section.
+    pub async fn video_stream(
+        &self,
+        session: &SessionId,
+    ) -> Result<crate::adapters::video::VideoStream> {
+        self.media_adapter.video_stream(session).await
     }
 
     /// Exact number of range-backed RTP/RTCP ports currently leased by SIP

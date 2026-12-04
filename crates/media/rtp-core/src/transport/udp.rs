@@ -29,6 +29,27 @@ use tracing::{debug, error, info, trace, warn};
 /// 500 ms covers the worst-case spacing between the three retransmits
 /// while keeping the seen-set bounded under sustained DTMF traffic.
 const DTMF_DEDUP_TTL: Duration = Duration::from_millis(500);
+
+/// Extra-media packets buffered per subscriber before the oldest is dropped:
+/// about four seconds of one 1.2 Mbps video stream.
+const EXTRA_MEDIA_CHANNEL_CAPACITY: usize = 512;
+
+/// One packet of an extra payload type (see
+/// [`UdpRtpTransport::set_extra_payload_types`]).
+#[derive(Debug, Clone)]
+pub struct ExtraMediaPacket {
+    /// The packet as received, header extensions included.
+    pub packet: RtpPacket,
+    /// Where it came from.
+    pub source: SocketAddr,
+}
+
+fn is_extra_payload_type(words: &[AtomicU64; 2], payload_type: u8) -> bool {
+    payload_type < 128
+        && words[usize::from(payload_type / 64)].load(Ordering::Acquire)
+            & (1 << (payload_type % 64))
+            != 0
+}
 const RTP_DROP_LOG_INITIAL: u64 = 5;
 const RTP_DROP_LOG_EVERY: u64 = 1_000;
 const RTP_MALFORMED_WARN_EVERY: u64 = 10_000;
@@ -511,6 +532,13 @@ pub struct UdpRtpTransport {
     /// Makes allocator release idempotent across explicit close and Drop.
     allocator_release_started: AtomicBool,
 
+    /// Payload types (bit `n` of word `n / 64`) carried on this transport
+    /// beside the session's own stream: a bundled video section. Their
+    /// packets are delivered whole on [`Self::subscribe_extra_media`] and
+    /// never reach the session's stream, statistics or jitter state.
+    extra_payload_types: Arc<[AtomicU64; 2]>,
+    extra_media_tx: broadcast::Sender<ExtraMediaPacket>,
+
     /// Outbound SRTP context (RFC 4568 / RFC 3711). When `Some`, every
     /// outbound RTP packet is wrapped with `SrtpContext::protect`
     /// before being sent on the wire. When `None`, plain RTP — keeps
@@ -745,6 +773,8 @@ impl UdpRtpTransport {
             srtp_context_generation: Arc::new(AtomicU64::new(0)),
             srtp_context_update: Arc::new(parking_lot::Mutex::new(())),
             allocator_release_started: AtomicBool::new(false),
+            extra_payload_types: Arc::new([AtomicU64::new(0), AtomicU64::new(0)]),
+            extra_media_tx: broadcast::channel(EXTRA_MEDIA_CHANNEL_CAPACITY).0,
             srtp_send: Arc::new(parking_lot::Mutex::new(None)),
             srtp_recv: Arc::new(parking_lot::Mutex::new(None)),
             dtmf_seen: Arc::new(DashMap::new()),
@@ -796,6 +826,8 @@ impl UdpRtpTransport {
         let srtp_recv = self.srtp_recv.clone();
         let secure_media_required = self.secure_media_required.clone();
         let dtmf_seen = self.dtmf_seen.clone();
+        let extra_payload_types = self.extra_payload_types.clone();
+        let extra_media_tx = self.extra_media_tx.clone();
         let symmetric_rtp_policy = self.symmetric_rtp_policy;
         let symmetric_rtp_counters = self.symmetric_rtp_counters.clone();
         let symmetric_rtp_latched = self.symmetric_rtp_latched.clone();
@@ -1027,6 +1059,9 @@ impl UdpRtpTransport {
                                 );
                                     first_inbound_rtp_logged = true;
                                 }
+                                // Whether the packet is authenticated: it
+                                // came through an SRTP receive context.
+                                let authenticated = srtp_guard.is_some();
                                 let parse_result: Result<RtpPacket> = if let Some(ctx) =
                                     srtp_guard.as_mut()
                                 {
@@ -1073,6 +1108,43 @@ impl UdpRtpTransport {
                                                 signalled_rtp_addr.load().as_deref().copied(),
                                             );
                                             observed_symmetric_generation = generation;
+                                        }
+                                        // A payload type registered as extra media
+                                        // (a bundled video section) is handed over
+                                        // whole, header extensions included, and
+                                        // kept away from the session's own stream.
+                                        // It is checked before anything reads the
+                                        // payload type (telephone-event below), and:
+                                        // - only an authenticated packet is
+                                        //   delivered, so nothing in the clear gets
+                                        //   through before the leg is keyed;
+                                        // - it never moves the symmetric-RTP latch,
+                                        //   which follows the session's own stream
+                                        //   alone: a second SSRC on the tuple cannot
+                                        //   break or steal the latch. It is taken
+                                        //   only from the latched source.
+                                        if is_extra_payload_type(
+                                            &extra_payload_types,
+                                            packet.header.payload_type,
+                                        ) {
+                                            // Before the session's stream has latched
+                                            // a source, only the address signalling
+                                            // (or ICE) named is the peer.
+                                            let from_peer = !symmetric_rtp_policy.enabled
+                                                || match symmetric_rtp.latched_address() {
+                                                    Some(latched) => latched == addr,
+                                                    None => remote_rtp_addr
+                                                        .load()
+                                                        .as_deref()
+                                                        .is_some_and(|peer| *peer == addr),
+                                                };
+                                            if authenticated && from_peer {
+                                                let _ = extra_media_tx.send(ExtraMediaPacket {
+                                                    packet,
+                                                    source: addr,
+                                                });
+                                            }
+                                            continue;
                                         }
                                         let decision = symmetric_rtp.observe(
                                             addr,
@@ -1652,6 +1724,31 @@ impl UdpRtpTransport {
     /// Whether the receive loop is still running.
     pub fn is_receiving(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+
+    /// Deliver packets of these payload types on
+    /// [`Self::subscribe_extra_media`] instead of to the session. Replaces
+    /// the previous set; an empty slice ends the diversion. Payload types
+    /// above 127 do not exist and are ignored.
+    pub fn set_extra_payload_types(&self, payload_types: &[u8]) {
+        let mut words = [0_u64; 2];
+        for payload_type in payload_types.iter().copied().filter(|pt| *pt < 128) {
+            words[usize::from(payload_type / 64)] |= 1 << (payload_type % 64);
+        }
+        for (slot, word) in self.extra_payload_types.iter().zip(words) {
+            slot.store(word, Ordering::Release);
+        }
+    }
+
+    /// Packets of the payload types set with
+    /// [`Self::set_extra_payload_types`], exactly as received. Only packets
+    /// that came through the SRTP receive context, from the source the
+    /// session's own stream is latched to (before it has latched: from the
+    /// signalled or ICE-selected address), are delivered; the rest are
+    /// dropped. Extra media never moves that latch. A subscriber that falls behind loses the
+    /// oldest packets (`RecvError::Lagged`).
+    pub fn subscribe_extra_media(&self) -> broadcast::Receiver<ExtraMediaPacket> {
+        self.extra_media_tx.subscribe()
     }
 
     /// Subscribe to transport events
@@ -3604,6 +3701,274 @@ mod tests {
             "auth-failed packet must be silently dropped (got event {:?})",
             waited
         );
+    }
+
+    fn audio_again() -> RtpPacket {
+        static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(2);
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        RtpPacket::new(
+            RtpHeader::new(0, sequence, u32::from(sequence) * 160, 0x000a_0d10),
+            Bytes::from_static(&[0xff; 160]),
+        )
+    }
+
+    /// Extra media is never delivered in the clear: without an SRTP receive
+    /// context the packet is dropped, whatever the transport's policy.
+    #[tokio::test]
+    async fn extra_media_in_the_clear_is_dropped() {
+        let config = |name: &str| RtpTransportConfig {
+            local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+            local_rtcp_addr: None,
+            symmetric_rtp: true,
+            rtcp_mux: true,
+            session_id: Some(name.to_string()),
+            use_port_allocator: false,
+            buffer_config: Default::default(),
+        };
+        let sender = UdpRtpTransport::new(config("clear-sender")).await.unwrap();
+        let receiver = UdpRtpTransport::new(config("clear-receiver"))
+            .await
+            .unwrap();
+        receiver.set_extra_payload_types(&[96]);
+        let mut events = receiver.subscribe();
+        let mut extra = receiver.subscribe_extra_media();
+        let receiver_addr = receiver.local_rtp_addr().unwrap();
+        let audio = RtpPacket::new(
+            RtpHeader::new(0, 1, 160, 0x0102_0304),
+            Bytes::from_static(&[0xff; 160]),
+        );
+        sender.send_rtp(&audio, receiver_addr).await.unwrap();
+        let video = RtpPacket::new(
+            RtpHeader::new(96, 7, 90_000, 0x0bad_cafe),
+            Bytes::from_static(b"clear video"),
+        );
+        sender.send_rtp(&video, receiver_addr).await.unwrap();
+        // The clear audio packet is delivered as it always was.
+        let event = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(RtpEvent::MediaReceived { payload_type, .. }) = events.recv().await {
+                    return payload_type;
+                }
+            }
+        })
+        .await
+        .expect("audio packet");
+        assert_eq!(event, 0);
+        // The clear video packet goes nowhere: not to the consumer of extra
+        // media and not to the session.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), extra.recv())
+                .await
+                .is_err()
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(100), async {
+            loop {
+                if let Ok(RtpEvent::MediaReceived {
+                    payload_type: 96, ..
+                }) = events.recv().await
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .is_err());
+    }
+
+    /// A payload type registered as extra media (a bundled video section)
+    /// arrives whole on its own channel, header extensions included, through
+    /// SRTP, and never as a `MediaReceived` event of the session's stream.
+    /// Every other payload type is delivered as before.
+    #[tokio::test]
+    async fn extra_payload_types_are_delivered_whole_and_kept_from_the_session() {
+        let config = |name: &str| RtpTransportConfig {
+            local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+            local_rtcp_addr: None,
+            symmetric_rtp: true,
+            rtcp_mux: true,
+            session_id: Some(name.to_string()),
+            use_port_allocator: false,
+            buffer_config: Default::default(),
+        };
+        let sender = UdpRtpTransport::new(config("extra-sender")).await.unwrap();
+        let receiver = UdpRtpTransport::new(config("extra-receiver"))
+            .await
+            .unwrap();
+        let (send, recv) = make_srtp_ctx_pair();
+        let (unused_send, unused_recv) = make_srtp_ctx_pair();
+        sender.set_srtp_contexts(send, unused_recv).await.unwrap();
+        receiver.set_srtp_contexts(unused_send, recv).await.unwrap();
+        sender.require_secure_media();
+        receiver.require_secure_media();
+
+        receiver.set_extra_payload_types(&[96, 200]);
+        let mut events = receiver.subscribe();
+        let mut extra = receiver.subscribe_extra_media();
+        let receiver_addr = receiver.local_rtp_addr().unwrap();
+
+        // The session's own stream latches the source first; extra media
+        // from anywhere else is not delivered.
+        let audio = RtpPacket::new(
+            RtpHeader::new(0, 1, 160, 0x000a_0d10),
+            Bytes::from_static(&[0xff; 160]),
+        );
+        sender.send_rtp(&audio, receiver_addr).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(RtpEvent::MediaReceived { payload_type, .. }) = events.recv().await {
+                    return payload_type;
+                }
+            }
+        })
+        .await
+        .expect("audio packet");
+        assert_eq!(first, 0);
+
+        let mut video_header = RtpHeader::new(96, 7, 90_000, 0x0bad_cafe);
+        video_header.marker = true;
+        let mut extensions = crate::packet::extension::RtpHeaderExtensions::new_one_byte();
+        extensions
+            .add_extension(4, Bytes::from_static(b"q"))
+            .unwrap();
+        video_header.extension = true;
+        video_header.extensions = Some(extensions);
+        let video = RtpPacket::new(video_header, Bytes::from_static(b"vp8 payload"));
+        sender.send_rtp(&video, receiver_addr).await.unwrap();
+        sender
+            .send_rtp(&audio_again(), receiver_addr)
+            .await
+            .unwrap();
+
+        let got = tokio::time::timeout(Duration::from_secs(2), extra.recv())
+            .await
+            .expect("extra media packet")
+            .unwrap();
+        assert_eq!(got.packet.header.payload_type, 96);
+        assert_eq!(got.packet.header.sequence_number, 7);
+        assert_eq!(got.packet.header.ssrc, 0x0bad_cafe);
+        assert!(got.packet.header.marker);
+        assert_eq!(&got.packet.payload[..], b"vp8 payload");
+        let rid = got
+            .packet
+            .header
+            .extensions
+            .as_ref()
+            .and_then(|extensions| extensions.get_extension(4))
+            .expect("header extension survives");
+        assert_eq!(&rid.data[..], b"q");
+
+        // The session's event stream sees the next audio packet and no video.
+        let event = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(RtpEvent::MediaReceived { payload_type, .. }) = events.recv().await {
+                    return payload_type;
+                }
+            }
+        })
+        .await
+        .expect("audio packet");
+        assert_eq!(event, 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), extra.recv())
+                .await
+                .is_err(),
+            "audio must not be delivered as extra media"
+        );
+
+        // A second SSRC on the extra payload type is delivered too, and the
+        // session's stream stays latched: audio still arrives after it.
+        let layer = RtpPacket::new(
+            RtpHeader::new(96, 900, 90_000, 0x0bad_f00d),
+            Bytes::from_static(b"second layer"),
+        );
+        sender.send_rtp(&layer, receiver_addr).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), extra.recv())
+            .await
+            .expect("second SSRC")
+            .unwrap();
+        assert_eq!(got.packet.header.ssrc, 0x0bad_f00d);
+        sender
+            .send_rtp(&audio_again(), receiver_addr)
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(RtpEvent::MediaReceived { payload_type, .. }) = events.recv().await {
+                    return payload_type;
+                }
+            }
+        })
+        .await
+        .expect("audio after a second video SSRC");
+        assert_eq!(event, 0);
+
+        // Extra media from another socket is dropped even when it is
+        // correctly protected: it is not from the latched source.
+        let other = UdpRtpTransport::new(config("extra-other")).await.unwrap();
+        let (other_send, other_recv) = make_srtp_ctx_pair();
+        other
+            .set_srtp_contexts(other_send, other_recv)
+            .await
+            .unwrap();
+        other.require_secure_media();
+        let spoof = RtpPacket::new(
+            RtpHeader::new(96, 901, 93_000, 0x0bad_f00d),
+            Bytes::from_static(b"spoofed"),
+        );
+        other.send_rtp(&spoof, receiver_addr).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), extra.recv())
+                .await
+                .is_err(),
+            "extra media from an unlatched source was delivered"
+        );
+
+        // Payload type 101 registered as extra media is video, not DTMF.
+        receiver.set_extra_payload_types(&[96, 101]);
+        let on_101 = RtpPacket::new(
+            RtpHeader::new(101, 902, 96_000, 0x0bad_cafe),
+            Bytes::from_static(&[1, 0x80, 0, 160, 9, 9]),
+        );
+        sender.send_rtp(&on_101, receiver_addr).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), extra.recv())
+            .await
+            .expect("payload type 101 as extra media")
+            .unwrap();
+        assert_eq!(got.packet.header.payload_type, 101);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), async {
+                loop {
+                    if let Ok(RtpEvent::DtmfEvent { .. }) = events.recv().await {
+                        return;
+                    }
+                }
+            })
+            .await
+            .is_err(),
+            "extra media on payload type 101 was read as a telephone event"
+        );
+
+        // Clearing the set returns the payload type to the session.
+        receiver.set_extra_payload_types(&[]);
+        let mut again = RtpHeader::new(96, 903, 99_000, 0x0bad_cafe);
+        again.marker = false;
+        sender
+            .send_rtp(
+                &RtpPacket::new(again, Bytes::from_static(b"x")),
+                receiver_addr,
+            )
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(RtpEvent::MediaReceived { payload_type, .. }) = events.recv().await {
+                    return payload_type;
+                }
+            }
+        })
+        .await
+        .expect("payload type 96 back on the session");
+        assert_eq!(event, 96);
     }
 
     /// Build a 4-byte RFC 4733 telephone-event wire payload.
