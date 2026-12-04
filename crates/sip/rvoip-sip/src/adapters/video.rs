@@ -93,16 +93,14 @@ pub struct NegotiatedVideo {
 /// everything a negotiation produces belongs to the generation that
 /// produced it (`K`, the adapter's negotiation key): staged video,
 /// committed video and diverted payload types are all keyed by it, and
-/// discarding or cleaning up one generation cannot touch another's. A read
-/// by `SessionId` answers for the newest generation the registry has seen.
+/// discarding or cleaning up one generation cannot touch another's. Reads
+/// name the generation too: the registry does not know which generation of
+/// a `SessionId` is the current one, only the session store does, so a
+/// caller without a key resolves the session's lifecycle handle first.
 pub(crate) struct VideoRegistry<K> {
     enabled: DashMap<SessionId, bool>,
     /// Whether this endpoint's own offers carry a video section.
     offered: DashMap<SessionId, bool>,
-    /// The generations of a session that have video state, oldest first. A
-    /// generation is added when it first stages or offers video, which a
-    /// stale one did before its successor existed.
-    generations: DashMap<SessionId, Vec<K>>,
     /// Committed video.
     negotiated: DashMap<K, Vec<NegotiatedVideo>>,
     /// Video of a negotiation that is staged and not yet committed.
@@ -120,7 +118,6 @@ impl<K: Eq + std::hash::Hash> Default for VideoRegistry<K> {
         Self {
             enabled: DashMap::new(),
             offered: DashMap::new(),
-            generations: DashMap::new(),
             negotiated: DashMap::new(),
             staged: DashMap::new(),
             seen_payload_types: DashMap::new(),
@@ -142,27 +139,11 @@ impl<K: Clone + Eq + std::hash::Hash> VideoRegistry<K> {
             .map_or(config.enabled_by_default, |entry| *entry.value())
     }
 
-    /// The newest generation of the session with video state.
-    fn current(&self, session: &SessionId) -> Option<K> {
-        self.generations
-            .get(session)
-            .and_then(|generations| generations.last().cloned())
-    }
-
-    fn seen(&self, owner: &K, session: &SessionId) {
-        let mut generations = self.generations.entry(session.clone()).or_default();
-        if !generations.contains(owner) {
-            generations.push(owner.clone());
-        }
-    }
-
-    pub(crate) fn negotiated(&self, session: &SessionId) -> Vec<NegotiatedVideo> {
-        self.current(session)
-            .and_then(|owner| {
-                self.negotiated
-                    .get(&owner)
-                    .map(|entry| entry.value().clone())
-            })
+    /// The committed video of `owner`'s generation.
+    pub(crate) fn negotiated(&self, owner: &K) -> Vec<NegotiatedVideo> {
+        self.negotiated
+            .get(owner)
+            .map(|entry| entry.value().clone())
             .unwrap_or_default()
     }
 
@@ -176,12 +157,8 @@ impl<K: Clone + Eq + std::hash::Hash> VideoRegistry<K> {
 
     /// Hold the video of `owner`'s negotiation until it commits or is
     /// discarded.
-    pub(crate) fn stage(&self, owner: &K, session: &SessionId, sections: Vec<NegotiatedVideo>) {
-        self.note_payload_types(
-            owner,
-            session,
-            sections.iter().map(|video| video.payload_type),
-        );
+    pub(crate) fn stage(&self, owner: &K, sections: Vec<NegotiatedVideo>) {
+        self.note_payload_types(owner, sections.iter().map(|video| video.payload_type));
         self.staged.insert(owner.clone(), sections);
     }
 
@@ -206,10 +183,8 @@ impl<K: Clone + Eq + std::hash::Hash> VideoRegistry<K> {
     pub(crate) fn note_payload_types(
         &self,
         owner: &K,
-        session: &SessionId,
         payload_types: impl IntoIterator<Item = u8>,
     ) {
-        self.seen(owner, session);
         let mut seen = self.seen_payload_types.entry(owner.clone()).or_default();
         for payload_type in payload_types {
             if !seen.contains(&payload_type) {
@@ -218,43 +193,37 @@ impl<K: Clone + Eq + std::hash::Hash> VideoRegistry<K> {
         }
     }
 
-    /// Every payload type to keep away from the session's audio stream.
-    pub(crate) fn diverted_payload_types(&self, session: &SessionId) -> Vec<u8> {
-        self.current(session)
-            .and_then(|owner| {
-                self.seen_payload_types
-                    .get(&owner)
-                    .map(|entry| entry.value().clone())
-            })
+    /// Every payload type to keep away from the audio stream of `owner`'s
+    /// generation.
+    pub(crate) fn diverted_payload_types(&self, owner: &K) -> Vec<u8> {
+        self.seen_payload_types
+            .get(owner)
+            .map(|entry| entry.value().clone())
             .unwrap_or_default()
     }
 
     /// The generation `owner` of `session` is gone: drop what it staged,
     /// its committed video and its diverted payload types, and nothing of
-    /// any other generation. The per-session switches go with the last
-    /// generation (`last`): a newer one that reuses the `SessionId` keeps
-    /// those set for it.
+    /// any other generation. The per-session switches go only when `owner`
+    /// is the session's current generation, or the session has none
+    /// (`last`): a newer one that reuses the `SessionId` keeps those set
+    /// for it.
     pub(crate) fn forget(&self, owner: &K, session: &SessionId, last: bool) {
         self.staged.remove(owner);
         self.negotiated.remove(owner);
         self.seen_payload_types.remove(owner);
-        let none_left = {
-            match self.generations.get_mut(session) {
-                Some(mut generations) => {
-                    generations.retain(|generation| generation != owner);
-                    generations.is_empty()
-                }
-                None => true,
-            }
-        };
-        if none_left {
-            self.generations
-                .remove_if(session, |_, left| left.is_empty());
-            if last {
-                self.offered.remove(session);
-                self.enabled.remove(session);
-            }
+        if last {
+            self.offered.remove(session);
+            self.enabled.remove(session);
         }
+    }
+
+    /// Whether nothing is held for `owner`'s generation.
+    #[cfg(test)]
+    pub(crate) fn holds_nothing_of(&self, owner: &K) -> bool {
+        !self.staged.contains_key(owner)
+            && !self.negotiated.contains_key(owner)
+            && !self.seen_payload_types.contains_key(owner)
     }
 }
 
@@ -1264,31 +1233,31 @@ m=video 4000 UDP/TLS/RTP/SAVPF 111\r\na=mid:video\r\na=rtpmap:111 VP8/90000\r\n"
         let registry: VideoRegistry<u8> = VideoRegistry::default();
         let session = SessionId("staged".into());
         let (_, video) = answer(&offer("a=group:BUNDLE 0 1\r\n", CAMERA), &one());
-        registry.stage(&1, &session, video.clone());
-        assert!(registry.negotiated(&session).is_empty());
+        registry.stage(&1, video.clone());
+        assert!(registry.negotiated(&1).is_empty());
         // The payload type is kept away from audio from the moment it is
         // staged, and stays so after a rollback.
-        assert_eq!(registry.diverted_payload_types(&session), vec![96]);
+        assert_eq!(registry.diverted_payload_types(&1), vec![96]);
         registry.discard_staged(&1);
-        assert!(registry.negotiated(&session).is_empty());
+        assert!(registry.negotiated(&1).is_empty());
         assert!(registry.commit_staged(&1).is_none());
-        assert_eq!(registry.diverted_payload_types(&session), vec![96]);
+        assert_eq!(registry.diverted_payload_types(&1), vec![96]);
 
-        registry.stage(&1, &session, video.clone());
+        registry.stage(&1, video.clone());
         assert_eq!(registry.commit_staged(&1), Some(video.clone()));
-        assert_eq!(registry.negotiated(&session), video);
+        assert_eq!(registry.negotiated(&1), video);
         // A later negotiation that fails leaves the committed video alone.
-        registry.stage(&1, &session, Vec::new());
+        registry.stage(&1, Vec::new());
         registry.discard_staged(&1);
-        assert_eq!(registry.negotiated(&session), video);
+        assert_eq!(registry.negotiated(&1), video);
         // One that commits without video removes it; the payload type stays
         // diverted.
-        registry.stage(&1, &session, Vec::new());
+        registry.stage(&1, Vec::new());
         registry.commit_staged(&1);
-        assert!(registry.negotiated(&session).is_empty());
-        assert_eq!(registry.diverted_payload_types(&session), vec![96]);
+        assert!(registry.negotiated(&1).is_empty());
+        assert_eq!(registry.diverted_payload_types(&1), vec![96]);
         registry.forget(&1, &session, true);
-        assert!(registry.diverted_payload_types(&session).is_empty());
+        assert!(registry.diverted_payload_types(&1).is_empty());
     }
 
     #[test]
@@ -1300,28 +1269,78 @@ m=video 4000 UDP/TLS/RTP/SAVPF 111\r\na=mid:video\r\na=rtpmap:111 VP8/90000\r\n"
         let (_, video) = answer(&offer("a=group:BUNDLE 0 1\r\n", CAMERA), &one());
 
         // 2 has video staged: a discard or a cleanup of 1 does not drop it.
-        registry.stage(&1, &session, video.clone());
+        registry.stage(&1, video.clone());
         registry.set_offered(&session, true);
-        registry.stage(&2, &session, video.clone());
+        registry.stage(&2, video.clone());
         registry.discard_staged(&1);
         registry.forget(&1, &session, false);
-        assert_eq!(registry.diverted_payload_types(&session), vec![96]);
+        assert_eq!(registry.diverted_payload_types(&2), vec![96]);
         assert_eq!(registry.offered(&session), Some(true));
         assert_eq!(registry.commit_staged(&2), Some(video.clone()));
 
         // 2 has video committed: the same holds, also for a stale
         // negotiation of 1 that is discarded.
-        registry.stage(&1, &session, Vec::new());
+        registry.stage(&1, Vec::new());
         registry.discard_staged(&1);
         registry.forget(&1, &session, false);
-        assert_eq!(registry.negotiated(&session), video);
-        assert_eq!(registry.diverted_payload_types(&session), vec![96]);
+        assert_eq!(registry.negotiated(&2), video);
+        assert_eq!(registry.diverted_payload_types(&2), vec![96]);
 
         // 2's own cleanup, as the last generation, clears everything.
         registry.forget(&2, &session, true);
-        assert!(registry.negotiated(&session).is_empty());
-        assert!(registry.diverted_payload_types(&session).is_empty());
+        assert!(registry.negotiated(&2).is_empty());
+        assert!(registry.diverted_payload_types(&2).is_empty());
         assert!(registry.offered(&session).is_none());
+    }
+
+    #[test]
+    fn a_stale_generation_touching_video_later_does_not_shadow_the_current_one() {
+        // Generation 2 reuses the SessionId of generation 1, which is stale
+        // but still running: it stages and offers video after 2 did, also
+        // after its own cleanup.
+        let registry: VideoRegistry<u8> = VideoRegistry::default();
+        let session = SessionId("shadowed".into());
+        let (_, video) = answer(&offer("a=group:BUNDLE 0 1\r\n", CAMERA), &one());
+        registry.set_offered(&session, true);
+        registry.set_enabled(&session, true);
+        registry.stage(&2, video.clone());
+        registry.commit_staged(&2);
+        registry.note_payload_types(&2, [97]);
+
+        // 1 stages "no video" and offers another payload type after 2.
+        registry.stage(&1, Vec::new());
+        registry.commit_staged(&1);
+        registry.note_payload_types(&1, [100]);
+        assert_eq!(registry.negotiated(&2), video);
+        assert_eq!(registry.diverted_payload_types(&2), vec![96, 97]);
+        assert_eq!(registry.diverted_payload_types(&1), vec![100]);
+
+        // 1's cleanup runs, not as the current generation, and 1 touches
+        // video once more after it.
+        registry.forget(&1, &session, false);
+        assert!(registry.holds_nothing_of(&1));
+        registry.stage(&1, Vec::new());
+        registry.note_payload_types(&1, [101]);
+        assert_eq!(registry.negotiated(&2), video);
+        assert_eq!(registry.diverted_payload_types(&2), vec![96, 97]);
+        assert_eq!(registry.offered(&session), Some(true));
+        assert!(registry.enabled(&session, Some(&VideoConfig::default())));
+        // 2 staging again is still 2's own.
+        registry.stage(&2, video.clone());
+        assert_eq!(registry.commit_staged(&2), Some(video.clone()));
+        assert_eq!(registry.negotiated(&2), video);
+
+        // 2's cleanup, as the current generation, leaves nothing of 2 and
+        // no switch for a later generation to inherit.
+        registry.forget(&2, &session, true);
+        assert!(registry.holds_nothing_of(&2));
+        assert!(registry.negotiated(&2).is_empty());
+        assert!(registry.diverted_payload_types(&2).is_empty());
+        assert!(registry.offered(&session).is_none());
+        assert!(!registry.enabled(&session, Some(&VideoConfig::default())));
+        // What 1 left after its own cleanup goes with a repeat of it.
+        registry.forget(&1, &session, false);
+        assert!(registry.holds_nothing_of(&1));
     }
 
     #[test]
