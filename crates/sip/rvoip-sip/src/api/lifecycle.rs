@@ -2184,6 +2184,8 @@ pub(crate) struct SessionEventPublisher {
     renegotiation_completion_tx: tokio::sync::broadcast::Sender<RenegotiationCompletion>,
     control_sink: Option<SessionControlSink>,
     exact_terminal_claims: ExactTerminalClaims,
+    /// [`crate::api::unified::Config::public_info_responses`].
+    public_info_responses: bool,
 }
 
 #[derive(Clone)]
@@ -2222,6 +2224,7 @@ impl SessionEventPublisher {
             renegotiation_completion_tx,
             control_sink: None,
             exact_terminal_claims: ExactTerminalClaims::default(),
+            public_info_responses: false,
         }
     }
 
@@ -2231,6 +2234,12 @@ impl SessionEventPublisher {
         claimed: Arc<AtomicBool>,
     ) -> Self {
         self.control_sink = Some(SessionControlSink { sender, claimed });
+        self
+    }
+
+    /// [`crate::api::unified::Config::public_info_responses`].
+    pub(crate) fn with_public_info_responses(mut self, enabled: bool) -> Self {
+        self.public_info_responses = enabled;
         self
     }
 
@@ -2346,6 +2355,20 @@ impl SessionEventPublisher {
         let observation = sanitize_session_api_observation(&event);
         let control_result = self.offer_to_control_owner(&event, lifecycle_handle);
         if control_result == SessionControlAdmission::NoOwner {
+            // `Config::public_info_responses`: an inbound INFO with no
+            // control owner keeps its response capability on the public
+            // copy, so an application reading the ordinary `events()` stream
+            // can answer it on its exact server transaction
+            // (`IncomingRequest::respond`). The first answer wins; an INFO
+            // nobody answers gets the deadline registry's fallback (501
+            // after `EXACT_RESPONSE_OWNER_DEADLINE`). Every other method,
+            // and every INFO without the setting, is unchanged.
+            if self.public_info_responses && matches!(event, Event::InfoReceived { .. }) {
+                let _ = self
+                    .dispatcher
+                    .publish_best_effort(SessionApiCrossCrateEvent::new(event));
+                return Ok(());
+            }
             let _ = self
                 .dispatcher
                 .publish_best_effort(SessionApiCrossCrateEvent::new(observation));
@@ -3043,6 +3066,7 @@ mod tests {
             renegotiation_completion_tx,
             control_sink: None,
             exact_terminal_claims: ExactTerminalClaims::default(),
+            public_info_responses: false,
         };
         let call_id = SessionId::from_string("best-effort-saturated-admission");
         let release_ran = Arc::new(AtomicBool::new(false));

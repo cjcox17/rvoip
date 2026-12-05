@@ -2007,6 +2007,18 @@ pub struct Config {
     /// final response path.
     pub fast_auto_accept_incoming_calls: bool,
 
+    /// Whether an inbound in-dialog INFO delivered on the ordinary
+    /// [`UnifiedCoordinator::events`] stream keeps its response capability
+    /// while no control owner ([`UnifiedCoordinator::events_with_control`])
+    /// exists, so the application answers it with
+    /// [`crate::IncomingRequest::respond`] on its exact server transaction.
+    ///
+    /// Default: `false`: such an INFO is answered `503` by the stack and the
+    /// public copy cannot be answered. With `true`, the first answer wins;
+    /// an INFO nobody answers gets the stack's fallback `501` after the
+    /// exact-response deadline (5 s). Every other method is unchanged.
+    pub public_info_responses: bool,
+
     /// Maximum seconds a locally-initiated setup teardown state may wait for
     /// its matching dialog event before rvoip-sip synthesizes the existing
     /// `DialogTimeout` transition and releases local resources.
@@ -3231,6 +3243,7 @@ impl std::fmt::Debug for Config {
                 "fast_auto_accept_incoming_calls",
                 &self.fast_auto_accept_incoming_calls,
             )
+            .field("public_info_responses", &self.public_info_responses)
             .field(
                 "setup_teardown_timeout_secs",
                 &self.setup_teardown_timeout_secs,
@@ -3442,6 +3455,7 @@ impl Config {
             auto_180_ringing: true,
             auto_100_trying: true,
             fast_auto_accept_incoming_calls: false,
+            public_info_responses: false,
             setup_teardown_timeout_secs: Self::DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS,
             active_call_no_media_timeout_secs: 0,
             active_call_media_idle_timeout_secs: 0,
@@ -3578,6 +3592,7 @@ impl Config {
             auto_180_ringing: true,
             auto_100_trying: true,
             fast_auto_accept_incoming_calls: false,
+            public_info_responses: false,
             setup_teardown_timeout_secs: Self::DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS,
             active_call_no_media_timeout_secs: 0,
             active_call_media_idle_timeout_secs: 0,
@@ -4617,6 +4632,14 @@ impl Config {
     /// this option sends the final answer before app callbacks run.
     pub fn with_fast_auto_accept_incoming_calls(mut self, enabled: bool) -> Self {
         self.fast_auto_accept_incoming_calls = enabled;
+        self
+    }
+
+    /// Let the application answer an inbound INFO it reads on the ordinary
+    /// event stream when no control owner exists
+    /// ([`Config::public_info_responses`]).
+    pub fn with_public_info_responses(mut self, enabled: bool) -> Self {
+        self.public_info_responses = enabled;
         self
     }
 
@@ -10047,7 +10070,8 @@ impl UnifiedCoordinator {
             config.session_event_dispatcher_workers,
             config.session_event_dispatcher_channel_capacity,
         )
-        .with_control_sink(session_control_tx, Arc::clone(&session_control_claimed));
+        .with_control_sink(session_control_tx, Arc::clone(&session_control_claimed))
+        .with_public_info_responses(config.public_info_responses);
         state_machine.init_exact_api_event_publisher(app_event_publisher.clone());
         media_adapter
             .set_app_event_publisher(app_event_publisher.clone())
