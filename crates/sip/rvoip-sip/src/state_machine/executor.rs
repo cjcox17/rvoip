@@ -3624,7 +3624,7 @@ impl StateMachine {
                 // never let a duplicate response action author the wire.
                 continue;
             }
-            if self.should_skip_action(action) {
+            if self.should_skip_action(action, &event, &session) {
                 continue;
             }
             #[cfg(test)]
@@ -3645,6 +3645,11 @@ impl StateMachine {
 
             let (success, error_opt, exec_error) = match result {
                 Ok(outcome) => {
+                    if matches!(action, Action::SendSIPResponse(180, _))
+                        && session.pending_response_status_override.is_none()
+                    {
+                        session.ringing_sent = true;
+                    }
                     actions_executed.push(action.clone());
                     queued_follow_up_events.extend(outcome.follow_up_events);
                     deferred_effects.extend(outcome.deferred_effects);
@@ -3706,7 +3711,7 @@ impl StateMachine {
                     && !terminal_exact_response_completed
                     && !authors_final_response
                     && transition.actions[action_index + 1..].iter().any(|later| {
-                        !self.should_skip_action(later)
+                        !self.should_skip_action(later, &event, &session)
                             && action_authors_final_response(later, &session)
                     });
                 let retryable_pre_wire_failure =
@@ -3946,8 +3951,21 @@ impl StateMachine {
         })
     }
 
-    fn should_skip_action(&self, action: &Action) -> bool {
-        matches!(action, Action::SendSIPResponse(180, _)) && !self.auto_180_ringing
+    fn should_skip_action(
+        &self,
+        action: &Action,
+        event: &EventType,
+        session: &SessionState,
+    ) -> bool {
+        if !matches!(action, Action::SendSIPResponse(180, _)) {
+            return false;
+        }
+        // The application's own 180 is never suppressed by the automatic
+        // ringing setting; it is sent once per inbound INVITE.
+        if matches!(event, EventType::SendRinging) {
+            return session.ringing_sent;
+        }
+        !self.auto_180_ringing
     }
 
     fn exact_lifetime_is_no_longer_current(&self, session: &SessionState) -> bool {

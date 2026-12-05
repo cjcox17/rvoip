@@ -218,6 +218,12 @@ pub struct SessionStateCold {
     pub redirect_response_status: Option<u16>,
     pub redirect_response_contacts: Vec<String>,
     pub early_media_sdp: Option<String>,
+    /// The inbound INVITE's plain `180 Ringing` has been sent (by the
+    /// automatic path or by [`EventType::SendRinging`]); a later
+    /// `SendRinging` sends nothing.
+    ///
+    /// [`EventType::SendRinging`]: crate::state_table::EventType::SendRinging
+    pub(crate) ringing_sent: bool,
     pub pending_auth: Option<(u16, String)>,
     pub pending_auth_method: Option<String>,
     pub pending_auth_transport: Option<crate::auth::SipTransportSecurityContext>,
@@ -1016,6 +1022,7 @@ impl SessionState {
                 redirect_response_status: None,
                 redirect_response_contacts: Vec::new(),
                 early_media_sdp: None,
+                ringing_sent: false,
                 pending_auth: None,
                 pending_auth_method: None,
                 pending_auth_transport: None,

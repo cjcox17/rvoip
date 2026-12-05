@@ -320,6 +320,21 @@ transitions:
         reason: "OK"
     description: "Accept incoming call"
 
+  # UAS sends its own plain 180 Ringing (no body, unreliable) once the
+  # application has decided to take the call. Used with
+  # `Config::auto_180_ringing = false`; the executor sends nothing when the
+  # session has already sent its 180. The state does not change.
+  - role: "UAS"
+    state: "Ringing"
+    event:
+      type: "SendRinging"
+    next_state: "Ringing"
+    actions:
+      - type: "SendSIPResponse"
+        code: 180
+        reason: "Ringing"
+    description: "Application-sent 180 Ringing after the decision to take the call"
+
   # UAS sends reliable 183 Session Progress with SDP (RFC 3262)
   # SDP is either caller-supplied via SendEarlyMedia { sdp: Some(_) } or
   # auto-negotiated from the stored remote offer. The reliable-18x wrapping
