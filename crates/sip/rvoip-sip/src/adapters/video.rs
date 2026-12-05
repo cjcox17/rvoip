@@ -84,6 +84,17 @@ pub struct NegotiatedVideo {
     pub local_ssrc: Option<u32>,
     /// SSRCs the peer announced for the section (`a=ssrc`), possibly none.
     pub remote_ssrcs: Vec<u32>,
+    /// The section's `a=content` (RFC 4796) as offered, for example
+    /// `slides` for a shared screen. `None` when the section has none.
+    pub content: Option<String>,
+}
+
+/// Whether a section's `a=content` value names `content`. The value is a
+/// comma-separated list of tokens (RFC 4796 §5), compared without case.
+pub fn content_names(value: &str, content: &str) -> bool {
+    value
+        .split(',')
+        .any(|token| token.trim().eq_ignore_ascii_case(content.trim()))
 }
 
 /// Per-session video state of a media adapter.
@@ -101,6 +112,10 @@ pub(crate) struct VideoRegistry<K> {
     enabled: DashMap<SessionId, bool>,
     /// Whether this endpoint's own offers carry a video section.
     offered: DashMap<SessionId, bool>,
+    /// `a=content` values switched off on a session: an offered section
+    /// with one is declined, and this endpoint's own offers decline a live
+    /// one.
+    disabled_contents: DashMap<SessionId, Vec<String>>,
     /// Committed video.
     negotiated: DashMap<K, Vec<NegotiatedVideo>>,
     /// Video of a negotiation that is staged and not yet committed.
@@ -118,6 +133,7 @@ impl<K: Eq + std::hash::Hash> Default for VideoRegistry<K> {
         Self {
             enabled: DashMap::new(),
             offered: DashMap::new(),
+            disabled_contents: DashMap::new(),
             negotiated: DashMap::new(),
             staged: DashMap::new(),
             seen_payload_types: DashMap::new(),
@@ -137,6 +153,25 @@ impl<K: Clone + Eq + std::hash::Hash> VideoRegistry<K> {
         self.enabled
             .get(session)
             .map_or(config.enabled_by_default, |entry| *entry.value())
+    }
+
+    /// Switch the sections with `a=content` `content` on or off for a
+    /// session. Every content is on until it is switched off.
+    pub(crate) fn set_content_enabled(&self, session: &SessionId, content: &str, enabled: bool) {
+        let content = content.trim().to_ascii_lowercase();
+        let mut disabled = self.disabled_contents.entry(session.clone()).or_default();
+        disabled.retain(|off| *off != content);
+        if !enabled {
+            disabled.push(content);
+        }
+    }
+
+    /// The `a=content` values switched off for a session.
+    pub(crate) fn disabled_contents(&self, session: &SessionId) -> Vec<String> {
+        self.disabled_contents
+            .get(session)
+            .map(|entry| entry.value().clone())
+            .unwrap_or_default()
     }
 
     /// The committed video of `owner`'s generation.
@@ -215,6 +250,7 @@ impl<K: Clone + Eq + std::hash::Hash> VideoRegistry<K> {
         if last {
             self.offered.remove(session);
             self.enabled.remove(session);
+            self.disabled_contents.remove(session);
         }
     }
 
@@ -395,6 +431,18 @@ pub(super) struct VideoAnswerContext<'a> {
     pub(crate) previous: &'a [NegotiatedVideo],
     /// SSRC to announce on a section this endpoint has not sent on before.
     pub(crate) fresh_ssrc: u32,
+    /// `a=content` values switched off on the session: an offered section
+    /// with one is declined.
+    pub(crate) disabled_contents: &'a [String],
+}
+
+/// The section's `a=content` value, when it has one.
+fn section_content(section: &Section<'_>) -> Option<String> {
+    attribute(&section.lines, "content")
+        .into_iter()
+        .next()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 /// Answer one offered section with video, when it is a VP8 section bundled
@@ -419,6 +467,15 @@ pub(super) fn answer_video_section(
     };
     // Video rides the audio leg's DTLS-SRTP association or not at all.
     if !secure(protocol) || !secure(built_audio.fields().get(2).copied()?) {
+        return None;
+    }
+    let content = section_content(offered);
+    if content.as_deref().is_some_and(|value| {
+        context
+            .disabled_contents
+            .iter()
+            .any(|off| content_names(value, off))
+    }) {
         return None;
     }
     let mid = offered.mid()?;
@@ -457,6 +514,10 @@ pub(super) fn answer_video_section(
         lines.push(format!("b=TIAS:{bitrate}"));
     }
     lines.push(format!("a=mid:{mid}"));
+    // RFC 4796: the answer says what the section carries, as offered.
+    if let Some(content) = &content {
+        lines.push(format!("a=content:{content}"));
+    }
     lines.extend(transport_lines(built_audio));
     lines.push("a=rtcp-mux".to_string());
     lines.push(format!(
@@ -509,6 +570,7 @@ pub(super) fn answer_video_section(
             mid_extension_id,
             local_ssrc,
             remote_ssrcs: remote_ssrcs(offered),
+            content,
         },
     ))
 }
@@ -695,6 +757,66 @@ pub(crate) fn offer_video(
     render(&session, &out)
 }
 
+/// Decline, in a local offer, every live video section whose `a=content`
+/// names one of `disabled`: port 0 and its `a=mid`, out of the bundle
+/// (RFC 3264 §8.2). Returns the offer unchanged when there is none.
+pub(crate) fn decline_video_content(offer: &str, disabled: &[String]) -> String {
+    if disabled.is_empty() {
+        return offer.to_string();
+    }
+    let (session, sections) = super::sdp_sections::split(offer);
+    let declined: Vec<usize> = sections
+        .iter()
+        .enumerate()
+        .filter(|(_, section)| {
+            is_video(section)
+                && !section.port_is_zero()
+                && section_content(section)
+                    .is_some_and(|value| disabled.iter().any(|off| content_names(&value, off)))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if declined.is_empty() {
+        return offer.to_string();
+    }
+    let mut session = owned(&session);
+    let mut out: Vec<Vec<String>> = sections
+        .iter()
+        .map(|section| owned(&section.lines))
+        .collect();
+    let mut removed = Vec::new();
+    for index in declined {
+        let fields = sections[index].fields();
+        let mut lines = vec![format!(
+            "m=video 0 {} {}",
+            fields.get(2).copied().unwrap_or("UDP/TLS/RTP/SAVPF"),
+            fields.get(3).copied().unwrap_or("96")
+        )];
+        if let Some(mid) = sections[index].mid() {
+            lines.push(format!("a=mid:{mid}"));
+            removed.push(mid.to_string());
+        }
+        out[index] = lines;
+    }
+    if let Some(index) = session
+        .iter()
+        .position(|line| line.starts_with("a=group:BUNDLE"))
+    {
+        let bundle: Vec<String> = session[index]
+            .split_ascii_whitespace()
+            .skip(1)
+            .filter(|mid| !removed.iter().any(|removed| removed == mid))
+            .map(str::to_string)
+            .collect();
+        if bundle.len() > 1 {
+            session[index] = format!("a=group:BUNDLE {}", bundle.join(" "));
+        } else {
+            session.remove(index);
+        }
+    }
+    render(&session, &out)
+}
+
 /// The payload types of the live video sections of an SDP body.
 pub(crate) fn video_payload_types(sdp: &str) -> Vec<u8> {
     let (_, sections) = super::sdp_sections::split(sdp);
@@ -748,6 +870,7 @@ pub(crate) fn answered_video(offer: &str, answer: &str) -> Vec<NegotiatedVideo> 
                 mid_extension_id: None,
                 local_ssrc: remote_ssrcs(ours).first().copied().filter(|_| sends),
                 remote_ssrcs: remote_ssrcs(theirs),
+                content: section_content(ours).or_else(|| section_content(theirs)),
             })
         })
         .collect()
@@ -1033,6 +1156,15 @@ a=candidate:1 1 UDP 2130706431 198.51.100.5 20000 typ host\r\n\
 a=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n";
 
     fn answer(offer: &str, config: &VideoConfig) -> (String, Vec<NegotiatedVideo>) {
+        answer_without(offer, config, &[])
+    }
+
+    /// As [`answer`], with the session's switched-off `a=content` values.
+    fn answer_without(
+        offer: &str,
+        config: &VideoConfig,
+        disabled_contents: &[String],
+    ) -> (String, Vec<NegotiatedVideo>) {
         let mut negotiated = Vec::new();
         let text = answer_sections(offer, ANSWER, |session, offered, audio| {
             let context = VideoAnswerContext {
@@ -1042,6 +1174,7 @@ a=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n";
                 offered_audio: &[],
                 previous: &[],
                 fresh_ssrc: 4242,
+                disabled_contents,
             };
             let (lines, video) = answer_video_section(&context, session, offered, audio)?;
             negotiated.push(video);
@@ -1095,6 +1228,7 @@ a=ssrc:4242 cname:rvoip\r\n"
                 mid_extension_id: Some(4),
                 local_ssrc: Some(4242),
                 remote_ssrcs: vec![1111],
+                content: None,
             }]
         );
         use rvoip_sip_core::types::sdp::SdpSession;
@@ -1218,6 +1352,7 @@ m=video 4000 UDP/TLS/RTP/SAVPF 111\r\na=mid:video\r\na=rtpmap:111 VP8/90000\r\n"
                 offered_audio: &[],
                 previous: &first,
                 fresh_ssrc: 9999,
+                disabled_contents: &[],
             };
             let (lines, video) = answer_video_section(&context, session, section, audio)?;
             again.push(video);
@@ -1384,6 +1519,173 @@ c=IN IP4 198.51.100.5\r\nt=0 0\r\n\
 m=audio 20000 UDP/TLS/RTP/SAVP 111\r\na=rtcp-mux\r\na=setup:actpass\r\n\
 a=fingerprint:sha-256 AA:BB\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n";
 
+    /// A screen share: a second section the peer sends on, marked
+    /// `a=content:slides` (RFC 4796), beside its camera.
+    const SHARE: &str = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+c=IN IP4 0.0.0.0\r\na=mid:2\r\na=content:slides\r\na=rtcp-mux\r\na=sendonly\r\n\
+a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+a=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 nack pli\r\n\
+a=ssrc:2222 cname:x\r\n";
+
+    fn two() -> VideoConfig {
+        VideoConfig {
+            max_sections: 2,
+            ..one()
+        }
+    }
+
+    fn camera_and_share() -> String {
+        offer("a=group:BUNDLE 0 1 2\r\n", &format!("{CAMERA}{SHARE}"))
+    }
+
+    #[test]
+    fn a_slides_section_is_reported_with_its_content_and_echoed() {
+        let (text, negotiated) = answer(&camera_and_share(), &two());
+        assert!(text.contains("a=group:BUNDLE 0 1 2\r\n"), "{text}");
+        assert_eq!(negotiated.len(), 2, "{text}");
+        assert_eq!(negotiated[0].content, None);
+        let share = &negotiated[1];
+        assert_eq!(share.mid, "2");
+        assert_eq!(share.content.as_deref(), Some("slides"));
+        // The peer only sends: this endpoint only receives and announces no
+        // SSRC of its own.
+        assert_eq!(share.direction, MediaDirection::RecvOnly);
+        assert_eq!(share.local_ssrc, None);
+        assert_eq!(share.remote_ssrcs, vec![2222]);
+        let share_answer = &text[text.find("a=mid:2").expect("share section")..];
+        assert!(
+            share_answer.starts_with("a=mid:2\r\na=content:slides\r\n"),
+            "{text}"
+        );
+        assert!(share_answer.contains("a=recvonly\r\n"), "{text}");
+        // The camera's answer carries no content line.
+        let camera_answer =
+            &text[text.find("a=mid:1").expect("camera")..text.find("a=mid:2").unwrap()];
+        assert!(!camera_answer.contains("a=content"), "{text}");
+        use rvoip_sip_core::types::sdp::SdpSession;
+        use std::str::FromStr;
+        let parsed = SdpSession::from_str(&text).expect("the answer parses");
+        assert_eq!(parsed.media_descriptions.len(), 3);
+    }
+
+    #[test]
+    fn a_switched_off_content_is_declined_and_the_camera_still_taken() {
+        let disabled = vec!["slides".to_string()];
+        let (text, negotiated) = answer_without(&camera_and_share(), &two(), &disabled);
+        assert_eq!(negotiated.len(), 1, "{text}");
+        assert_eq!(negotiated[0].mid, "1");
+        assert_eq!(negotiated[0].content, None);
+        assert!(
+            text.contains("m=video 20000 UDP/TLS/RTP/SAVPF 96\r\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("m=video 0 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 198.51.100.5\r\na=mid:2\r\n")
+                || text.contains("m=video 0 UDP/TLS/RTP/SAVPF 96\r\na=mid:2\r\n"),
+            "{text}"
+        );
+        assert!(text.contains("a=group:BUNDLE 0 1\r\n"), "{text}");
+        // A content list naming it, in any case, is declined the same way.
+        let listed = camera_and_share().replace("a=content:slides", "a=content:main, SLIDES");
+        let (_, negotiated) = answer_without(&listed, &two(), &disabled);
+        assert_eq!(negotiated.len(), 1);
+        // Another content switched off leaves both sections alone.
+        let (_, negotiated) = answer_without(&camera_and_share(), &two(), &["speaker".to_string()]);
+        assert_eq!(negotiated.len(), 2);
+    }
+
+    #[test]
+    fn a_section_without_content_is_answered_as_before_whatever_is_switched_off() {
+        let plain = offer("a=group:BUNDLE 0 1\r\n", CAMERA);
+        let (before, first) = answer(&plain, &one());
+        let (after, second) = answer_without(&plain, &one(), &["slides".to_string()]);
+        assert_eq!(before, after);
+        assert_eq!(first, second);
+        assert_eq!(first[0].content, None);
+        assert!(!after.contains("a=content"), "{after}");
+    }
+
+    #[test]
+    fn the_registry_switches_contents_per_session() {
+        let registry: VideoRegistry<u8> = VideoRegistry::default();
+        let session = SessionId("share".into());
+        let other = SessionId("other".into());
+        assert!(registry.disabled_contents(&session).is_empty());
+        registry.set_content_enabled(&session, "Slides", false);
+        registry.set_content_enabled(&session, "slides", false);
+        assert_eq!(
+            registry.disabled_contents(&session),
+            vec!["slides".to_string()]
+        );
+        assert!(registry.disabled_contents(&other).is_empty());
+        registry.set_content_enabled(&session, "slides", true);
+        assert!(registry.disabled_contents(&session).is_empty());
+        registry.set_content_enabled(&session, "slides", false);
+        // A cleanup that is not the session's last leaves it; the last
+        // clears it.
+        registry.forget(&1, &session, false);
+        assert_eq!(registry.disabled_contents(&session).len(), 1);
+        registry.forget(&1, &session, true);
+        assert!(registry.disabled_contents(&session).is_empty());
+    }
+
+    #[test]
+    fn a_local_offer_declines_a_live_section_whose_content_is_switched_off() {
+        // This endpoint's last answer, kept in its re-offer: audio, the
+        // camera and the share, bundled.
+        let (answered, _) = answer(&camera_and_share(), &two());
+        let disabled = vec!["slides".to_string()];
+        let offer = decline_video_content(&answered, &disabled);
+        assert!(offer.contains("a=group:BUNDLE 0 1\r\n"), "{offer}");
+        assert!(
+            offer.contains("m=video 0 UDP/TLS/RTP/SAVPF 96\r\na=mid:2\r\n"),
+            "{offer}"
+        );
+        assert!(!offer.contains("a=content"), "{offer}");
+        // The camera section is untouched.
+        let camera = |sdp: &str| {
+            let start = sdp.find("a=mid:1").expect("camera section");
+            let end = sdp[start..].find("m=").map_or(sdp.len(), |end| start + end);
+            sdp[start..end].to_string()
+        };
+        assert!(
+            offer.contains("m=video 20000 UDP/TLS/RTP/SAVPF 96\r\n"),
+            "{offer}"
+        );
+        assert_eq!(camera(&offer), camera(&answered));
+        assert!(camera(&offer).contains("a=sendrecv"), "{offer}");
+        // Nothing switched off, or no such section: unchanged.
+        assert_eq!(decline_video_content(&answered, &[]), answered);
+        assert_eq!(
+            decline_video_content(&answered, &["speaker".to_string()]),
+            answered
+        );
+        // A section already declined stays as it is.
+        assert_eq!(decline_video_content(&offer, &disabled), offer);
+        // Only the share was live beside audio: the bundle line goes.
+        let share_only = offer_text_with_share_only();
+        let declined = decline_video_content(&share_only, &disabled);
+        assert!(!declined.contains("a=group:BUNDLE"), "{declined}");
+        assert!(declined.contains("m=video 0 "), "{declined}");
+    }
+
+    fn offer_text_with_share_only() -> String {
+        let (answered, negotiated) = answer(&offer("a=group:BUNDLE 0 2\r\n", SHARE), &one());
+        assert_eq!(negotiated.len(), 1, "{answered}");
+        answered
+    }
+
+    #[test]
+    fn an_answer_to_a_local_offer_reports_the_content_it_offered() {
+        let (answered, _) = answer(&camera_and_share(), &two());
+        // The peer's answer to this endpoint's re-offer, sections in place.
+        let theirs = answered.replace("a=recvonly", "a=sendonly");
+        let video = answered_video(&answered, &theirs);
+        assert_eq!(video.len(), 2);
+        assert_eq!(video[0].content, None);
+        assert_eq!(video[1].content.as_deref(), Some("slides"));
+    }
+
     #[test]
     fn a_local_offer_gains_one_bundled_video_section_and_can_drop_it() {
         let with_video = offer_video(LOCAL_OFFER, true, &one(), 77);
@@ -1447,6 +1749,7 @@ a=recvonly\r\na=ssrc:5 cname:y\r\n";
                 mid_extension_id: None,
                 local_ssrc: Some(77),
                 remote_ssrcs: vec![5],
+                content: None,
             }]
         );
         let declined = taken.replace("m=video 4000", "m=video 0");

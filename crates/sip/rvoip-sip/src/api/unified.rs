@@ -12907,6 +12907,52 @@ impl UnifiedCoordinator {
         self.media_adapter.set_video_enabled(session, enabled);
     }
 
+    /// Switch offered video sections marked `a=content:<content>` (RFC 4796,
+    /// for example `slides` for a shared screen) on or off for one session.
+    /// Every content is on until it is switched off. While off, a section
+    /// with that content in an offer this session answers is declined with
+    /// port 0 and every other section is answered as before; this
+    /// endpoint's own later offers decline a live one. A section without
+    /// `a=content` is never affected.
+    pub fn set_video_content_enabled(&self, session: &SessionId, content: &str, enabled: bool) {
+        self.media_adapter
+            .set_video_content_enabled(session, content, enabled);
+    }
+
+    /// Switch `content` off on the session ([`set_video_content_enabled`](Self::set_video_content_enabled))
+    /// and, when the session has a live section with it now, take that
+    /// section out with a re-INVITE from this endpoint: the offer declines
+    /// it with port 0 and keeps every other section as it is. Returns
+    /// whether a re-INVITE was sent.
+    pub async fn take_out_video_content(
+        self: &Arc<Self>,
+        session: &SessionId,
+        content: &str,
+    ) -> Result<bool> {
+        self.media_adapter
+            .set_video_content_enabled(session, content, false);
+        if !self.media_adapter.has_video_content(session, content) {
+            return Ok(false);
+        }
+        let direction = self
+            .helpers
+            .state_machine
+            .store
+            .get_session(session)
+            .await
+            .map(|state| state.local_media_direction)
+            .unwrap_or(crate::types::MediaDirection::SendRecv);
+        let sdp = self
+            .media_adapter
+            .generate_local_sdp_offer(session, direction)
+            .await?;
+        crate::api::send::ReInviteBuilder::new(Arc::clone(self), session.clone())
+            .with_sdp(sdp)
+            .send()
+            .await?;
+        Ok(true)
+    }
+
     /// Add video to an established call, or take it out, with a re-INVITE
     /// from this endpoint. `true` offers one `sendrecv` VP8 section bundled
     /// on the audio transport; `false` declines the session's live video
