@@ -3645,9 +3645,7 @@ impl StateMachine {
 
             let (success, error_opt, exec_error) = match result {
                 Ok(outcome) => {
-                    if matches!(action, Action::SendSIPResponse(180, _))
-                        && session.pending_response_status_override.is_none()
-                    {
+                    if matches!(action, Action::SendSIPResponse(180, _)) {
                         session.ringing_sent = true;
                     }
                     actions_executed.push(action.clone());
@@ -5160,6 +5158,64 @@ mod tests {
             .shutdown_gracefully(Some(Duration::from_secs(1)))
             .await
             .expect("shutdown exact provisional coordinator");
+    }
+
+    /// `SendRinging` on the default table: one plain 180 on the INVITE's
+    /// exact transaction, never a body even when `local_sdp` holds an answer
+    /// (an early UPDATE or an application-staged SDP), the call stays
+    /// `Ringing`, and a second `SendRinging` sends nothing.
+    #[tokio::test]
+    async fn send_ringing_is_one_plain_180_even_with_a_staged_answer() {
+        use actions::exact_response_dispatch_test_hook::{self, Step};
+
+        let coordinator = input_admission_coordinator("send-ringing-plain").await;
+        let machine = state_machine_with_table(
+            &coordinator,
+            crate::state_table::load_state_table_with_config(None),
+        );
+        let (session_id, handle, transaction, _) =
+            create_retryable_uas_invite_session(&machine, "send-ringing-plain-session").await;
+        assert!(
+            machine
+                .store
+                .get_session_snapshot_exact(&handle)
+                .expect("read staged state")
+                .local_sdp
+                .is_some(),
+            "the session has a staged answer"
+        );
+        let script = exact_response_dispatch_test_hook::install(
+            &session_id,
+            vec![Step::Written, Step::Written],
+        );
+
+        machine
+            .process_event_exact(&handle, EventType::SendRinging)
+            .await
+            .expect("send the 180");
+        machine
+            .process_event_exact(&handle, EventType::SendRinging)
+            .await
+            .expect("a second SendRinging is a no-op");
+
+        assert_eq!(script.dispatches(), vec![(transaction.clone(), 180)]);
+        assert_eq!(script.provisional_bodies(), vec![(180, false)]);
+        let ringing = machine
+            .store
+            .get_session_snapshot_exact(&handle)
+            .expect("read ringing state");
+        assert_eq!(ringing.call_state, CallState::Ringing);
+        assert!(ringing.ringing_sent);
+        assert_eq!(
+            ringing.pending_inbound_invite_transaction_id.as_ref(),
+            Some(&transaction)
+        );
+
+        exact_response_dispatch_test_hook::remove(&session_id);
+        coordinator
+            .shutdown_gracefully(Some(Duration::from_secs(1)))
+            .await
+            .expect("shutdown send-ringing coordinator");
     }
 
     #[tokio::test]

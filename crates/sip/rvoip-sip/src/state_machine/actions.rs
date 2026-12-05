@@ -365,7 +365,13 @@ fn prepare_session_refresh_update(
 }
 
 fn response_sdp_for_event(event: &EventType, local_sdp: &Option<String>) -> Option<String> {
-    if matches!(event, EventType::UpdateReceived { sdp: None }) {
+    // `SendRinging` is a plain 180: never a body, whatever an early UPDATE
+    // or an application-staged answer has put in `local_sdp` (a body would
+    // make dialog-core send it as a reliable early-media provisional).
+    if matches!(
+        event,
+        EventType::UpdateReceived { sdp: None } | EventType::SendRinging
+    ) {
         None
     } else {
         local_sdp.clone()
@@ -690,6 +696,8 @@ async fn send_exact_provisional_sip_response_on_fresh_task(
     extra_headers: Option<Vec<rvoip_sip_core::types::TypedHeader>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let task = AbortSipResponseTaskOnDrop::new(tokio::spawn(async move {
+        #[cfg(test)]
+        exact_response_dispatch_test_hook::note_provisional_body(&session_id, code, sdp.is_some());
         if let Some(scripted) =
             scripted_exact_sip_response(&session_id, &transaction_id, code).await
         {
@@ -5662,6 +5670,7 @@ pub(crate) mod exact_response_dispatch_test_hook {
         attempts: AtomicUsize,
         wire_authorships: AtomicUsize,
         dispatches: Mutex<Vec<(TransactionKey, u16)>>,
+        provisional_bodies: Mutex<Vec<(u16, bool)>>,
     }
 
     impl Script {
@@ -5675,6 +5684,15 @@ pub(crate) mod exact_response_dispatch_test_hook {
 
         pub(crate) fn dispatches(&self) -> Vec<(TransactionKey, u16)> {
             self.dispatches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+
+        /// Each provisional response handed to the exact response lane:
+        /// its status and whether it carried a body.
+        pub(crate) fn provisional_bodies(&self) -> Vec<(u16, bool)> {
+            self.provisional_bodies
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
@@ -5754,6 +5772,7 @@ pub(crate) mod exact_response_dispatch_test_hook {
             attempts: AtomicUsize::new(0),
             wire_authorships: AtomicUsize::new(0),
             dispatches: Mutex::new(Vec::new()),
+            provisional_bodies: Mutex::new(Vec::new()),
         });
         SCRIPTS
             .lock()
@@ -5777,6 +5796,21 @@ pub(crate) mod exact_response_dispatch_test_hook {
             disposition,
             crate::errors::SessionError::DialogError(detail.to_string()),
         ))
+    }
+
+    pub(super) fn note_provisional_body(session_id: &SessionId, code: u16, has_body: bool) {
+        let script = SCRIPTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&session_id.0)
+            .cloned();
+        if let Some(script) = script {
+            script
+                .provisional_bodies
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((code, has_body));
+        }
     }
 
     pub(super) async fn dispatch(
