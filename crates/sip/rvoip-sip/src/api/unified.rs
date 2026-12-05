@@ -2007,16 +2007,18 @@ pub struct Config {
     /// final response path.
     pub fast_auto_accept_incoming_calls: bool,
 
-    /// Whether an inbound in-dialog INFO delivered on the ordinary
-    /// [`UnifiedCoordinator::events`] stream keeps its response capability
-    /// while no control owner ([`UnifiedCoordinator::events_with_control`])
-    /// exists, so the application answers it with
+    /// Whether an inbound in-dialog INFO is delivered, with its response
+    /// capability, on the ordinary [`UnifiedCoordinator::events`] stream
+    /// (and never to a control owner claimed with
+    /// [`UnifiedCoordinator::events_with_control`] or an incoming-call
+    /// helper), so the application answers it with
     /// [`crate::IncomingRequest::respond`] on its exact server transaction.
     ///
-    /// Default: `false`: such an INFO is answered `503` by the stack and the
-    /// public copy cannot be answered. With `true`, the first answer wins;
-    /// an INFO nobody answers gets the stack's fallback `501` after the
-    /// exact-response deadline (5 s). Every other method is unchanged.
+    /// Default: `false`: an INFO goes to the control owner, and the public
+    /// copy cannot be answered (with no owner the stack answers `503`).
+    /// With `true`, the first answer wins; an INFO nobody answers gets the
+    /// stack's fallback `501` after the exact-response deadline (5 s).
+    /// Every other method is unchanged.
     pub public_info_responses: bool,
 
     /// Maximum seconds a locally-initiated setup teardown state may wait for

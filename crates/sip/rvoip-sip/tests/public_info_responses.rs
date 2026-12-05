@@ -20,6 +20,7 @@ const PAIR_ANSWERED: (u16, u16) = (16800, 16810);
 const PAIR_UNANSWERED: (u16, u16) = (16820, 16830);
 const PAIR_SECOND: (u16, u16) = (16840, 16850);
 const PAIR_DTMF: (u16, u16) = (16860, 16870);
+const PAIR_OWNER: (u16, u16) = (16880, 16890);
 
 const VIDEO: &str = "application/vnd.sudocast.video+json";
 
@@ -59,8 +60,20 @@ struct Pair {
     call_id: CallId,
 }
 
-/// Bob has the setting on and reads only `events()`; Alice calls him.
+/// Bob has the setting on and reads `events()`; Alice calls him.
 async fn pair((alice_port, bob_port): (u16, u16), name: &str) -> Pair {
+    pair_with(alice_port, bob_port, name, false).await.0
+}
+
+/// As [`pair`]; with `owner`, Bob also holds a control owner (an
+/// incoming-call loop, as an application that reads the exact INVITE
+/// does), returned so it lives as long as the test.
+async fn pair_with(
+    alice_port: u16,
+    bob_port: u16,
+    name: &str,
+    owner: bool,
+) -> (Pair, Option<tokio::task::JoinHandle<()>>) {
     let bob = UnifiedCoordinator::new(
         receiver_config(&format!("bob-{name}"), bob_port)
             .with_fast_auto_accept_incoming_calls(true)
@@ -69,6 +82,13 @@ async fn pair((alice_port, bob_port): (u16, u16), name: &str) -> Pair {
     .await
     .expect("Bob");
     let bob_events = bob.events().await.expect("Bob events");
+    let owner_task = owner.then(|| {
+        let bob = Arc::clone(&bob);
+        tokio::spawn(async move {
+            let mut stream = bob.events().await.expect("owner stream");
+            while let Ok(Some(_incoming)) = bob.next_incoming_call(&mut stream).await {}
+        })
+    });
     let alice = boot_unified_caller(alice_port, &format!("alice-{name}")).await;
     let mut alice_events = alice.events().await.expect("Alice events");
     let call_id = alice
@@ -83,13 +103,16 @@ async fn pair((alice_port, bob_port): (u16, u16), name: &str) -> Pair {
         wait_for_call_answered(&mut alice_events, &call_id, Duration::from_secs(10)).await,
         "the call was not answered"
     );
-    Pair {
-        alice,
-        alice_events,
-        bob,
-        bob_events,
-        call_id,
-    }
+    (
+        Pair {
+            alice,
+            alice_events,
+            bob,
+            bob_events,
+            call_id,
+        },
+        owner_task,
+    )
 }
 
 impl Pair {
@@ -238,4 +261,28 @@ async fn a_dtmf_info_is_answered_200() {
     assert_eq!(status, 200);
     assert!(after < Duration::from_secs(2), "{after:?}");
     pair.end().await;
+}
+
+/// A control owner exists (an incoming-call loop): with the setting on the
+/// INFO still reaches the ordinary stream with its response capability and
+/// is answered from there; the owner never sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_info_is_answered_from_events_while_a_control_owner_exists() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let (mut pair, owner) = pair_with(PAIR_OWNER.0, PAIR_OWNER.1, "owner", true).await;
+    let sent = Instant::now();
+    pair.send_info(
+        VIDEO,
+        r#"{"type":"view","video":true,"speaker":"q","tiles":2}"#,
+    )
+    .await;
+    let request = pair.bob_info().await;
+    answer(&request, 200).await;
+    let (status, after) = info_response(&mut pair.alice_events, sent).await;
+    assert_eq!(status, 200);
+    assert!(after < Duration::from_secs(2), "{after:?}");
+    pair.end().await;
+    if let Some(owner) = owner {
+        owner.abort();
+    }
 }

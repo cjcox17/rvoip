@@ -2352,23 +2352,23 @@ impl SessionEventPublisher {
         event: Event,
     ) -> Result<()> {
         self.lifecycle.record_event(&event);
+        // `Config::public_info_responses`: an inbound INFO goes, with its
+        // response capability, to the ordinary `events()` stream only (never
+        // to a control owner), so an application reading that stream answers
+        // it on its exact server transaction (`IncomingRequest::respond`).
+        // The first answer wins; an INFO nobody answers gets the deadline
+        // registry's fallback (501 after `EXACT_RESPONSE_OWNER_DEADLINE`).
+        // Every other method, and every INFO without the setting, is
+        // unchanged.
+        if self.public_info_responses && matches!(event, Event::InfoReceived { .. }) {
+            let _ = self
+                .dispatcher
+                .publish_best_effort(SessionApiCrossCrateEvent::new(event));
+            return Ok(());
+        }
         let observation = sanitize_session_api_observation(&event);
         let control_result = self.offer_to_control_owner(&event, lifecycle_handle);
         if control_result == SessionControlAdmission::NoOwner {
-            // `Config::public_info_responses`: an inbound INFO with no
-            // control owner keeps its response capability on the public
-            // copy, so an application reading the ordinary `events()` stream
-            // can answer it on its exact server transaction
-            // (`IncomingRequest::respond`). The first answer wins; an INFO
-            // nobody answers gets the deadline registry's fallback (501
-            // after `EXACT_RESPONSE_OWNER_DEADLINE`). Every other method,
-            // and every INFO without the setting, is unchanged.
-            if self.public_info_responses && matches!(event, Event::InfoReceived { .. }) {
-                let _ = self
-                    .dispatcher
-                    .publish_best_effort(SessionApiCrossCrateEvent::new(event));
-                return Ok(());
-            }
             let _ = self
                 .dispatcher
                 .publish_best_effort(SessionApiCrossCrateEvent::new(observation));
