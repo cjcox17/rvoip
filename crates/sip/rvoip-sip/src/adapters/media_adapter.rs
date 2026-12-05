@@ -2628,6 +2628,30 @@ impl MediaAdapter {
         self.video.set_enabled(session_id, enabled);
     }
 
+    /// Switch offered sections with `a=content` `content` on or off for one
+    /// session. While off, an offered section with it is declined and this
+    /// endpoint's own offers decline a live one; every other section is
+    /// untouched.
+    pub(crate) fn set_video_content_enabled(
+        &self,
+        session_id: &SessionId,
+        content: &str,
+        enabled: bool,
+    ) {
+        self.video.set_content_enabled(session_id, content, enabled);
+    }
+
+    /// Whether the session's committed video has a live section whose
+    /// `a=content` names `content`.
+    pub(crate) fn has_video_content(&self, session_id: &SessionId, content: &str) -> bool {
+        self.negotiated_video(session_id).iter().any(|video| {
+            video
+                .content
+                .as_deref()
+                .is_some_and(|value| crate::adapters::video::content_names(value, content))
+        })
+    }
+
     /// Whether this endpoint's next offers on the session carry a video
     /// section. `false` takes a live one out.
     pub(crate) fn set_video_offered(&self, session_id: &SessionId, offered: bool) {
@@ -3360,6 +3384,7 @@ impl MediaAdapter {
             Err(_) => Vec::new(),
         };
         let offered_audio = crate::adapters::video::audio_payload_types(remote_sdp);
+        let disabled_contents = self.video.disabled_contents(&session_id);
         let answer = match video_config {
             None => {
                 crate::adapters::sdp_sections::answer_every_offered_section(remote_sdp, &answer)
@@ -3377,6 +3402,7 @@ impl MediaAdapter {
                             offered_audio: &offered_audio,
                             previous: &previous,
                             fresh_ssrc: rand::random::<u32>() | 1,
+                            disabled_contents: &disabled_contents,
                         };
                         let (lines, negotiated) = crate::adapters::video::answer_video_section(
                             &context,
@@ -5630,6 +5656,16 @@ impl MediaAdapter {
                 crate::adapters::video::offer_video(&offer, want, config, rand::random::<u32>() | 1)
             }
             _ => offer,
+        };
+        // A live section whose `a=content` the application switched off is
+        // declined in this endpoint's own offers too.
+        let offer = if self.video_config.is_some() {
+            crate::adapters::video::decline_video_content(
+                &offer,
+                &self.video.disabled_contents(&session.session_id),
+            )
+        } else {
+            offer
         };
         // A payload type this endpoint offers for video is kept away from
         // the audio stream from now on, whatever the answer says.
@@ -9879,6 +9915,7 @@ a=fmtp:101 0-15\r\n";
             mid_extension_id: None,
             local_ssrc: Some(7),
             remote_ssrcs: vec![8],
+            content: None,
         }];
         let owner = MediaAdapter::media_negotiation_key(&session).unwrap();
         adapter.video.stage(&owner, established.clone());
@@ -11607,6 +11644,7 @@ a=rtpmap:101 telephone-event/8000\r\n";
                 mid_extension_id: None,
                 local_ssrc: Some(ssrc),
                 remote_ssrcs: Vec::new(),
+                content: None,
             }]
         };
         let key_a = MediaNegotiationKey::Exact(generation_a.clone());
