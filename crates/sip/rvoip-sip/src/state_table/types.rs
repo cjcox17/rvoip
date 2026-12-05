@@ -206,6 +206,13 @@ pub enum EventType {
     SendEarlyMedia {
         sdp: Option<String>,
     },
+    /// Send a plain, unreliable `180 Ringing` with no body on an inbound
+    /// INVITE that is still `Ringing`. For applications that turn
+    /// [`Config::auto_180_ringing`](crate::api::unified::Config::auto_180_ringing)
+    /// off and ring only once they have decided to take the call. The state
+    /// does not change, and a session that has already sent its `180`
+    /// (automatically or through this event) sends nothing.
+    SendRinging,
     /// RFC 3261 §22.2 — server or proxy challenged the UAC request with
     /// 401/407. `challenge` is the raw header value (e.g.
     /// `Digest realm="...", nonce="..."`) ready for

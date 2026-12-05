@@ -769,9 +769,15 @@ fn automatic_180_suppression_has_one_configuration_authority() {
     let executor = strip_cfg_test_items(&executor);
     let admission = compact(function_source(&executor, "fn should_skip_action"));
     assert!(
-        admission
-            .contains("matches!(action,Action::SendSIPResponse(180,_))&&!self.auto_180_ringing"),
+        admission.contains("if!matches!(action,Action::SendSIPResponse(180,_)){returnfalse;}")
+            && admission.ends_with("!self.auto_180_ringing}"),
         "the executor must remain the sole Config::auto_180_ringing suppression boundary"
+    );
+    assert!(
+        admission.contains(
+            "ifmatches!(event,EventType::SendRinging){returnsession.ringing_sent;}"
+        ),
+        "the application's own 180 (SendRinging) is sent once and never suppressed by the automatic setting"
     );
 
     let actions_path = Path::new(MANIFEST_DIR).join("src/state_machine/actions.rs");

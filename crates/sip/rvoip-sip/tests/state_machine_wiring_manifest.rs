@@ -98,6 +98,7 @@ fn every_yaml_event_is_manifested_or_marked_internal() {
         "RejectCall",
         "ResumeCall",
         "SendEarlyMedia",
+        "SendRinging",
         "SessionIntervalTooSmall",
         "StartUnregistration",
         "TransferRequested",

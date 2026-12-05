@@ -288,6 +288,17 @@ impl StateMachineHelpers {
         Ok(())
     }
 
+    /// Send the inbound INVITE's plain `180 Ringing` (no body, unreliable)
+    /// through the exact lifetime `handle` names. Nothing is sent when the
+    /// session has already sent its 180; any state but `Ringing` is refused
+    /// by the state table.
+    pub(crate) async fn send_ringing_exact(&self, handle: &SessionRegistryHandle) -> Result<()> {
+        self.state_machine
+            .process_event_exact(handle, EventType::SendRinging)
+            .await?;
+        Ok(())
+    }
+
     /// Exact-lifetime counterpart of [`Self::send_early_media`].
     pub(crate) async fn send_early_media_exact(
         &self,

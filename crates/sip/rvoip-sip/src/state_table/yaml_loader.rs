@@ -734,6 +734,7 @@ impl YamlTableLoader {
                 contacts: Vec::new(),
             }),
             "SendEarlyMedia" => Ok(EventType::SendEarlyMedia { sdp: None }),
+            "SendRinging" => Ok(EventType::SendRinging),
             "AuthRequired" => Ok(EventType::AuthRequired {
                 status_code: 0,
                 challenge: String::new(),

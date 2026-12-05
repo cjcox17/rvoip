@@ -12127,6 +12127,40 @@ impl UnifiedCoordinator {
         self.helpers.send_early_media(session_id, sdp).await
     }
 
+    /// Send a plain `180 Ringing` (no body, not reliable, no `100rel`
+    /// needed) on an inbound call that is still ringing, on the same dialog
+    /// and To-tag every later response uses.
+    ///
+    /// For applications that set [`Config::auto_180_ringing`] to `false` so
+    /// that a refusal or a redirect goes out before any 18x, and ring only
+    /// once they have decided to take the call. The call stays in
+    /// `Ringing`. Idempotent: a call that has already sent its 180 (the
+    /// automatic one, or an earlier `send_ringing`) sends nothing.
+    ///
+    /// # Errors
+    ///
+    /// The session is unknown, or is no longer `Ringing` (early media, an
+    /// answer or a final response has been sent): nothing is sent.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # async fn example(coordinator: std::sync::Arc<rvoip_sip::UnifiedCoordinator>, incoming: rvoip_sip::SessionId) -> rvoip_sip::Result<()> {
+    /// // Config::auto_180_ringing = false; the application has decided.
+    /// coordinator.send_ringing(&incoming).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn send_ringing(&self, session_id: &SessionId) -> Result<()> {
+        let handle = self
+            .helpers
+            .state_machine
+            .store
+            .lifecycle_handle(session_id)
+            .ok_or_else(|| SessionError::SessionNotFound(session_id.to_string()))?;
+        self.helpers.send_ringing_exact(&handle).await
+    }
+
     /// Swap the audio source on the running transmitter for a session.
     ///
     /// Typical use: after [`send_early_media`][Self::send_early_media] has
