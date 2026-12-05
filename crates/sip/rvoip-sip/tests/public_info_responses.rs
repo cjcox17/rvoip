@@ -21,6 +21,7 @@ const PAIR_UNANSWERED: (u16, u16) = (16820, 16830);
 const PAIR_SECOND: (u16, u16) = (16840, 16850);
 const PAIR_DTMF: (u16, u16) = (16860, 16870);
 const PAIR_OWNER: (u16, u16) = (16880, 16890);
+const PAIR_HELD: (u16, u16) = (16900, 16910);
 
 const VIDEO: &str = "application/vnd.sudocast.video+json";
 
@@ -285,4 +286,31 @@ async fn an_info_is_answered_from_events_while_a_control_owner_exists() {
     if let Some(owner) = owner {
         owner.abort();
     }
+}
+
+/// INFO is no part of the offer/answer: a party that put the call on hold
+/// can still send one, and it is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_info_is_sent_and_answered_while_the_sender_holds_the_call() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let mut pair = pair(PAIR_HELD, "held").await;
+    pair.alice.hold(&pair.call_id).await.expect("Alice holds");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pair.alice.get_state(&pair.call_id).await.expect("state") != rvoip_sip::CallState::OnHold
+    {
+        assert!(Instant::now() < deadline, "the hold did not complete");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let sent = Instant::now();
+    pair.send_info(
+        VIDEO,
+        r#"{"type":"view","video":false,"speaker":"q","tiles":0}"#,
+    )
+    .await;
+    let request = pair.bob_info().await;
+    answer(&request, 200).await;
+    let (status, after) = info_response(&mut pair.alice_events, sent).await;
+    assert_eq!(status, 200);
+    assert!(after < Duration::from_secs(2), "{after:?}");
+    pair.end().await;
 }

@@ -2329,6 +2329,24 @@ transitions:
       - type: "SendINFOWithOptions"
     description: "Builder-staged INFO dispatch (UAS)"
 
+  # INFO is not part of the offer/answer: a held dialog carries it too (a
+  # DTMF digit or an application message to a party that is on hold).
+  - role: "UAC"
+    state: "OnHold"
+    event:
+      type: "SendOutboundInfo"
+    actions:
+      - type: "SendINFOWithOptions"
+    description: "Builder-staged INFO dispatch while on hold"
+
+  - role: "UAS"
+    state: "OnHold"
+    event:
+      type: "SendOutboundInfo"
+    actions:
+      - type: "SendINFOWithOptions"
+    description: "Builder-staged INFO dispatch while on hold (UAS)"
+
   - role: "UAC"
     state: "Active"
     event:
