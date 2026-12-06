@@ -202,11 +202,32 @@ pub(super) fn answer_sections(
         })
         .collect();
     let mut session: Vec<String> = session.iter().map(|line| (*line).to_string()).collect();
-    if let (Some(audio_mid), false) = (audio_mid, bundled.is_empty()) {
-        session.push(format!("a=group:BUNDLE {audio_mid} {}", bundled.join(" ")));
+    // RFC 8843 §7.3.1: an offer that bundles the audio section is answered
+    // with a group that keeps it, also when every other section is declined
+    // (a hold, an ICE restart or the removal of video after a bundle was
+    // established). JSEP endpoints refuse an answer that drops a section
+    // from an established group.
+    let offered_bundle = audio_mid.is_some_and(|audio_mid| bundles(&offer_session, audio_mid));
+    if let Some(audio_mid) = audio_mid.filter(|_| may_bundle) {
+        if !bundled.is_empty() || offered_bundle {
+            let mut group = format!("a=group:BUNDLE {audio_mid}");
+            for mid in &bundled {
+                group.push(' ');
+                group.push_str(mid);
+            }
+            session.push(group);
+        }
     }
     let session: Vec<&str> = session.iter().map(String::as_str).collect();
     join(&session, sections)
+}
+
+/// Whether a session's `a=group:BUNDLE` line names `mid`.
+fn bundles(session: &[&str], mid: &str) -> bool {
+    session.iter().any(|line| {
+        line.strip_prefix("a=group:BUNDLE")
+            .is_some_and(|mids| mids.split_ascii_whitespace().any(|bundled| bundled == mid))
+    })
 }
 
 /// Complete `offer`, built with the one audio section, with the sections the
@@ -517,6 +538,48 @@ m=audio 20000 RTP/AVP 0\r\nc=IN IP4 198.51.100.5\r\nb=AS:64\r\na=sendrecv\r\n";
             "{completed}"
         );
         assert!(SdpSession::from_str(&completed).is_ok());
+    }
+
+    /// A re-INVITE after a bundle was established (`BUNDLE 0 1`) that puts
+    /// the video at port 0: a hold, or the removal of video. The answer
+    /// keeps the group with the audio section in it (RFC 8843 §7.3.1);
+    /// libwebrtc refuses one without ("Answer cannot remove m= section with
+    /// mid='0' from already-established BUNDLE group").
+    #[test]
+    fn a_bundled_offer_with_its_video_declined_keeps_the_audio_in_the_group() {
+        let removed = AUDIO_VIDEO_OFFER.replace("m=video 50002 ", "m=video 0 ");
+        let hold = removed.replace("a=mid:0\r\na=sendrecv", "a=mid:0\r\na=sendonly");
+        assert!(hold.contains("a=sendonly"));
+        let held_answer = AUDIO_ANSWER.replace("a=sendrecv", "a=recvonly");
+        for (offer, answer) in [(&removed, AUDIO_ANSWER), (&hold, held_answer.as_str())] {
+            let completed = answer_every_offered_section(offer, answer);
+            assert!(completed.contains("a=group:BUNDLE 0\r\n"), "{completed}");
+            assert!(
+                completed.contains("m=audio 20000 UDP/TLS/RTP/SAVP 111 101\r\na=mid:0\r\n"),
+                "{completed}"
+            );
+            assert!(completed.contains("m=video 0 "), "{completed}");
+            assert!(SdpSession::from_str(&completed).is_ok(), "{completed}");
+        }
+        // A video section offered live and declined by this endpoint: the
+        // same.
+        let declined = answer_every_offered_section(AUDIO_VIDEO_OFFER, AUDIO_ANSWER);
+        assert!(declined.contains("a=group:BUNDLE 0\r\n"), "{declined}");
+        // No group offered, or one without the audio section: none answered.
+        let unbundled = AUDIO_VIDEO_OFFER.replace("a=group:BUNDLE 0 1\r\n", "");
+        let completed = answer_every_offered_section(&unbundled, AUDIO_ANSWER);
+        assert!(!completed.contains("a=group:BUNDLE"), "{completed}");
+        let video_only = AUDIO_VIDEO_OFFER.replace("a=group:BUNDLE 0 1", "a=group:BUNDLE 1");
+        let completed = answer_every_offered_section(&video_only, AUDIO_ANSWER);
+        assert!(!completed.contains("a=group:BUNDLE"), "{completed}");
+        // A declined audio section is in no group.
+        let refused = "v=0\r\no=- 1 1 IN IP4 198.51.100.5\r\ns=Session\r\n\
+c=IN IP4 198.51.100.5\r\nt=0 0\r\nm=audio 0 RTP/SAVP 0\r\n";
+        let completed = answer_every_offered_section(&removed, refused);
+        assert!(!completed.contains("a=group:BUNDLE"), "{completed}");
+        // And this endpoint's next offer keeps the group it answered.
+        let next = offer_keeps_session_sections(Some(&declined), &held_answer);
+        assert!(next.contains("a=group:BUNDLE 0\r\n"), "{next}");
     }
 
     #[test]
