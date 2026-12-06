@@ -46,12 +46,15 @@ async fn uas(name: &str, port: u16, auto_180: bool) -> Uas {
 
 /// Send one INVITE from a raw socket and wait for the application to see it.
 async fn invite(uas: &mut Uas, tag: &str) -> (UdpSocket, CallId) {
-    let client = UdpSocket::bind("127.0.0.1:0").await.expect("client");
-    let client_port = client.local_addr().expect("client address").port();
-    let port = uas.port;
+    invite_with(uas, tag, "").await
+}
+
+/// The INVITE of [`invite`] as sent from `client`, with `extra` header
+/// lines (each ending in CRLF).
+fn invite_text(port: u16, client_port: u16, tag: &str, extra: &str) -> String {
     let sdp = "v=0\r\no=client 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\n\
                t=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n";
-    let message = format!(
+    format!(
         "INVITE sip:bob@127.0.0.1:{port} SIP/2.0\r\n\
          Via: SIP/2.0/UDP 127.0.0.1:{client_port};branch=z9hG4bK-ring-{tag};rport\r\n\
          Max-Forwards: 70\r\n\
@@ -60,10 +63,19 @@ async fn invite(uas: &mut Uas, tag: &str) -> (UdpSocket, CallId) {
          Call-ID: ring-{tag}@127.0.0.1\r\n\
          CSeq: 1 INVITE\r\n\
          Contact: <sip:alice@127.0.0.1:{client_port}>\r\n\
+         {extra}\
          Content-Type: application/sdp\r\n\
          Content-Length: {}\r\n\r\n{sdp}",
         sdp.len()
-    );
+    )
+}
+
+/// As [`invite`], with `extra` header lines on the INVITE.
+async fn invite_with(uas: &mut Uas, tag: &str, extra: &str) -> (UdpSocket, CallId) {
+    let client = UdpSocket::bind("127.0.0.1:0").await.expect("client");
+    let client_port = client.local_addr().expect("client address").port();
+    let port = uas.port;
+    let message = invite_text(port, client_port, tag, extra);
     client
         .send_to(message.as_bytes(), ("127.0.0.1", port))
         .await
@@ -300,5 +312,105 @@ async fn send_ringing_after_the_automatic_180_sends_nothing() {
         .send()
         .await
         .expect("reject");
+    bob.coordinator.shutdown();
+}
+
+/// RFC 3262 §4: an INVITE with `Require: 100rel` may get no unreliable
+/// provisional. `send_ringing` refuses and sends nothing; the call can
+/// still be answered.
+#[tokio::test]
+#[serial]
+async fn send_ringing_is_refused_when_the_invite_requires_100rel() {
+    let mut bob = uas("ring-100rel", 18_309, false).await;
+    let (client, call) = invite_with(
+        &mut bob,
+        "100rel",
+        "Supported: 100rel\r\nRequire: 100rel\r\n",
+    )
+    .await;
+    let refused = bob.coordinator.send_ringing(&call).await;
+    assert!(
+        matches!(refused, Err(rvoip_sip::SessionError::ProtocolError(_))),
+        "{refused:?}"
+    );
+    let seen = responses(&client, Duration::from_millis(600), false).await;
+    assert!(
+        seen.iter().all(|response| response.status == 100),
+        "{:?}",
+        statuses(&seen)
+    );
+    bob.coordinator
+        .reject(&call)
+        .with_status(486)
+        .send()
+        .await
+        .expect("the call can still be refused");
+    let codes = statuses(&responses(&client, Duration::from_secs(5), true).await);
+    assert_eq!(codes.last(), Some(&486), "{codes:?}");
+    bob.coordinator.shutdown();
+}
+
+/// After the caller's CANCEL the call is over: `send_ringing` is refused
+/// and sends nothing.
+#[tokio::test]
+#[serial]
+async fn send_ringing_is_refused_after_a_cancel() {
+    let mut bob = uas("ring-cancel", 18_311, false).await;
+    let (client, call) = invite(&mut bob, "cancel").await;
+    let client_port = client.local_addr().expect("client address").port();
+    let port = bob.port;
+    let cancel = format!(
+        "CANCEL sip:bob@127.0.0.1:{port} SIP/2.0\r\n\
+         Via: SIP/2.0/UDP 127.0.0.1:{client_port};branch=z9hG4bK-ring-cancel;rport\r\n\
+         Max-Forwards: 70\r\n\
+         From: <sip:alice@127.0.0.1:{client_port}>;tag=ring-cancel\r\n\
+         To: <sip:bob@127.0.0.1:{port}>\r\n\
+         Call-ID: ring-cancel@127.0.0.1\r\n\
+         CSeq: 1 CANCEL\r\n\
+         Content-Length: 0\r\n\r\n"
+    );
+    client
+        .send_to(cancel.as_bytes(), ("127.0.0.1", port))
+        .await
+        .expect("send CANCEL");
+    // The INVITE is ended with 487.
+    let codes = statuses(&responses(&client, Duration::from_secs(5), false).await);
+    assert!(codes.contains(&487), "{codes:?}");
+    assert!(bob.coordinator.send_ringing(&call).await.is_err());
+    let after = responses(&client, Duration::from_millis(500), false).await;
+    assert!(
+        after.iter().all(|response| response.status != 180),
+        "{:?}",
+        statuses(&after)
+    );
+    bob.coordinator.shutdown();
+}
+
+/// After the call is answered, and for a session the stack does not know,
+/// `send_ringing` is refused.
+#[tokio::test]
+#[serial]
+async fn send_ringing_is_refused_after_an_answer_and_for_an_unknown_session() {
+    let mut bob = uas("ring-answered", 18_313, false).await;
+    let unknown = rvoip_sip::SessionId("no-such-call".to_string());
+    assert!(matches!(
+        bob.coordinator.send_ringing(&unknown).await,
+        Err(rvoip_sip::SessionError::SessionNotFound(_))
+    ));
+    let (client, call) = invite(&mut bob, "answered").await;
+    bob.coordinator.accept_call(&call).await.expect("accept");
+    let codes = statuses(&responses(&client, Duration::from_secs(5), true).await);
+    assert_eq!(codes.last(), Some(&200), "{codes:?}");
+    // Answered, the ACK not yet in: still refused.
+    assert!(matches!(
+        bob.coordinator.send_ringing(&call).await,
+        Err(rvoip_sip::SessionError::InvalidTransition(_))
+    ));
+    let after = responses(&client, Duration::from_millis(500), false).await;
+    assert!(
+        after.iter().all(|response| response.status >= 200),
+        "{:?}",
+        statuses(&after)
+    );
     bob.coordinator.shutdown();
 }

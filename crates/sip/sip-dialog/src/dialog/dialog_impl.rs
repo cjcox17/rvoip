@@ -135,6 +135,11 @@ pub struct Dialog {
     /// decide whether an outgoing 18x response should be sent reliably.
     pub peer_supports_100rel: bool,
 
+    /// Whether the peer listed `100rel` in `Require` on the dialog-creating
+    /// INVITE (RFC 3262 §4): every provisional response other than 100 must
+    /// then be sent reliably.
+    pub peer_requires_100rel: bool,
+
     // Session timer state (RFC 4028)
     /// Negotiated session-expires interval in seconds. `None` when session
     /// timers are disabled or not negotiated on this dialog.
@@ -245,6 +250,7 @@ impl Dialog {
             last_rseq_acked: None,
             local_rseq_counter: 0,
             peer_supports_100rel: false,
+            peer_requires_100rel: false,
             session_expires_secs: None,
             is_session_refresher: false,
             peer_allows_update: None,
@@ -455,6 +461,7 @@ impl Dialog {
             last_rseq_acked: None,
             local_rseq_counter: 0,
             peer_supports_100rel: false,
+            peer_requires_100rel: false,
             session_expires_secs: None,
             is_session_refresher: false,
             peer_allows_update: None,
@@ -577,6 +584,7 @@ impl Dialog {
             last_rseq_acked: None,
             local_rseq_counter: 0,
             peer_supports_100rel: false,
+            peer_requires_100rel: false,
             session_expires_secs: None,
             is_session_refresher: false,
             peer_allows_update: None,

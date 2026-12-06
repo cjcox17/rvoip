@@ -2723,6 +2723,19 @@ impl DialogAdapter {
     /// advertised `Supported: 100rel` (or `Require: 100rel`) on the INVITE.
     /// Returns `SessionNotFound` if the session has no dialog yet.
     pub async fn peer_supports_100rel(&self, session_id: &SessionId) -> Result<bool> {
+        Ok(self.peer_100rel(session_id).await?.0)
+    }
+
+    /// Did the remote peer list RFC 3262 `100rel` in `Require` on the
+    /// INVITE? Then no provisional response but 100 may be sent unreliably
+    /// (RFC 3262 §4). Returns `SessionNotFound` if the session has no
+    /// dialog yet.
+    pub async fn peer_requires_100rel(&self, session_id: &SessionId) -> Result<bool> {
+        Ok(self.peer_100rel(session_id).await?.1)
+    }
+
+    /// `(supports, requires)` 100rel, as the dialog-creating INVITE said.
+    async fn peer_100rel(&self, session_id: &SessionId) -> Result<(bool, bool)> {
         let handle = self
             .store
             .lifecycle_handle(session_id)
@@ -2736,7 +2749,7 @@ impl DialogAdapter {
             .await
             .map_err(|e| {
                 SessionError::DialogError(format!(
-                    "peer_supports_100rel: failed to read dialog {}: {}",
+                    "peer_100rel: failed to read dialog {}: {}",
                     dialog_id, e
                 ))
             })?;
@@ -2747,7 +2760,7 @@ impl DialogAdapter {
             return Err(SessionError::SessionNotFound(session_id.0.clone()));
         }
 
-        Ok(dialog.peer_supports_100rel)
+        Ok((dialog.peer_supports_100rel, dialog.peer_requires_100rel))
     }
 
     // ===== Outbound Actions (from state machine) =====
