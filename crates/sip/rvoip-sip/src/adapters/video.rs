@@ -156,12 +156,20 @@ impl<K: Clone + Eq + std::hash::Hash> VideoRegistry<K> {
     }
 
     /// Switch the sections with `a=content` `content` on or off for a
-    /// session. Every content is on until it is switched off.
+    /// session. Every content is on until it is switched off. Switching one
+    /// on holds nothing: an entry exists only while something is off.
     pub(crate) fn set_content_enabled(&self, session: &SessionId, content: &str, enabled: bool) {
         let content = content.trim().to_ascii_lowercase();
+        if enabled {
+            self.disabled_contents
+                .remove_if_mut(session, |_, disabled| {
+                    disabled.retain(|off| *off != content);
+                    disabled.is_empty()
+                });
+            return;
+        }
         let mut disabled = self.disabled_contents.entry(session.clone()).or_default();
-        disabled.retain(|off| *off != content);
-        if !enabled {
+        if !disabled.contains(&content) {
             disabled.push(content);
         }
     }
@@ -252,6 +260,14 @@ impl<K: Clone + Eq + std::hash::Hash> VideoRegistry<K> {
             self.enabled.remove(session);
             self.disabled_contents.remove(session);
         }
+    }
+
+    /// Whether any per-session switch is held for `session`.
+    #[cfg(test)]
+    pub(crate) fn holds_switches_of(&self, session: &SessionId) -> bool {
+        self.enabled.contains_key(session)
+            || self.offered.contains_key(session)
+            || self.disabled_contents.contains_key(session)
     }
 
     /// Whether nothing is held for `owner`'s generation.
@@ -629,6 +645,35 @@ fn section_names(sections: &[Section<'_>], remote: Option<&str>) -> Vec<String> 
         .collect()
 }
 
+/// A name for a new section of this endpoint's offer: the first index-like
+/// name, from `count` (the offer's section count) on and above every
+/// index-like name the offer or the peer's last SDP has, that neither uses.
+/// Names only grow, so a slot recycled again and again never gets back a
+/// name the session used before (each recycled slot keeps the newest one).
+fn fresh_mid(count: usize, names: &[String], remote: Option<&str>) -> String {
+    let theirs: Vec<String> = remote
+        .map(|remote| {
+            let (_, sections) = super::sdp_sections::split(remote);
+            sections
+                .iter()
+                .filter_map(Section::mid)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let taken = |candidate: &String| names.contains(candidate) || theirs.contains(candidate);
+    let above = names
+        .iter()
+        .chain(&theirs)
+        .filter_map(|name| name.parse::<usize>().ok())
+        .max()
+        .map_or(0, |highest| highest.saturating_add(1));
+    (count.max(above)..)
+        .map(|index| index.to_string())
+        .find(|candidate| !taken(candidate))
+        .unwrap_or_else(|| count.to_string())
+}
+
 /// Put one bundled VP8 section into a local offer (`want`), or take the
 /// offer's live video sections out of it (`!want`).
 ///
@@ -640,8 +685,10 @@ fn section_names(sections: &[Section<'_>], remote: Option<&str>) -> Vec<String> 
 ///
 /// Bundling needs every section named. A section without an `a=mid` keeps
 /// the name the peer already knows it by ([`section_names`]): the peer's own
-/// `a=mid` for it, or its index. A new section takes the first index-like
-/// name, from its own index on, that no section has.
+/// `a=mid` for it, or its index. A new section, recycled slot included,
+/// takes a name no section has had ([`fresh_mid`]): JSEP gives a recycled
+/// m= section a new MID (RFC 8829 §5.2.2), and the declined slot's old name
+/// leaves the bundle. A live section is never renamed.
 ///
 /// Video is only offered on a DTLS-SRTP audio section with `a=rtcp-mux`;
 /// otherwise the offer is returned unchanged.
@@ -731,16 +778,15 @@ pub(crate) fn offer_video(
         let slot = sections
             .iter()
             .position(|section| is_video(section) && section.port_is_zero());
-        // A reused slot keeps its name; a new section gets a free one.
-        let mid = slot.map_or_else(
-            || {
-                (sections.len()..)
-                    .map(|index| index.to_string())
-                    .find(|candidate| !names.contains(candidate))
-                    .unwrap_or_else(|| sections.len().to_string())
-            },
-            |index| names[index].clone(),
-        );
+        // The new section, in a recycled slot or appended, gets a name no
+        // section has: a recycled m= section takes a new MID (RFC 8829
+        // §5.2.2), so the declined slot's own name is not reused. Its old
+        // name leaves the bundle with it. A live section is never renamed.
+        let mid = fresh_mid(sections.len(), &names, remote);
+        if let Some(index) = slot {
+            let old = &names[index];
+            bundle.retain(|bundled| bundled != old);
+        }
         let mut lines = vec![format!(
             "m=video {} UDP/TLS/RTP/SAVPF {payload_type}",
             section_port(audio_section)
@@ -863,7 +909,15 @@ pub(crate) fn video_payload_types(sdp: &str) -> Vec<u8> {
 /// The video this endpoint offered that the peer's answer took: for each
 /// live video section of `offer`, the answer's section at the same place
 /// when it is a live VP8 section.
-pub(crate) fn answered_video(offer: &str, answer: &str) -> Vec<NegotiatedVideo> {
+///
+/// A section whose `a=content`, in the offer or only in the answer, names
+/// one of `disabled` (switched off on the session) is not taken: its
+/// packets are not delivered, as if it had been declined.
+pub(crate) fn answered_video(
+    offer: &str,
+    answer: &str,
+    disabled: &[String],
+) -> Vec<NegotiatedVideo> {
     let (_, offered) = super::sdp_sections::split(offer);
     let (_, answered) = super::sdp_sections::split(answer);
     let audio_sections: Vec<&Section<'_>> = offered
@@ -893,6 +947,13 @@ pub(crate) fn answered_video(offer: &str, answer: &str) -> Vec<NegotiatedVideo> 
                 direction,
                 MediaDirection::SendRecv | MediaDirection::SendOnly
             );
+            let content = section_content(ours).or_else(|| section_content(theirs));
+            if content
+                .as_deref()
+                .is_some_and(|value| disabled.iter().any(|off| content_names(value, off)))
+            {
+                return None;
+            }
             Some(NegotiatedVideo {
                 mid: ours.mid()?.to_string(),
                 payload_type,
@@ -902,7 +963,7 @@ pub(crate) fn answered_video(offer: &str, answer: &str) -> Vec<NegotiatedVideo> 
                 mid_extension_id: None,
                 local_ssrc: remote_ssrcs(ours).first().copied().filter(|_| sends),
                 remote_ssrcs: remote_ssrcs(theirs),
-                content: section_content(ours).or_else(|| section_content(theirs)),
+                content,
             })
         })
         .collect()
@@ -920,6 +981,11 @@ pub enum VideoEvent {
     /// before the next one. The picture is broken until a keyframe: ask the
     /// sender for one.
     Lagged(u64),
+    /// The consumer fell behind on the leg's RTCP and this many RTCP
+    /// datagrams were dropped unread, feedback among them: a PLI or FIR the
+    /// peer sent may be lost, and a REMB may be stale. Act as on a PLI for
+    /// everything sent to the peer (ask its sources for a keyframe).
+    FeedbackLagged(u64),
 }
 
 /// RTCP feedback an application acts on.
@@ -1096,7 +1162,9 @@ impl VideoStream {
 
     /// The next video packet or feedback packet. `None` when the leg's
     /// media is gone. A consumer that falls behind loses the oldest packets
-    /// and should ask the sender for a keyframe.
+    /// and is told so: [`VideoEvent::Lagged`] for video it lost (ask the
+    /// sender for a keyframe), [`VideoEvent::FeedbackLagged`] for the leg's
+    /// RTCP it lost (treat as a keyframe request from the peer).
     pub async fn recv(&mut self) -> Option<VideoEvent> {
         loop {
             if let Some(feedback) = self.pending_feedback.pop_front() {
@@ -1119,7 +1187,12 @@ impl VideoStream {
                     Ok(RtpEvent::RtcpReceived { data, .. }) => {
                         self.pending_feedback.extend(feedback_packets(&data));
                     }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Ok(_) => {}
+                    // Feedback may be lost with what was dropped: the
+                    // caller asks for keyframes instead.
+                    Err(broadcast::error::RecvError::Lagged(lost)) => {
+                        return Some(VideoEvent::FeedbackLagged(lost));
+                    }
                     Err(broadcast::error::RecvError::Closed) => return None,
                 },
             }
@@ -1367,12 +1440,13 @@ a=ssrc:4242 cname:rvoip\r\n"
         let colliding = "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\n\
 m=audio 4000 UDP/TLS/RTP/SAVP 111\r\na=mid:audio\r\n\
 m=video 4000 UDP/TLS/RTP/SAVPF 111\r\na=mid:video\r\na=rtpmap:111 VP8/90000\r\n";
-        assert!(answered_video(&ours, colliding).is_empty());
+        assert!(answered_video(&ours, colliding, &[]).is_empty());
         assert!(answered_video(
             &ours,
             &colliding
                 .replace("111 VP8", "101 VP8")
-                .replace("SAVPF 111", "SAVPF 101")
+                .replace("SAVPF 111", "SAVPF 101"),
+            &[]
         )
         .is_empty());
     }
@@ -1668,6 +1742,27 @@ a=ssrc:2222 cname:x\r\n";
     }
 
     #[test]
+    fn enabling_a_content_on_an_unknown_session_holds_nothing() {
+        let registry: VideoRegistry<u8> = VideoRegistry::default();
+        let session = SessionId("gone".into());
+        registry.set_content_enabled(&session, "slides", true);
+        assert!(registry.disabled_contents.get(&session).is_none());
+    }
+
+    #[test]
+    fn a_content_switched_back_on_drops_the_sessions_entry() {
+        let registry: VideoRegistry<u8> = VideoRegistry::default();
+        let session = SessionId("share".into());
+        registry.set_content_enabled(&session, "slides", false);
+        registry.set_content_enabled(&session, "speaker", false);
+        registry.set_content_enabled(&session, "slides", true);
+        assert_eq!(registry.disabled_contents(&session), vec!["speaker"]);
+        registry.set_content_enabled(&session, "SPEAKER", true);
+        assert!(registry.disabled_contents.get(&session).is_none());
+        assert!(!registry.holds_switches_of(&session));
+    }
+
+    #[test]
     fn a_local_offer_declines_a_live_section_whose_content_is_switched_off() {
         // This endpoint's last answer, kept in its re-offer: audio, the
         // camera and the share, bundled.
@@ -1719,10 +1814,41 @@ a=ssrc:2222 cname:x\r\n";
         let (answered, _) = answer(&camera_and_share(), &two());
         // The peer's answer to this endpoint's re-offer, sections in place.
         let theirs = answered.replace("a=recvonly", "a=sendonly");
-        let video = answered_video(&answered, &theirs);
+        let video = answered_video(&answered, &theirs, &[]);
         assert_eq!(video.len(), 2);
         assert_eq!(video[0].content, None);
         assert_eq!(video[1].content.as_deref(), Some("slides"));
+    }
+
+    /// This endpoint offered a camera with no `a=content`; the answer
+    /// labels the section `slides`. The label is reported, and when slides
+    /// are switched off on the session the section is not taken.
+    #[test]
+    fn a_content_only_in_the_answer_is_reported_and_obeys_the_switch() {
+        let ours = offer_video(LOCAL_OFFER, None, true, &one(), 77);
+        assert!(!ours.contains("a=content"), "{ours}");
+        let labelled = "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\n\
+m=audio 4000 UDP/TLS/RTP/SAVP 111\r\na=mid:0\r\n\
+m=video 4000 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\na=content:slides\r\n\
+a=rtpmap:96 VP8/90000\r\na=sendrecv\r\na=ssrc:5 cname:y\r\n";
+        let taken = answered_video(&ours, labelled, &[]);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].content.as_deref(), Some("slides"));
+        // Another content switched off leaves it.
+        assert_eq!(
+            answered_video(&ours, labelled, &["speaker".to_string()]).len(),
+            1
+        );
+        // Slides switched off: not taken, in any case or listed form.
+        assert!(answered_video(&ours, labelled, &["slides".to_string()]).is_empty());
+        let listed = labelled.replace("a=content:slides", "a=content:main,SLIDES");
+        assert!(answered_video(&ours, &listed, &["slides".to_string()]).is_empty());
+        // An unlabelled answer is taken whatever is switched off.
+        let plain = labelled.replace("a=content:slides\r\n", "");
+        assert_eq!(
+            answered_video(&ours, &plain, &["slides".to_string()]).len(),
+            1
+        );
     }
 
     #[test]
@@ -1760,10 +1886,14 @@ a=msid:rvoip 1\r\na=ssrc:77 cname:rvoip\r\n"
         assert!(without.contains("a=group:BUNDLE 0\r\n"), "{without}");
         assert_eq!(offer_video(&without, None, false, &one(), 80), without);
 
-        // Offering again reuses the declined slot and its name.
+        // Offering again reuses the declined slot under a new name (RFC 8829
+        // §5.2.2): the old name is gone from the offer and the bundle.
         let again = offer_video(&without, None, true, &one(), 81);
         assert_eq!(again.matches("m=video").count(), 1, "{again}");
-        assert!(again.contains("a=group:BUNDLE 0 1\r\n"), "{again}");
+        assert_eq!(mids(&again), ["0", "2"], "{again}");
+        assert!(again.contains("a=group:BUNDLE 0 2\r\n"), "{again}");
+        assert!(!again.contains("a=mid:1\r\n"), "{again}");
+        assert!(again.contains("a=msid:rvoip 2\r\n"), "{again}");
         assert!(again.contains("a=ssrc:81 cname:rvoip\r\n"), "{again}");
 
         // No video on a plain-RTP offer.
@@ -1779,7 +1909,7 @@ m=audio 4000 UDP/TLS/RTP/SAVP 111\r\na=mid:0\r\n\
 m=video 4000 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\na=rtpmap:96 VP8/90000\r\n\
 a=recvonly\r\na=ssrc:5 cname:y\r\n";
         assert_eq!(
-            answered_video(&ours, taken),
+            answered_video(&ours, taken, &[]),
             vec![NegotiatedVideo {
                 mid: "1".to_string(),
                 payload_type: 96,
@@ -1794,9 +1924,9 @@ a=recvonly\r\na=ssrc:5 cname:y\r\n";
             }]
         );
         let declined = taken.replace("m=video 4000", "m=video 0");
-        assert!(answered_video(&ours, &declined).is_empty());
+        assert!(answered_video(&ours, &declined, &[]).is_empty());
         let audio_only_answer = "v=0\r\nm=audio 4000 UDP/TLS/RTP/SAVP 111\r\n";
-        assert!(answered_video(&ours, audio_only_answer).is_empty());
+        assert!(answered_video(&ours, audio_only_answer, &[]).is_empty());
     }
 
     /// The peer's last SDP: an audio-only answer, `a=mid` as given.
@@ -1864,12 +1994,13 @@ a=rtcp-mux\r\na=sendrecv\r\na=rtpmap:111 opus/48000/2\r\n"
         assert_eq!(bundle(&offer), Some("1 2"), "{offer}");
 
         // This endpoint's own name for the section wins: it is the one the
-        // last exchange agreed.
+        // last exchange agreed. The new section still avoids the name the
+        // peer's last SDP used ("1").
         let named =
             LOCAL_OFFER.replace("a=rtcp-mux\r\na=setup", "a=mid:a0\r\na=rtcp-mux\r\na=setup");
         let offer = offer_video(&named, Some(&remote), true, &one(), 7);
-        assert_eq!(mids(&offer), ["a0", "1"], "{offer}");
-        assert_eq!(bundle(&offer), Some("a0 1"), "{offer}");
+        assert_eq!(mids(&offer), ["a0", "2"], "{offer}");
+        assert_eq!(bundle(&offer), Some("a0 2"), "{offer}");
     }
 
     /// Every section without a name is named by the same rule before the
@@ -1883,20 +2014,142 @@ a=rtcp-mux\r\na=sendrecv\r\na=rtpmap:111 opus/48000/2\r\n"
         assert_eq!(mids(&offer), ["0", "1", "2"], "{offer}");
         assert_eq!(bundle(&offer), Some("0 2"), "{offer}");
 
-        // A declined video slot without a name is reused under its index.
+        // A declined video slot without a name (known to the peer by its
+        // index, 1) is recycled under a new name.
         let with_slot = format!("{LOCAL_OFFER}m=video 0 UDP/TLS/RTP/SAVPF 96\r\n");
         let offer = offer_video(&with_slot, None, true, &one(), 7);
-        assert_eq!(mids(&offer), ["0", "1"], "{offer}");
+        assert_eq!(mids(&offer), ["0", "2"], "{offer}");
         assert_eq!(offer.matches("m=video").count(), 1, "{offer}");
-        assert_eq!(bundle(&offer), Some("0 1"), "{offer}");
+        assert_eq!(bundle(&offer), Some("0 2"), "{offer}");
 
-        // Taking video out again keeps every name.
+        // Taking video out keeps every name; adding it again recycles the
+        // slot under a name the session never had.
         let without = offer_video(&offer, None, false, &one(), 8);
-        assert_eq!(mids(&without), ["0", "1"], "{without}");
+        assert_eq!(mids(&without), ["0", "2"], "{without}");
         assert_eq!(bundle(&without), Some("0"), "{without}");
         let again = offer_video(&without, None, true, &one(), 9);
-        assert_eq!(mids(&again), ["0", "1"], "{again}");
-        assert_eq!(bundle(&again), Some("0 1"), "{again}");
+        assert_eq!(mids(&again), ["0", "3"], "{again}");
+        assert_eq!(bundle(&again), Some("0 3"), "{again}");
+    }
+
+    /// RFC 8829 §5.2.2: offer video, have it declined or withdrawn, offer
+    /// again: the recycled slot gets a new mid, the bundle lists it, the
+    /// old mid is gone, and a live section keeps its name throughout.
+    #[test]
+    fn a_recycled_slot_gets_a_fresh_mid_and_a_live_section_keeps_its_own() {
+        let first = offer_video(LOCAL_OFFER, None, true, &one(), 7);
+        assert_eq!(mids(&first), ["0", "1"], "{first}");
+
+        // The peer declines it: its answer has port 0 on the section, and
+        // this endpoint's next offer keeps the slot declined.
+        let declined_answer = "v=0\r\no=- 1 2 IN IP4 192.0.2.1\r\ns=-\r\nt=0 0\r\n\
+a=group:BUNDLE 0\r\nm=audio 4000 UDP/TLS/RTP/SAVP 111\r\na=mid:0\r\n\
+m=video 0 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\n";
+        assert!(answered_video(&first, declined_answer, &[]).is_empty());
+        let kept = offer_video(&first, Some(declined_answer), false, &one(), 8);
+        assert_eq!(mids(&kept), ["0", "1"], "{kept}");
+        let again = offer_video(&kept, Some(declined_answer), true, &one(), 9);
+        assert_eq!(mids(&again), ["0", "2"], "{again}");
+        assert_eq!(bundle(&again), Some("0 2"), "{again}");
+        assert!(!again.contains("a=mid:1\r\n"), "{again}");
+        assert_eq!(again.matches("m=video").count(), 1, "{again}");
+
+        // Asking again while it is live renames nothing.
+        assert_eq!(offer_video(&again, None, true, &one(), 10), again);
+
+        // A name the peer's last SDP uses is not taken either.
+        let remote_has_two = declined_answer.replace("a=mid:1", "a=mid:2");
+        let named = offer_video(&kept, Some(&remote_has_two), true, &one(), 9);
+        assert_eq!(mids(&named), ["0", "3"], "{named}");
+
+        // A live camera beside a declined share: re-adding video when
+        // the camera is live does nothing, and the share slot is untouched.
+        let (answered, _) = answer(&camera_and_share(), &two());
+        let share_off = decline_video_content(&answered, &["slides".to_string()]);
+        assert_eq!(offer_video(&share_off, None, true, &two(), 11), share_off);
+        assert_eq!(mids(&share_off), ["0", "1", "2"], "{share_off}");
+    }
+
+    /// A client re-offers camera + share with the share recycled under a
+    /// new mid (2 renamed to 3, BUNDLE `0 1 3`): the answer has both video
+    /// sections, the share under mid 3 with its content, and the bundle
+    /// `0 1 3`.
+    #[test]
+    fn a_client_re_offer_recycling_the_share_under_a_new_mid_is_answered() {
+        let recycled = camera_and_share()
+            .replace("a=group:BUNDLE 0 1 2", "a=group:BUNDLE 0 1 3")
+            .replace("a=mid:2\r\n", "a=mid:3\r\n")
+            .replace("a=ssrc:2222", "a=ssrc:3333");
+        let (text, video) = answer(&recycled, &two());
+        assert_eq!(video.len(), 2, "{text}");
+        assert_eq!(video[0].mid, "1");
+        assert_eq!(video[1].mid, "3");
+        assert_eq!(video[1].content.as_deref(), Some("slides"));
+        assert_eq!(video[1].remote_ssrcs, vec![3333]);
+        assert!(text.contains("a=group:BUNDLE 0 1 3\r\n"), "{text}");
+        assert!(!text.contains("a=mid:2\r\n"), "{text}");
+        assert_eq!(text.matches("m=video 20000 ").count(), 2, "{text}");
+    }
+
+    /// A stream reading its leg's RTCP that falls behind reports the loss
+    /// (feedback such as a PLI may be in it) instead of dropping it
+    /// silently, then goes on with what is still queued.
+    #[tokio::test]
+    async fn rtcp_the_stream_fell_behind_on_is_reported_as_feedback_lag() {
+        use rvoip_rtp_core::transport::RtpTransportConfig;
+        let transport: Arc<dyn RtpTransport> = Arc::new(
+            UdpRtpTransport::new(RtpTransportConfig {
+                local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+                ..RtpTransportConfig::default()
+            })
+            .await
+            .expect("a UDP transport"),
+        );
+        let (_media_tx, media) = broadcast::channel::<ExtraMediaPacket>(4);
+        let (events_tx, events) = broadcast::channel::<RtpEvent>(2);
+        let mut stream = VideoStream {
+            sections: Vec::new(),
+            transport,
+            media,
+            events,
+            pending_feedback: std::collections::VecDeque::new(),
+        };
+        let source: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        for media_ssrc in 1..=5 {
+            events_tx
+                .send(RtpEvent::RtcpReceived {
+                    data: VideoFeedback::pli(100, media_ssrc),
+                    source,
+                })
+                .expect("a receiver");
+        }
+        async fn next(stream: &mut VideoStream) -> VideoEvent {
+            tokio::time::timeout(std::time::Duration::from_secs(1), stream.recv())
+                .await
+                .expect("an event")
+                .expect("the stream is open")
+        }
+        // Three of the five PLIs were dropped before the stream read any.
+        assert!(matches!(
+            next(&mut stream).await,
+            VideoEvent::FeedbackLagged(3)
+        ));
+        for media_ssrc in 4..=5 {
+            let VideoEvent::Feedback(packet) = next(&mut stream).await else {
+                panic!("not feedback");
+            };
+            assert_eq!(
+                VideoFeedback::parse(&packet),
+                VideoFeedback::Pli { media_ssrc }
+            );
+        }
+        drop(events_tx);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), stream.recv())
+                .await
+                .expect("the stream ends")
+                .is_none()
+        );
     }
 
     #[test]

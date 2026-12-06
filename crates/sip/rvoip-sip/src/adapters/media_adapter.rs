@@ -2625,7 +2625,18 @@ impl MediaAdapter {
     /// `VideoConfig::enabled_by_default`. Applies to the next offer the
     /// session answers.
     pub(crate) fn set_video_enabled(&self, session_id: &SessionId, enabled: bool) {
+        if !self.session_is_known(session_id) {
+            return;
+        }
         self.video.set_enabled(session_id, enabled);
+    }
+
+    /// Whether the session has a current generation. The per-session video
+    /// switches are dropped with its last generation; one set for a session
+    /// that has none (unknown, or already gone) would never be, so it is
+    /// ignored.
+    fn session_is_known(&self, session_id: &SessionId) -> bool {
+        self.store.lifecycle_handle(session_id).is_some()
     }
 
     /// Switch offered sections with `a=content` `content` on or off for one
@@ -2638,6 +2649,9 @@ impl MediaAdapter {
         content: &str,
         enabled: bool,
     ) {
+        if !self.session_is_known(session_id) {
+            return;
+        }
         self.video.set_content_enabled(session_id, content, enabled);
     }
 
@@ -2655,6 +2669,9 @@ impl MediaAdapter {
     /// Whether this endpoint's next offers on the session carry a video
     /// section. `false` takes a live one out.
     pub(crate) fn set_video_offered(&self, session_id: &SessionId, offered: bool) {
+        if !self.session_is_known(session_id) {
+            return;
+        }
         self.video.set_offered(session_id, offered);
         if offered {
             self.video.set_enabled(session_id, true);
@@ -2904,10 +2921,13 @@ impl MediaAdapter {
             .await?;
         // The video this endpoint offered and the answer took.
         if self.video_config.is_some() {
+            // A section with a content switched off on the session is not
+            // taken, also when only the answer labels it.
+            let disabled = self.video.disabled_contents(&session.session_id);
             let mut video = session
                 .local_sdp
                 .as_deref()
-                .map(|offer| crate::adapters::video::answered_video(offer, remote_sdp))
+                .map(|offer| crate::adapters::video::answered_video(offer, remote_sdp, &disabled))
                 .unwrap_or_default();
             // A section the peer first offered keeps what that offer agreed
             // (simulcast layers, header extensions) through this endpoint's
@@ -11685,6 +11705,93 @@ a=rtpmap:101 telephone-event/8000\r\n";
         assert!(adapter
             .staged_media_negotiations
             .contains_key(&MediaNegotiationKey::Exact(generation_b)));
+    }
+
+    /// The per-session video switches are held only for a session that has
+    /// a current generation: one set for an unknown or finished session is
+    /// ignored, and switching a content back on drops the entry.
+    #[tokio::test]
+    async fn video_switches_of_a_session_without_a_lifetime_hold_nothing() {
+        use crate::session_store::SessionStore;
+        use crate::state_table::types::Role;
+        use rvoip_media_core::relay::controller::MediaSessionController;
+        use std::net::Ipv4Addr;
+
+        let store = Arc::new(SessionStore::new());
+        let live = SessionId("video-switch-live".to_string());
+        store
+            .create_session(live.clone(), Role::UAS, false)
+            .await
+            .expect("create the live session");
+        let mut adapter = MediaAdapter::new(
+            Arc::new(MediaSessionController::new()),
+            store.clone(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            16_600,
+            16_700,
+        );
+        adapter.set_video_config(Some(crate::adapters::video::VideoConfig::default()));
+
+        let gone = SessionId("video-switch-gone".to_string());
+        adapter.set_video_enabled(&gone, true);
+        adapter.set_video_offered(&gone, true);
+        adapter.set_video_content_enabled(&gone, "slides", false);
+        assert!(adapter.video.offered(&gone).is_none());
+        assert!(adapter.video.disabled_contents(&gone).is_empty());
+        assert!(!adapter.video.holds_switches_of(&gone));
+
+        adapter.set_video_enabled(&live, true);
+        adapter.set_video_content_enabled(&live, "slides", false);
+        assert!(adapter.video.holds_switches_of(&live));
+        assert_eq!(adapter.video.disabled_contents(&live), vec!["slides"]);
+        adapter.set_video_content_enabled(&live, "slides", true);
+        assert!(adapter.video.disabled_contents(&live).is_empty());
+
+        // has_video_content reads the current generation's committed video.
+        let handle = store.lifecycle_handle(&live).expect("live handle");
+        let key = MediaAdapter::exact_media_negotiation_key(&handle);
+        let section = |mid: &str, content: Option<&str>| crate::adapters::video::NegotiatedVideo {
+            mid: mid.to_string(),
+            payload_type: 96,
+            direction: crate::types::MediaDirection::SendRecv,
+            rids: Vec::new(),
+            rid_extension_id: None,
+            mid_extension_id: None,
+            local_ssrc: Some(1),
+            remote_ssrcs: Vec::new(),
+            content: content.map(str::to_string),
+        };
+        assert!(!adapter.has_video_content(&live, "slides"));
+        adapter.video.stage(&key, vec![section("1", None)]);
+        assert!(
+            !adapter.has_video_content(&live, "slides"),
+            "staged video is not the session's yet"
+        );
+        adapter.video.commit_staged(&key);
+        assert!(!adapter.has_video_content(&live, "slides"));
+        adapter.video.stage(
+            &key,
+            vec![section("1", None), section("3", Some("main, Slides"))],
+        );
+        adapter.video.commit_staged(&key);
+        assert!(adapter.has_video_content(&live, "slides"));
+        assert!(adapter.has_video_content(&live, "SLIDES"));
+        assert!(!adapter.has_video_content(&live, "speaker"));
+        assert!(!adapter.has_video_content(&gone, "slides"));
+
+        store
+            .remove_session_exact(&handle)
+            .await
+            .expect("remove the live session");
+        // Once the session is gone, nothing new is held for it.
+        adapter.video.forget(
+            &MediaAdapter::exact_media_negotiation_key(&handle),
+            &live,
+            true,
+        );
+        adapter.set_video_content_enabled(&live, "slides", false);
+        adapter.set_video_enabled(&live, false);
+        assert!(!adapter.video.holds_switches_of(&live));
     }
 
     #[tokio::test]
