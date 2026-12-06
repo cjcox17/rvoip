@@ -603,17 +603,51 @@ fn render(session: &[String], sections: &[Vec<String>]) -> String {
     out
 }
 
+/// The name each section of this endpoint's offer goes by, in order: its
+/// own `a=mid`; else the `a=mid` the peer gave the section at the same place
+/// in its last SDP (`remote`); else the section's index. A section that had
+/// no `a=mid` in the exchange that created it is identified by its index by
+/// a JSEP endpoint (libwebrtc, and so Chrome, Safari and the mobile SDKs):
+/// naming it anything else in a later offer is refused as a reordering of
+/// the `m=` lines (RFC 8829 §5.2.2 keeps an m= section's MID for good).
+fn section_names(sections: &[Section<'_>], remote: Option<&str>) -> Vec<String> {
+    let remote = remote.map(super::sdp_sections::split);
+    sections
+        .iter()
+        .enumerate()
+        .map(|(index, section)| {
+            section
+                .mid()
+                .or_else(|| {
+                    remote
+                        .as_ref()
+                        .and_then(|(_, theirs)| theirs.get(index))
+                        .and_then(Section::mid)
+                })
+                .map_or_else(|| index.to_string(), str::to_string)
+        })
+        .collect()
+}
+
 /// Put one bundled VP8 section into a local offer (`want`), or take the
 /// offer's live video sections out of it (`!want`).
 ///
 /// The offer is what the adapter built, with the session's earlier sections
-/// already in place. A video section the offer already carries is left as
-/// it is. A new one reuses the slot of a declined video section (RFC 3264
-/// §8.2) or is appended, and is bundled on the audio section's transport.
+/// already in place; `remote` is the peer's last SDP on the session. A video
+/// section the offer already carries is left as it is. A new one reuses the
+/// slot of a declined video section (RFC 3264 §8.2) or is appended, and is
+/// bundled on the audio section's transport.
+///
+/// Bundling needs every section named. A section without an `a=mid` keeps
+/// the name the peer already knows it by ([`section_names`]): the peer's own
+/// `a=mid` for it, or its index. A new section takes the first index-like
+/// name, from its own index on, that no section has.
+///
 /// Video is only offered on a DTLS-SRTP audio section with `a=rtcp-mux`;
 /// otherwise the offer is returned unchanged.
 pub(crate) fn offer_video(
     offer: &str,
+    remote: Option<&str>,
     want: bool,
     config: &VideoConfig,
     local_ssrc: u32,
@@ -675,45 +709,38 @@ pub(crate) fn offer_video(
         {
             return offer.to_string();
         }
-        let audio_mid = match audio_section.mid() {
-            Some(mid) => mid.to_string(),
-            None => {
-                let at = out[audio]
-                    .iter()
-                    .position(|line| line.starts_with("a="))
-                    .unwrap_or(out[audio].len());
-                out[audio].insert(at, "a=mid:audio".to_string());
-                "audio".to_string()
-            }
-        };
-        let slot = sections
-            .iter()
-            .position(|section| is_video(section) && section.port_is_zero());
-        // A reused slot keeps its name; a new section gets a free one.
-        let mid = slot
-            .and_then(|index| sections[index].mid())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                let taken: Vec<&str> = sections.iter().filter_map(Section::mid).collect();
-                (0..)
-                    .map(|n| {
-                        if n == 0 {
-                            "video".to_string()
-                        } else {
-                            format!("video{n}")
-                        }
-                    })
-                    .find(|candidate| {
-                        candidate != &audio_mid && !taken.contains(&candidate.as_str())
-                    })
-                    .unwrap_or_else(|| "video".to_string())
-            });
         // The first dynamic payload type the audio section does not use.
         let Some(payload_type) = (OFFERED_PAYLOAD_TYPE..=127)
             .find(|payload_type| free_for_video(audio_section, *payload_type))
         else {
             return offer.to_string();
         };
+        let names = section_names(&sections, remote);
+        // A section that had no `a=mid` gets the one it is known by.
+        for (index, section) in sections.iter().enumerate() {
+            if section.mid().is_none() {
+                // Attributes follow the section's `c=` and `b=` lines.
+                let at = out[index]
+                    .iter()
+                    .position(|line| line.starts_with("a="))
+                    .unwrap_or(out[index].len());
+                out[index].insert(at, format!("a=mid:{}", names[index]));
+            }
+        }
+        let audio_mid = names[audio].clone();
+        let slot = sections
+            .iter()
+            .position(|section| is_video(section) && section.port_is_zero());
+        // A reused slot keeps its name; a new section gets a free one.
+        let mid = slot.map_or_else(
+            || {
+                (sections.len()..)
+                    .map(|index| index.to_string())
+                    .find(|candidate| !names.contains(candidate))
+                    .unwrap_or_else(|| sections.len().to_string())
+            },
+            |index| names[index].clone(),
+        );
         let mut lines = vec![format!(
             "m=video {} UDP/TLS/RTP/SAVPF {payload_type}",
             section_port(audio_section)
@@ -745,7 +772,10 @@ pub(crate) fn offer_video(
         }
     }
 
-    let group_line = (bundle.len() > 1).then(|| format!("a=group:BUNDLE {}", bundle.join(" ")));
+    // A group the session established is kept, also when only the audio
+    // section is left in it (RFC 8843 §7.3.1: a JSEP peer refuses a
+    // description that drops a section from an established group).
+    let group_line = (!bundle.is_empty()).then(|| format!("a=group:BUNDLE {}", bundle.join(" ")));
     match (group, group_line) {
         (Some(index), Some(line)) => session[index] = line,
         (Some(index), None) => {
@@ -808,7 +838,9 @@ pub(crate) fn decline_video_content(offer: &str, disabled: &[String]) -> String 
             .filter(|mid| !removed.iter().any(|removed| removed == mid))
             .map(str::to_string)
             .collect();
-        if bundle.len() > 1 {
+        // The audio section stays in the established group, alone if need
+        // be (RFC 8843 §7.3.1).
+        if !bundle.is_empty() {
             session[index] = format!("a=group:BUNDLE {}", bundle.join(" "));
         } else {
             session.remove(index);
@@ -1243,7 +1275,13 @@ a=ssrc:4242 cname:rvoip\r\n"
             let (text, negotiated) = answer(&offer, config);
             assert!(negotiated.is_empty(), "{text}");
             assert!(text.contains("m=video 0 "), "{text}");
-            assert!(!text.contains("a=group:BUNDLE"), "{text}");
+            // An offer that bundles the audio section keeps it bundled,
+            // alone (RFC 8843 §7.3.1); any other gets no group.
+            if offer.contains("a=group:BUNDLE 0 ") {
+                assert!(text.contains("a=group:BUNDLE 0\r\n"), "{text}");
+            } else {
+                assert!(!text.contains("a=group:BUNDLE"), "{text}");
+            }
         };
         // H.264 only.
         declined(
@@ -1317,7 +1355,7 @@ a=ssrc:4242 cname:rvoip\r\n"
         let audio_on_96 = LOCAL_OFFER
             .replace("SAVP 111", "SAVP 96 97")
             .replace("a=rtpmap:111", "a=rtpmap:96");
-        let offered = offer_video(&audio_on_96, true, &one(), 5);
+        let offered = offer_video(&audio_on_96, None, true, &one(), 5);
         assert!(
             offered.contains("m=video 20000 UDP/TLS/RTP/SAVPF 98\r\n"),
             "{offered}"
@@ -1325,7 +1363,7 @@ a=ssrc:4242 cname:rvoip\r\n"
         assert!(offered.contains("a=rtpmap:98 VP8/90000\r\n"), "{offered}");
 
         // An answer that moves VP8 onto an audio payload type is not used.
-        let ours = offer_video(LOCAL_OFFER, true, &one(), 77);
+        let ours = offer_video(LOCAL_OFFER, None, true, &one(), 77);
         let colliding = "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\n\
 m=audio 4000 UDP/TLS/RTP/SAVP 111\r\na=mid:audio\r\n\
 m=video 4000 UDP/TLS/RTP/SAVPF 111\r\na=mid:video\r\na=rtpmap:111 VP8/90000\r\n";
@@ -1662,10 +1700,11 @@ a=ssrc:2222 cname:x\r\n";
         );
         // A section already declined stays as it is.
         assert_eq!(decline_video_content(&offer, &disabled), offer);
-        // Only the share was live beside audio: the bundle line goes.
+        // Only the share was live beside audio: the audio section stays in
+        // the established group, alone (RFC 8843 §7.3.1).
         let share_only = offer_text_with_share_only();
         let declined = decline_video_content(&share_only, &disabled);
-        assert!(!declined.contains("a=group:BUNDLE"), "{declined}");
+        assert!(declined.contains("a=group:BUNDLE 0\r\n"), "{declined}");
         assert!(declined.contains("m=video 0 "), "{declined}");
     }
 
@@ -1688,59 +1727,61 @@ a=ssrc:2222 cname:x\r\n";
 
     #[test]
     fn a_local_offer_gains_one_bundled_video_section_and_can_drop_it() {
-        let with_video = offer_video(LOCAL_OFFER, true, &one(), 77);
+        let with_video = offer_video(LOCAL_OFFER, None, true, &one(), 77);
+        // The audio section had no name: it keeps the one a JSEP peer
+        // already gave it, its index.
         assert!(
-            with_video.contains("a=group:BUNDLE audio video\r\n"),
+            with_video.contains("a=group:BUNDLE 0 1\r\n"),
             "{with_video}"
         );
         assert!(
-            with_video
-                .contains("m=audio 20000 UDP/TLS/RTP/SAVP 111\r\na=mid:audio\r\na=rtcp-mux\r\n"),
+            with_video.contains("m=audio 20000 UDP/TLS/RTP/SAVP 111\r\na=mid:0\r\na=rtcp-mux\r\n"),
             "{with_video}"
         );
         assert!(
             with_video.ends_with(
-                "m=video 20000 UDP/TLS/RTP/SAVPF 96\r\nb=TIAS:1500000\r\na=mid:video\r\n\
+                "m=video 20000 UDP/TLS/RTP/SAVPF 96\r\nb=TIAS:1500000\r\na=mid:1\r\n\
 a=setup:actpass\r\na=fingerprint:sha-256 AA:BB\r\na=rtcp-mux\r\n\
 a=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 nack\r\na=rtcp-fb:96 nack pli\r\n\
 a=rtcp-fb:96 ccm fir\r\na=rtcp-fb:96 goog-remb\r\na=sendrecv\r\n\
-a=msid:rvoip video\r\na=ssrc:77 cname:rvoip\r\n"
+a=msid:rvoip 1\r\na=ssrc:77 cname:rvoip\r\n"
             ),
             "{with_video}"
         );
         // Asking again changes nothing: the section and its SSRC are stable.
-        assert_eq!(offer_video(&with_video, true, &one(), 78), with_video);
+        assert_eq!(offer_video(&with_video, None, true, &one(), 78), with_video);
 
-        let without = offer_video(&with_video, false, &one(), 79);
+        let without = offer_video(&with_video, None, false, &one(), 79);
         assert!(
-            without.ends_with("m=video 0 UDP/TLS/RTP/SAVPF 96\r\na=mid:video\r\n"),
+            without.ends_with("m=video 0 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\n"),
             "{without}"
         );
-        assert!(!without.contains("a=group:BUNDLE"), "{without}");
-        assert_eq!(offer_video(&without, false, &one(), 80), without);
+        // The audio section stays in the group the session established.
+        assert!(without.contains("a=group:BUNDLE 0\r\n"), "{without}");
+        assert_eq!(offer_video(&without, None, false, &one(), 80), without);
 
         // Offering again reuses the declined slot and its name.
-        let again = offer_video(&without, true, &one(), 81);
+        let again = offer_video(&without, None, true, &one(), 81);
         assert_eq!(again.matches("m=video").count(), 1, "{again}");
-        assert!(again.contains("a=group:BUNDLE audio video\r\n"), "{again}");
+        assert!(again.contains("a=group:BUNDLE 0 1\r\n"), "{again}");
         assert!(again.contains("a=ssrc:81 cname:rvoip\r\n"), "{again}");
 
         // No video on a plain-RTP offer.
         let plain = LOCAL_OFFER.replace("UDP/TLS/RTP/SAVP", "RTP/AVP");
-        assert_eq!(offer_video(&plain, true, &one(), 1), plain);
+        assert_eq!(offer_video(&plain, None, true, &one(), 1), plain);
     }
 
     #[test]
     fn the_peers_answer_decides_what_was_taken() {
-        let ours = offer_video(LOCAL_OFFER, true, &one(), 77);
+        let ours = offer_video(LOCAL_OFFER, None, true, &one(), 77);
         let taken = "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\n\
-m=audio 4000 UDP/TLS/RTP/SAVP 111\r\na=mid:audio\r\n\
-m=video 4000 UDP/TLS/RTP/SAVPF 96\r\na=mid:video\r\na=rtpmap:96 VP8/90000\r\n\
+m=audio 4000 UDP/TLS/RTP/SAVP 111\r\na=mid:0\r\n\
+m=video 4000 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\na=rtpmap:96 VP8/90000\r\n\
 a=recvonly\r\na=ssrc:5 cname:y\r\n";
         assert_eq!(
             answered_video(&ours, taken),
             vec![NegotiatedVideo {
-                mid: "video".to_string(),
+                mid: "1".to_string(),
                 payload_type: 96,
                 // The peer only receives, so this endpoint only sends.
                 direction: MediaDirection::SendOnly,
@@ -1756,6 +1797,106 @@ a=recvonly\r\na=ssrc:5 cname:y\r\n";
         assert!(answered_video(&ours, &declined).is_empty());
         let audio_only_answer = "v=0\r\nm=audio 4000 UDP/TLS/RTP/SAVP 111\r\n";
         assert!(answered_video(&ours, audio_only_answer).is_empty());
+    }
+
+    /// The peer's last SDP: an audio-only answer, `a=mid` as given.
+    fn remote_audio(mid: Option<&str>) -> String {
+        let mid = mid
+            .map(|mid| format!("a=mid:{mid}\r\n"))
+            .unwrap_or_default();
+        format!(
+            "v=0\r\no=- 3 1 IN IP4 192.0.2.10\r\ns=-\r\nt=0 0\r\n\
+m=audio 50000 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 192.0.2.10\r\n{mid}\
+a=rtcp-mux\r\na=sendrecv\r\na=rtpmap:111 opus/48000/2\r\n"
+        )
+    }
+
+    /// The names of the offer's sections, in order.
+    fn mids(sdp: &str) -> Vec<String> {
+        let (_, sections) = super::super::sdp_sections::split(sdp);
+        sections
+            .iter()
+            .map(|section| section.mid().unwrap_or("").to_string())
+            .collect()
+    }
+
+    fn bundle(sdp: &str) -> Option<&str> {
+        sdp.lines()
+            .find_map(|line| line.trim_end().strip_prefix("a=group:BUNDLE "))
+    }
+
+    /// libwebrtc's rule (`MediaSectionsInSameOrder`): a later offer may not
+    /// rename an m= line. A first exchange in which neither side named the
+    /// audio section leaves it named "0" at the peer, so the re-offer that
+    /// adds video must call it "0"; any other name is refused with "The
+    /// order of m-lines in subsequent offer doesn't match order from
+    /// previous offer/answer".
+    #[test]
+    fn a_video_re_offer_after_an_unnamed_exchange_names_the_audio_section_by_its_index() {
+        for remote in [None, Some(remote_audio(None))] {
+            let offer = offer_video(LOCAL_OFFER, remote.as_deref(), true, &one(), 7);
+            assert_eq!(mids(&offer), ["0", "1"], "{offer}");
+            assert_eq!(bundle(&offer), Some("0 1"), "{offer}");
+            assert!(!offer.contains("a=mid:audio"), "{offer}");
+            assert!(offer.contains("a=msid:rvoip 1\r\n"), "{offer}");
+        }
+    }
+
+    /// A peer that named its audio section (libwebrtc offers `a=mid:0`,
+    /// other stacks other names) while this endpoint's answer did not:
+    /// the re-offer uses the peer's name exactly.
+    #[test]
+    fn a_video_re_offer_keeps_the_name_the_peer_gave_the_audio_section() {
+        let remote = remote_audio(Some("0"));
+        let offer = offer_video(LOCAL_OFFER, Some(&remote), true, &one(), 7);
+        assert_eq!(mids(&offer), ["0", "1"], "{offer}");
+        assert_eq!(bundle(&offer), Some("0 1"), "{offer}");
+
+        let remote = remote_audio(Some("mic"));
+        let offer = offer_video(LOCAL_OFFER, Some(&remote), true, &one(), 7);
+        assert_eq!(mids(&offer), ["mic", "1"], "{offer}");
+        assert_eq!(bundle(&offer), Some("mic 1"), "{offer}");
+
+        // The new section's name never collides with one the session has.
+        let remote = remote_audio(Some("1"));
+        let offer = offer_video(LOCAL_OFFER, Some(&remote), true, &one(), 7);
+        assert_eq!(mids(&offer), ["1", "2"], "{offer}");
+        assert_eq!(bundle(&offer), Some("1 2"), "{offer}");
+
+        // This endpoint's own name for the section wins: it is the one the
+        // last exchange agreed.
+        let named =
+            LOCAL_OFFER.replace("a=rtcp-mux\r\na=setup", "a=mid:a0\r\na=rtcp-mux\r\na=setup");
+        let offer = offer_video(&named, Some(&remote), true, &one(), 7);
+        assert_eq!(mids(&offer), ["a0", "1"], "{offer}");
+        assert_eq!(bundle(&offer), Some("a0 1"), "{offer}");
+    }
+
+    /// Every section without a name is named by the same rule before the
+    /// bundle lists them: a declined data section keeps its place and is
+    /// named by its index, and the new video section goes after it.
+    #[test]
+    fn every_unnamed_section_is_named_by_its_index_and_the_new_one_takes_a_free_name() {
+        let with_data =
+            format!("{LOCAL_OFFER}m=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\n");
+        let offer = offer_video(&with_data, None, true, &one(), 7);
+        assert_eq!(mids(&offer), ["0", "1", "2"], "{offer}");
+        assert_eq!(bundle(&offer), Some("0 2"), "{offer}");
+
+        // A declined video slot without a name is reused under its index.
+        let with_slot = format!("{LOCAL_OFFER}m=video 0 UDP/TLS/RTP/SAVPF 96\r\n");
+        let offer = offer_video(&with_slot, None, true, &one(), 7);
+        assert_eq!(mids(&offer), ["0", "1"], "{offer}");
+        assert_eq!(offer.matches("m=video").count(), 1, "{offer}");
+        assert_eq!(bundle(&offer), Some("0 1"), "{offer}");
+
+        // Taking video out again keeps every name.
+        let without = offer_video(&offer, None, false, &one(), 8);
+        assert_eq!(mids(&without), ["0", "1"], "{without}");
+        assert_eq!(bundle(&without), Some("0"), "{without}");
+        let again = offer_video(&without, None, true, &one(), 9);
+        assert_eq!(mids(&again), ["0", "1"], "{again}");
+        assert_eq!(bundle(&again), Some("0 1"), "{again}");
     }
 
     #[test]

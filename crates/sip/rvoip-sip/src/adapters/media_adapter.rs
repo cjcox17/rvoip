@@ -5647,14 +5647,20 @@ impl MediaAdapter {
             &offer,
         );
         // This endpoint's own video section, when the application asked for
-        // one on this session (or asked for it to be taken out).
+        // one on this session (or asked for it to be taken out). A section
+        // without a name is given the one the peer knows it by (its own
+        // `a=mid`, or its index), never a new one.
         let offer = match (
             self.video_config.as_ref(),
             self.video.offered(&session.session_id),
         ) {
-            (Some(config), Some(want)) => {
-                crate::adapters::video::offer_video(&offer, want, config, rand::random::<u32>() | 1)
-            }
+            (Some(config), Some(want)) => crate::adapters::video::offer_video(
+                &offer,
+                session.remote_sdp.as_deref(),
+                want,
+                config,
+                rand::random::<u32>() | 1,
+            ),
             _ => offer,
         };
         // A live section whose `a=content` the application switched off is
