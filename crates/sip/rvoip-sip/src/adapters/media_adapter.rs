@@ -8571,6 +8571,8 @@ mod sdp_format_tests {
     #[tokio::test]
     async fn rtcp_non_mux_keeps_rtcp_mux_on_a_webrtc_leg() {
         use crate::state_table::types::Role;
+        // Only the dtls-srtp block below needs it mutable.
+        #[cfg_attr(not(feature = "dtls-srtp"), allow(unused_mut))]
         let mut call = non_mux_call(
             "webrtc-dtls-uac",
             Role::UAC,
