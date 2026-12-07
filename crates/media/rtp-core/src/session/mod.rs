@@ -1028,6 +1028,21 @@ pub enum RtpSessionEvent {
         timestamp: u32,
         /// SSRC that sent the event.
         ssrc: RtpSsrc,
+        /// RTP sequence number, in the audio stream's sequence space.
+        sequence_number: u16,
+    },
+
+    /// A duplicate final telephone-event frame the transport suppressed.
+    /// It carries no tone; a receive-side reorder window uses its sequence
+    /// number to step over it. Forwarded from
+    /// `RtpEvent::DtmfRetransmit`.
+    DtmfRetransmit {
+        /// RTP sequence number of the suppressed packet.
+        sequence_number: u16,
+        /// RTP timestamp (the tone's).
+        timestamp: u32,
+        /// SSRC that sent it.
+        ssrc: RtpSsrc,
     },
 }
 
@@ -1757,6 +1772,7 @@ impl RtpSession {
                         duration,
                         timestamp,
                         ssrc,
+                        sequence_number,
                         ..
                     }) => {
                         // RFC 4733: forward as a typed session event so
@@ -1768,6 +1784,19 @@ impl RtpSession {
                             end_of_event,
                             volume,
                             duration,
+                            timestamp,
+                            ssrc,
+                            sequence_number,
+                        });
+                    }
+                    Ok(crate::traits::RtpEvent::DtmfRetransmit {
+                        sequence_number,
+                        timestamp,
+                        ssrc,
+                        ..
+                    }) => {
+                        let _ = event_tx_recv.send(RtpSessionEvent::DtmfRetransmit {
+                            sequence_number,
                             timestamp,
                             ssrc,
                         });

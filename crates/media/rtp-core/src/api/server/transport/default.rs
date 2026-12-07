@@ -567,6 +567,7 @@ impl MediaTransportServer for DefaultMediaTransportServer {
                             source, event, end_of_event
                         );
                     }
+                    crate::traits::RtpEvent::DtmfRetransmit { .. } => {}
                     crate::traits::RtpEvent::Error(e) => {
                         error!("Transport error: {}", e);
                     }

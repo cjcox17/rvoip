@@ -92,6 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 rvoip_rtp_core::traits::RtpEvent::Error(e) => {
                     println!("Transport error: {}", e);
                 }
+                rvoip_rtp_core::traits::RtpEvent::DtmfRetransmit { .. } => {}
                 rvoip_rtp_core::traits::RtpEvent::DtmfEvent {
                     source,
                     event,

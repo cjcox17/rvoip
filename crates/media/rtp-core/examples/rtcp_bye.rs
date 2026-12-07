@@ -137,6 +137,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         event, ssrc
                     );
                 }
+                RtpSessionEvent::DtmfRetransmit { .. } => {}
             }
         }
 
@@ -228,6 +229,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         event, ssrc
                     );
                 }
+                RtpSessionEvent::DtmfRetransmit { .. } => {}
             }
         }
     });

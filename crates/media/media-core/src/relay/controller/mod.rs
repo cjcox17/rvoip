@@ -54,9 +54,26 @@ const RTP_REORDER_HOLD: Duration = Duration::from_millis(45);
 const RTP_REORDER_MAX_PACKETS: usize = 64;
 const RTP_MAX_CONCEALMENT_PACKETS: u16 = 8;
 
+/// One sequence number held in the reorder window.
 #[derive(Debug)]
-struct PendingRtpPacket {
-    packet: RtpPacket,
+enum PendingRtpPacket {
+    /// An audio packet to decode.
+    Audio(RtpPacket),
+    /// A packet on the audio SSRC that carries no audio frame, such as an
+    /// RFC 4733 telephone-event or RFC 3389 comfort-noise packet. It shares
+    /// the audio sequence space, so the window must step over it instead of
+    /// mistaking its sequence number for lost audio. It does not advance the
+    /// audio clock.
+    NonAudio,
+}
+
+impl PendingRtpPacket {
+    fn audio_timestamp(&self) -> Option<u32> {
+        match self {
+            Self::Audio(packet) => Some(packet.header.timestamp),
+            Self::NonAudio => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -83,6 +100,10 @@ struct RtpPlayoutBuffer {
     gap_started_at: Option<Instant>,
     last_timestamp: Option<u32>,
     timestamp_step: Option<u32>,
+    /// A non-audio packet was released since the last audio timestamp, so
+    /// the next audio timestamp delta may span a pause and is not a frame
+    /// size.
+    non_audio_since_last_audio: bool,
 }
 
 impl RtpPlayoutBuffer {
@@ -95,7 +116,28 @@ impl RtpPlayoutBuffer {
             gap_started_at: None,
             last_timestamp: None,
             timestamp_step: None,
+            non_audio_since_last_audio: false,
         }
+    }
+
+    /// Account for a packet on the audio stream that is not decoded as audio
+    /// (telephone-event, comfort noise). Its sequence number is consumed so
+    /// the window does not wait for it and then conceal it as lost audio.
+    /// Packets on another SSRC, or before any audio, are ignored: they say
+    /// nothing about the active audio sequence space.
+    fn skip_non_audio(&mut self, ssrc: u32, sequence: u16, now: Instant) -> Vec<RtpPlayoutItem> {
+        if self.active_ssrc != Some(ssrc) {
+            return Vec::new();
+        }
+        if self.expected_sequence.is_some_and(|expected| {
+            sequence != expected && sequence.wrapping_sub(expected) >= 32_768
+        }) {
+            return Vec::new();
+        }
+        self.pending
+            .entry(sequence)
+            .or_insert(PendingRtpPacket::NonAudio);
+        self.tick(now)
     }
 
     fn push(&mut self, packet: RtpPacket, now: Instant) -> Vec<RtpPlayoutItem> {
@@ -112,6 +154,7 @@ impl RtpPlayoutBuffer {
             self.gap_started_at = None;
             self.last_timestamp = None;
             self.timestamp_step = None;
+            self.non_audio_since_last_audio = false;
         }
         self.active_ssrc = Some(ssrc);
         let sequence = packet.header.sequence_number;
@@ -122,7 +165,7 @@ impl RtpPlayoutBuffer {
         }
         self.pending
             .entry(sequence)
-            .or_insert(PendingRtpPacket { packet });
+            .or_insert(PendingRtpPacket::Audio(packet));
         self.startup_started_at.get_or_insert(now);
 
         self.tick(now)
@@ -175,22 +218,28 @@ impl RtpPlayoutBuffer {
                 break;
             };
             if let Some(buffered) = self.pending.remove(&expected) {
-                self.observe_timestamp(buffered.packet.header.timestamp);
                 self.expected_sequence = Some(expected.wrapping_add(1));
                 self.gap_started_at = None;
-                ready.push(RtpPlayoutItem::Packet(buffered.packet));
+                match buffered {
+                    PendingRtpPacket::Audio(packet) => {
+                        self.observe_timestamp(packet.header.timestamp);
+                        ready.push(RtpPlayoutItem::Packet(packet));
+                    }
+                    PendingRtpPacket::NonAudio => self.non_audio_since_last_audio = true,
+                }
                 continue;
             }
 
-            let nearest = self
+            let ahead = |sequence: u16| {
+                let distance = sequence.wrapping_sub(expected);
+                (distance > 0 && distance < 32_768).then_some(distance)
+            };
+            let Some((distance, nearest_sequence)) = self
                 .pending
-                .iter()
-                .filter_map(|(sequence, buffered)| {
-                    let distance = sequence.wrapping_sub(expected);
-                    (distance > 0 && distance < 32_768).then_some((distance, *sequence, buffered))
-                })
-                .min_by_key(|(distance, _, _)| *distance);
-            let Some((distance, nearest_sequence, nearest_packet)) = nearest else {
+                .keys()
+                .filter_map(|sequence| ahead(*sequence).map(|distance| (distance, *sequence)))
+                .min_by_key(|(distance, _)| *distance)
+            else {
                 break;
             };
             let missing_since = *self.gap_started_at.get_or_insert(now);
@@ -206,41 +255,51 @@ impl RtpPlayoutBuffer {
                 continue;
             }
 
-            let Some(step) = self.timestamp_step.or_else(|| {
-                self.last_timestamp.map(|previous| {
-                    nearest_packet
-                        .packet
-                        .header
-                        .timestamp
-                        .wrapping_sub(previous)
-                        / (u32::from(distance) + 1)
+            // Concealment is bounded by the next audio packet's timestamp:
+            // a concealed frame must end at or before it, and must start
+            // after the last delivered timestamp. Without a later audio
+            // packet there is no bound, so the hole is stepped over silently.
+            let next_audio = self
+                .pending
+                .iter()
+                .filter_map(|(sequence, buffered)| {
+                    Some((ahead(*sequence)?, buffered.audio_timestamp()?))
                 })
-            }) else {
-                break;
+                .min_by_key(|(distance, _)| *distance);
+            let concealed = match (self.last_timestamp, next_audio) {
+                (Some(previous), Some((audio_distance, next_timestamp))) => {
+                    let step = self.timestamp_step.unwrap_or_else(|| {
+                        next_timestamp.wrapping_sub(previous) / (u32::from(audio_distance) + 1)
+                    });
+                    let timestamp = previous.wrapping_add(step);
+                    let room = next_timestamp.wrapping_sub(timestamp);
+                    (step > 0 && step < (1 << 31) && room < (1 << 31) && room >= step)
+                        .then_some((timestamp, step))
+                }
+                _ => None,
             };
-            if step == 0 {
-                break;
-            }
-            let timestamp = self
-                .last_timestamp
-                .map_or(nearest_packet.packet.header.timestamp, |previous| {
-                    previous.wrapping_add(step)
-                });
-            self.last_timestamp = Some(timestamp);
-            self.timestamp_step = Some(step);
+            // The hold has already expired for this hole, and every later
+            // missing number up to the next pending packet is confirmed
+            // missing by the same evidence, so the hold clock keeps running.
             self.expected_sequence = Some(expected.wrapping_add(1));
-            self.gap_started_at = None;
-            ready.push(RtpPlayoutItem::Gap {
-                sequence_number: expected,
-                timestamp,
-                samples_per_channel: step as usize,
-            });
+            if let Some((timestamp, step)) = concealed {
+                self.last_timestamp = Some(timestamp);
+                self.timestamp_step = Some(step);
+                ready.push(RtpPlayoutItem::Gap {
+                    sequence_number: expected,
+                    timestamp,
+                    samples_per_channel: step as usize,
+                });
+            }
         }
         ready
     }
 
     fn observe_timestamp(&mut self, timestamp: u32) {
-        if let Some(previous) = self.last_timestamp {
+        // Across a telephone-event or comfort-noise run the audio clock may
+        // have jumped by a pause, which is not a frame size.
+        let spans_non_audio = std::mem::take(&mut self.non_audio_since_last_audio);
+        if let (Some(previous), false) = (self.last_timestamp, spans_non_audio) {
             let step = timestamp.wrapping_sub(previous);
             // A backward clock step on the same SSRC is not a frame size; a
             // concealment frame sized from it would be gigabytes of silence.
@@ -344,6 +403,184 @@ mod rtp_playout_tests {
             header: RtpHeader::new(0, sequence, u32::from(sequence) * 160, ssrc),
             payload: Bytes::from(vec![0xff; 160]),
             padding_size: 0,
+        }
+    }
+
+    const SSRC: u32 = 0x0102_0304;
+
+    fn audio(sequence: u16, timestamp: u32) -> RtpPacket {
+        RtpPacket {
+            header: RtpHeader::new(0, sequence, timestamp, SSRC),
+            payload: Bytes::from(vec![0xff; 160]),
+            padding_size: 0,
+        }
+    }
+
+    /// `(timestamp, concealed)` for every released item.
+    fn timeline(items: &[RtpPlayoutItem]) -> Vec<(u32, bool)> {
+        items
+            .iter()
+            .map(|item| match item {
+                RtpPlayoutItem::Packet(packet) => (packet.header.timestamp, false),
+                RtpPlayoutItem::Gap { timestamp, .. } => (*timestamp, true),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn telephone_event_sequence_is_stepped_over_without_concealment() {
+        // RFC 4733 events share the audio SSRC and sequence space but do not
+        // advance the audio clock: audio, event, audio at 0, 0, 160.
+        let start = Instant::now();
+        let mut buffer = RtpPlayoutBuffer::new();
+        let mut released = buffer.push(audio(1, 0), start);
+        released.extend(buffer.skip_non_audio(SSRC, 2, start + Duration::from_millis(20)));
+        released.extend(buffer.push(audio(3, 160), start + Duration::from_millis(40)));
+        released.extend(buffer.tick(start + Duration::from_millis(200)));
+        assert_eq!(timeline(&released), [(0, false), (160, false)]);
+    }
+
+    #[test]
+    fn telephone_event_ahead_of_its_predecessor_waits_in_order() {
+        let start = Instant::now();
+        let mut buffer = RtpPlayoutBuffer::new();
+        let mut released = buffer.push(audio(1, 0), start);
+        // The event (3) arrives before the audio packet (2) it follows.
+        released.extend(buffer.skip_non_audio(SSRC, 3, start + Duration::from_millis(10)));
+        released.extend(buffer.push(audio(2, 160), start + Duration::from_millis(20)));
+        released.extend(buffer.push(audio(4, 320), start + Duration::from_millis(30)));
+        released.extend(buffer.tick(start + Duration::from_millis(200)));
+        assert_eq!(
+            timeline(&released),
+            [(0, false), (160, false), (320, false)]
+        );
+    }
+
+    #[test]
+    fn unreported_sequence_with_no_timestamp_room_is_not_concealed() {
+        // An event the window never saw: after the hold, the hole is stepped
+        // over, because the next audio packet leaves no room for a frame.
+        // Concealing here would stamp a frame with the next packet's own
+        // timestamp.
+        let start = Instant::now();
+        let mut buffer = RtpPlayoutBuffer::new();
+        let mut released = buffer.push(audio(10, 0), start);
+        released.extend(buffer.push(audio(11, 160), start + Duration::from_millis(20)));
+        released.extend(buffer.push(audio(13, 320), start + Duration::from_millis(40)));
+        released.extend(buffer.tick(start + Duration::from_millis(200)));
+        assert_eq!(
+            timeline(&released),
+            [(0, false), (160, false), (320, false)]
+        );
+    }
+
+    #[test]
+    fn real_loss_inside_a_telephone_event_burst_is_concealed() {
+        // 8 and 9 set the frame size. 10 and 12 are events; 11 is lost.
+        // The next audio packet (13) is two frames after 9, so one frame
+        // of audio is missing and is concealed at 320.
+        let start = Instant::now();
+        let mut buffer = RtpPlayoutBuffer::new();
+        let mut released = buffer.push(audio(8, 0), start);
+        released.extend(buffer.push(audio(9, 160), start + Duration::from_millis(20)));
+        released.extend(buffer.skip_non_audio(SSRC, 10, start + Duration::from_millis(30)));
+        released.extend(buffer.skip_non_audio(SSRC, 12, start + Duration::from_millis(40)));
+        released.extend(buffer.push(audio(13, 480), start + Duration::from_millis(50)));
+        released.extend(buffer.tick(start + Duration::from_millis(200)));
+        assert_eq!(
+            timeline(&released),
+            [(0, false), (160, false), (320, true), (480, false)]
+        );
+    }
+
+    #[test]
+    fn concealment_never_fills_more_frames_than_the_timestamp_gap() {
+        // Three sequence numbers are missing but the clock moved only two
+        // frames: one frame is concealed, never three.
+        let start = Instant::now();
+        let mut buffer = RtpPlayoutBuffer::new();
+        let mut released = buffer.push(audio(1, 0), start);
+        released.extend(buffer.push(audio(2, 160), start + Duration::from_millis(20)));
+        released.extend(buffer.push(audio(6, 480), start + Duration::from_millis(40)));
+        released.extend(buffer.tick(start + Duration::from_millis(200)));
+        assert_eq!(
+            timeline(&released),
+            [(0, false), (160, false), (320, true), (480, false)]
+        );
+    }
+
+    #[test]
+    fn non_audio_on_another_ssrc_is_ignored() {
+        let start = Instant::now();
+        let mut buffer = RtpPlayoutBuffer::new();
+        let mut released = buffer.push(audio(1, 0), start);
+        assert!(buffer.skip_non_audio(0x0bad_f00d, 2, start).is_empty());
+        released.extend(buffer.push(audio(2, 160), start + Duration::from_millis(20)));
+        assert_eq!(timeline(&released), [(0, false), (160, false)]);
+    }
+
+    #[test]
+    fn released_timestamps_always_increase() {
+        // A deterministic mix of audio, telephone events, loss, reordering
+        // and events the window is never told about. Whatever the window
+        // releases, timestamps strictly increase.
+        let mut state: u32 = 0x1234_5678;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 16
+        };
+        let start = Instant::now();
+        let mut buffer = RtpPlayoutBuffer::new();
+        let mut released = Vec::new();
+        let mut timestamp = 0u32;
+        let mut held: Option<(u16, Option<u32>)> = None;
+        for index in 0..2_000u32 {
+            let sequence = 40_000u16.wrapping_add(index as u16);
+            let roll = next() % 100;
+            let packet = if roll < 25 {
+                // Telephone event: no clock advance.
+                (sequence, None)
+            } else {
+                timestamp = timestamp.wrapping_add(160);
+                (sequence, Some(timestamp))
+            };
+            let now = start + Duration::from_millis(u64::from(index) * 20);
+            let deliver =
+                |buffer: &mut RtpPlayoutBuffer, (sequence, ts): (u16, Option<u32>)| match ts {
+                    Some(ts) => buffer.push(audio(sequence, ts), now),
+                    None => buffer.skip_non_audio(SSRC, sequence, now),
+                };
+            match next() % 100 {
+                // Lost on the wire.
+                0..=4 => {}
+                // An event the receiver is never told about.
+                5..=7 if packet.1.is_none() => {}
+                // Held back and delivered after the next packet.
+                8..=15 if held.is_none() => held = Some(packet),
+                _ => {
+                    released.extend(deliver(&mut buffer, packet));
+                    if let Some(late) = held.take() {
+                        released.extend(deliver(&mut buffer, late));
+                    }
+                }
+            }
+            released.extend(buffer.tick(now));
+        }
+        released.extend(buffer.tick(start + Duration::from_secs(3_600)));
+        let stamps = timeline(&released);
+        assert!(
+            stamps.len() > 1_000,
+            "too little released: {}",
+            stamps.len()
+        );
+        for pair in stamps.windows(2) {
+            let delta = pair[1].0.wrapping_sub(pair[0].0);
+            assert!(
+                delta > 0 && delta < (1 << 31),
+                "timestamp did not increase: {:?} then {:?}",
+                pair[0],
+                pair[1]
+            );
         }
     }
 
@@ -915,6 +1152,38 @@ struct RtpDeliveryState {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Step the reorder window over a non-audio packet (telephone-event,
+/// comfort noise) on the audio stream, and queue any audio it releases.
+/// Returns `true` when the receive loop must stop, as
+/// [`enqueue_rtp_playout_items`] does.
+async fn skip_non_audio_sequence(
+    rtp_playout: &mut RtpPlayoutBuffer,
+    ssrc: u32,
+    sequence: u16,
+    codec_runtime: Option<&Arc<codec_runtime::DialogCodecRuntime>>,
+    dialog_id: &DialogId,
+    decoded_playout: &mut DecodedPlayoutQueue,
+    timeline: &mut source_timeline::SourceTimeline,
+) -> bool {
+    let now = Instant::now();
+    let items = rtp_playout.skip_non_audio(ssrc, sequence, now);
+    let Some(codec_runtime) = codec_runtime else {
+        return false;
+    };
+    if items.is_empty() {
+        return false;
+    }
+    enqueue_rtp_playout_items(
+        items,
+        codec_runtime,
+        dialog_id,
+        decoded_playout,
+        timeline,
+        now,
+    )
+    .await
+}
+
 async fn enqueue_rtp_playout_items(
     items: Vec<RtpPlayoutItem>,
     codec_runtime: &Arc<codec_runtime::DialogCodecRuntime>,
@@ -2897,12 +3166,31 @@ impl MediaSessionController {
                                     );
                                     // A delayed audio packet from an earlier negotiation
                                     // must never become raw audio on the other leg.
-                                    if matches!(
+                                    let non_audio = matches!(
                                         packet.header.payload_type,
                                         crate::codec::audio::payload_type::COMFORT_NOISE
                                             | bridge::TELEPHONE_EVENT_PAYLOAD_TYPE
-                                    ) && receives_audio(&media_directions, &dialog_id)
+                                    );
+                                    // Telephone-event and comfort-noise packets share
+                                    // the audio SSRC's sequence space. The reorder
+                                    // window must step over them, or it waits for
+                                    // their sequence numbers and then conceals each
+                                    // as lost audio at the next audio timestamp.
+                                    if non_audio
+                                        && skip_non_audio_sequence(
+                                            &mut rtp_playout,
+                                            packet.header.ssrc,
+                                            packet.header.sequence_number,
+                                            receive_codec.as_ref(),
+                                            &dialog_id,
+                                            &mut decoded_playout,
+                                            &mut source_timeline,
+                                        )
+                                        .await
                                     {
+                                        break 'events;
+                                    }
+                                    if non_audio && receives_audio(&media_directions, &dialog_id) {
                                         if let Some(input) = transcode_inputs.get(&dialog_id) {
                                             let _ =
                                                 input.try_send(TranscodeInput::Auxiliary(packet));
@@ -3050,13 +3338,54 @@ impl MediaSessionController {
                                     dialog_id, ssrc
                                 );
                             }
+                            rtp_core::session::RtpSessionEvent::DtmfRetransmit {
+                                sequence_number,
+                                ssrc,
+                                ..
+                            } => {
+                                if skip_non_audio_sequence(
+                                    &mut rtp_playout,
+                                    ssrc,
+                                    sequence_number,
+                                    receive_codec.as_ref(),
+                                    &dialog_id,
+                                    &mut decoded_playout,
+                                    &mut source_timeline,
+                                )
+                                .await
+                                {
+                                    break 'events;
+                                }
+                            }
                             rtp_core::session::RtpSessionEvent::DtmfReceived {
                                 event,
                                 end_of_event,
                                 duration,
                                 ssrc: dtmf_ssrc,
+                                sequence_number,
                                 ..
                             } => {
+                                // Telephone-event packets share the audio
+                                // stream's sequence space and do not
+                                // advance its clock. Step the reorder
+                                // window over every frame (start,
+                                // continuation and end), or it waits for
+                                // the sequence number and then conceals it
+                                // as lost audio at the next audio
+                                // packet's timestamp.
+                                if skip_non_audio_sequence(
+                                    &mut rtp_playout,
+                                    dtmf_ssrc,
+                                    sequence_number,
+                                    receive_codec.as_ref(),
+                                    &dialog_id,
+                                    &mut decoded_playout,
+                                    &mut source_timeline,
+                                )
+                                .await
+                                {
+                                    break 'events;
+                                }
                                 // Dedup is upstream now (Sprint 2.5 P4 —
                                 // moved to UDP transport). We still gate
                                 // on `end_of_event` because the sender
