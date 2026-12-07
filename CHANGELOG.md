@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- **`Config::contact_params`**: extra Contact header parameters, written
+  after the `>`, such as the RFC 3840 feature tag `;video`. They go on the
+  Contact of outgoing INVITE, re-INVITE, UPDATE and REGISTER requests and of
+  101-299 responses to INVITE and UPDATE that carry a Contact (the 200 OK
+  answer included). Values are quoted and escaped when they are not a SIP
+  token; `Config::validate` refuses bad names, `expires`, `q` and control
+  characters. Default: empty, so the wire is unchanged.
+- **`AcceptBuilder::with_contact_params`** replaces the configured set for
+  one call (its 200 OK and later re-INVITEs, UPDATEs and answers).
+- rvoip-sip-dialog: `transaction::contact_params` (`ContactParamPolicy`,
+  `contact_params_from_pairs`), `TransactionManager::contact_params` and
+  `UnifiedDialogApi::set_session_contact_params`.
+
 ## 0.4.0 — 2026-10-11
 
 ### Highlights

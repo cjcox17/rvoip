@@ -3903,6 +3903,18 @@ impl DialogManager {
             self.early_dialog_lookup.remove(&key);
         }
 
+        // A per-call Contact parameter set lives as long as the call: drop
+        // it with the last dialog that carries its Call-ID.
+        let contact_params = self.transaction_manager.contact_params();
+        if contact_params.has_call(&dialog.call_id)
+            && !self
+                .dialogs
+                .iter()
+                .any(|entry| entry.value().call_id == dialog.call_id)
+        {
+            contact_params.clear_for_call(&dialog.call_id);
+        }
+
         if let Some((call_id, local_tag, remote_tag)) = dialog.dialog_id_tuple() {
             let key = DialogUtils::create_lookup_key(&call_id, &local_tag, &remote_tag);
             self.dialog_lookup.remove(&key);

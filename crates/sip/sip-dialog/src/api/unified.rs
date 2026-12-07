@@ -2306,6 +2306,38 @@ impl UnifiedDialogApi {
             })
     }
 
+    /// Replace the configured extra Contact header parameters for every
+    /// later message of this session's call (its 2xx answer, re-INVITEs and
+    /// UPDATEs). An empty set sends no extra parameters on this call. The
+    /// override is keyed by the dialog's Call-ID and is dropped with the
+    /// call's last dialog. See
+    /// [`ContactParamPolicy`](crate::transaction::contact_params::ContactParamPolicy).
+    pub fn set_session_contact_params(
+        &self,
+        session_id: &str,
+        params: Vec<rvoip_sip_core::types::param::Param>,
+    ) -> ApiResult<()> {
+        let core = self.manager.core();
+        let dialog_id = core
+            .session_to_dialog
+            .get(session_id)
+            .map(|entry| entry.value().clone())
+            .ok_or_else(|| ApiError::Dialog {
+                message: format!("No dialog found for session {}", session_id),
+            })?;
+        let call_id = core
+            .dialogs
+            .get(&dialog_id)
+            .map(|dialog| dialog.value().call_id.clone())
+            .ok_or_else(|| ApiError::Dialog {
+                message: format!("No dialog found for session {}", session_id),
+            })?;
+        core.transaction_manager()
+            .contact_params()
+            .set_for_call(call_id, params);
+        Ok(())
+    }
+
     pub async fn send_response_with_extras_for_session_transaction(
         &self,
         session_id: &str,
