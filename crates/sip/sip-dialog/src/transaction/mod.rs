@@ -90,6 +90,7 @@ use self::error::Result;
 mod authorization;
 pub mod common_logic;
 mod completion;
+pub mod contact_params;
 pub mod error;
 pub mod event;
 pub mod event_sender;

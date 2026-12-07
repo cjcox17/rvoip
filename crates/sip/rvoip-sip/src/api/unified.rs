@@ -2276,6 +2276,41 @@ pub struct Config {
     /// still override Contact per REGISTER via [`Registration`].
     pub contact_uri: Option<String>,
 
+    /// Extra Contact header parameters, written after the closing `>` of the
+    /// Contact this endpoint sends, such as the RFC 3840 feature tag
+    /// `;video`. Each entry is `(name, value)`; `None` is a flag parameter.
+    ///
+    /// They are added to the Contact of:
+    ///
+    /// - outgoing INVITE (initial and re-INVITE), UPDATE and REGISTER
+    ///   requests;
+    /// - responses to INVITE and UPDATE with a status from 101 to 299 that
+    ///   carry a Contact, including the 200 OK answering a call.
+    ///
+    /// A parameter the Contact already carries is left as the stack set it
+    /// (for example `+sip.instance` and `reg-id` from
+    /// [`Config::sip_instance`]). Nothing is added to a `*` Contact.
+    ///
+    /// Pass values unquoted: a value made only of SIP `token` characters is
+    /// written bare (`;+sip.priority=10`), and any other value is written as
+    /// a quoted string with `"` and `\` escaped
+    /// (`;+sip.instance="<urn:uuid:...>"`). [`Config::validate`] refuses a
+    /// name that is not a token, the stack-managed names `expires` and `q`,
+    /// and a value with a control character.
+    ///
+    /// One call can replace this set with
+    /// [`AcceptBuilder::with_contact_params`](crate::api::respond::AcceptBuilder::with_contact_params).
+    ///
+    /// Default: empty (no extra parameters).
+    ///
+    /// ```
+    /// # use rvoip_sip::Config;
+    /// let mut config = Config::local("phone", 5060);
+    /// config.contact_params = vec![("video".to_string(), None)];
+    /// config.validate().unwrap();
+    /// ```
+    pub contact_params: Vec<(String, Option<String>)>,
+
     /// Path to the PEM-encoded TLS listener certificate (RFC 3261
     /// §26.2 / RFC 5630). Required only for [`SipTlsMode::ServerOnly`]
     /// and [`SipTlsMode::ClientAndServer`]. It is not required for
@@ -3288,6 +3323,7 @@ impl std::fmt::Debug for Config {
                 &self.tls_advertised_addr.is_some(),
             )
             .field("contact_uri_configured", &self.contact_uri.is_some())
+            .field("contact_params_count", &self.contact_params.len())
             .field("tls_cert_configured", &self.tls_cert_path.is_some())
             .field("tls_key_configured", &self.tls_key_path.is_some())
             .field(
@@ -3486,6 +3522,7 @@ impl Config {
             tls_bind_addr: None,
             tls_advertised_addr: None,
             contact_uri: None,
+            contact_params: Vec::new(),
             tls_cert_path: None,
             tls_key_path: None,
             tls_client_cert_path: None,
@@ -3623,6 +3660,7 @@ impl Config {
             tls_bind_addr: None,
             tls_advertised_addr: None,
             contact_uri: None,
+            contact_params: Vec::new(),
             tls_cert_path: None,
             tls_key_path: None,
             tls_client_cert_path: None,
@@ -5222,6 +5260,11 @@ impl Config {
     /// ```
     pub fn validate(&self) -> Result<()> {
         let effective_tls_mode = self.effective_tls_mode();
+
+        rvoip_sip_dialog::transaction::contact_params::contact_params_from_pairs(
+            &self.contact_params,
+        )
+        .map_err(|error| SessionError::ConfigError(error.to_string()))?;
 
         if let Some(address) = self.sip_advertised_addr {
             if address.ip().is_unspecified() || address.port() == 0 {
@@ -10941,6 +10984,24 @@ impl UnifiedCoordinator {
 
     /// Internal exact-lifetime accept path used by `AcceptBuilder` after its
     /// complete response envelope has been frozen.
+    /// Replace [`Config::contact_params`] for every later message of this
+    /// call. `params` are `(name, value)` pairs with the same rules as
+    /// [`Config::contact_params`]; an empty list sends no extra parameters on
+    /// this call. The override ends with the call.
+    pub(crate) fn set_call_contact_params(
+        &self,
+        session_id: &SessionId,
+        params: &[(String, Option<String>)],
+    ) -> Result<()> {
+        let params =
+            rvoip_sip_dialog::transaction::contact_params::contact_params_from_pairs(params)
+                .map_err(|error| SessionError::InvalidInput(error.to_string()))?;
+        self.dialog_adapter
+            .dialog_api
+            .set_session_contact_params(&session_id.0, params)
+            .map_err(|_| SessionError::SessionNotFound(session_id.0.clone()))
+    }
+
     pub(crate) async fn accept_call_with_response(
         &self,
         session_id: &SessionId,
@@ -13518,6 +13579,12 @@ impl UnifiedCoordinator {
 
         let mut transaction_manager = transaction_manager;
         transaction_manager.set_auto_100_trying(config.auto_100_trying);
+        transaction_manager.contact_params().set_default(
+            rvoip_sip_dialog::transaction::contact_params::contact_params_from_pairs(
+                &config.contact_params,
+            )
+            .map_err(|error| SessionError::ConfigError(error.to_string()))?,
+        );
         transaction_manager.set_transaction_command_channel_capacity(
             config
                 .sip_transaction_command_channel_capacity

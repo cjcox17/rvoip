@@ -16,6 +16,7 @@ pub struct AcceptBuilder {
     call_id: CallId,
     lifecycle_handle: Option<SessionRegistryHandle>,
     sdp: Option<String>,
+    contact_params: Option<Vec<(String, Option<String>)>>,
     state: BuilderHeaderState,
 }
 
@@ -35,6 +36,7 @@ impl AcceptBuilder {
             call_id,
             lifecycle_handle,
             sdp: None,
+            contact_params: None,
             state: BuilderHeaderState::default(),
         }
     }
@@ -42,6 +44,33 @@ impl AcceptBuilder {
     /// Set the answer SDP for the 200 OK message body.
     pub fn with_sdp(mut self, sdp: impl Into<String>) -> Self {
         self.sdp = Some(sdp.into());
+        self
+    }
+
+    /// Replace [`Config::contact_params`](crate::Config::contact_params) for
+    /// this call: the 200 OK's Contact, and every later re-INVITE, UPDATE
+    /// and 2xx answer on the call, carry these header parameters instead of
+    /// the configured ones. An empty list sends none. Names and values follow
+    /// the [`Config::contact_params`](crate::Config::contact_params) rules;
+    /// an invalid entry fails [`send`](Self::send) with
+    /// [`SessionError::InvalidInput`] before anything is sent.
+    ///
+    /// Has no effect when fast auto-accept is on, because the stack has
+    /// already answered.
+    ///
+    /// ```no_run
+    /// # async fn example(call: rvoip_sip::IncomingCall) -> rvoip_sip::Result<()> {
+    /// let session = call
+    ///     .accept_builder()
+    ///     .with_contact_params(vec![("video".to_string(), None)])
+    ///     .send()
+    ///     .await?;
+    /// # let _ = session;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_contact_params(mut self, params: Vec<(String, Option<String>)>) -> Self {
+        self.contact_params = Some(params);
         self
     }
 
@@ -57,6 +86,10 @@ impl AcceptBuilder {
                 self.coord,
                 lifecycle_handle,
             ));
+        }
+
+        if let Some(params) = self.contact_params.take() {
+            self.coord.set_call_contact_params(&self.call_id, &params)?;
         }
 
         let extras = take_staged(&mut self.state);

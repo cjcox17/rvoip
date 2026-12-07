@@ -2179,6 +2179,9 @@ pub struct TransactionManager {
     transaction_dispatch_queue_capacity: usize,
     transaction_command_channel_capacity: usize,
     stateless_overload_retry_after_secs: Arc<AtomicU32>,
+    /// Extra Contact header parameters stamped on outgoing INVITE, UPDATE
+    /// and REGISTER requests and on 101-299 responses to INVITE and UPDATE.
+    contact_params: Arc<crate::transaction::contact_params::ContactParamPolicy>,
     transaction_dispatch_priority_burst_max: Arc<AtomicUsize>,
     invite_2xx_retransmit_max_due_per_tick: Arc<AtomicUsize>,
 }
@@ -3152,6 +3155,14 @@ impl TransactionManager {
         self.transaction_command_channel_capacity
     }
 
+    /// Extra Contact header parameters stamped on outgoing INVITE, UPDATE and
+    /// REGISTER requests and on 101-299 responses to INVITE and UPDATE that
+    /// carry a Contact. Empty by default. See
+    /// [`ContactParamPolicy`](crate::transaction::contact_params::ContactParamPolicy).
+    pub fn contact_params(&self) -> &Arc<crate::transaction::contact_params::ContactParamPolicy> {
+        &self.contact_params
+    }
+
     /// Set the Retry-After value used when protocol-retention admission must
     /// reject a request before allocating its server transaction.
     #[doc(hidden)]
@@ -4107,6 +4118,9 @@ impl TransactionManager {
             transaction_dispatch_queue_capacity: events_capacity,
             transaction_command_channel_capacity: DEFAULT_TRANSACTION_COMMAND_CHANNEL_CAPACITY,
             stateless_overload_retry_after_secs: Arc::new(AtomicU32::new(1)),
+            contact_params: Arc::new(
+                crate::transaction::contact_params::ContactParamPolicy::default(),
+            ),
             transaction_dispatch_priority_burst_max: Arc::new(AtomicUsize::new(
                 DEFAULT_TRANSACTION_DISPATCH_PRIORITY_BURST_MAX,
             )),
@@ -4308,6 +4322,9 @@ impl TransactionManager {
             transaction_dispatch_queue_capacity: events_capacity,
             transaction_command_channel_capacity: DEFAULT_TRANSACTION_COMMAND_CHANNEL_CAPACITY,
             stateless_overload_retry_after_secs: Arc::new(AtomicU32::new(1)),
+            contact_params: Arc::new(
+                crate::transaction::contact_params::ContactParamPolicy::default(),
+            ),
             transaction_dispatch_priority_burst_max: Arc::new(AtomicUsize::new(
                 DEFAULT_TRANSACTION_DISPATCH_PRIORITY_BURST_MAX,
             )),
@@ -4762,6 +4779,9 @@ impl TransactionManager {
             transaction_dispatch_queue_capacity,
             transaction_command_channel_capacity: DEFAULT_TRANSACTION_COMMAND_CHANNEL_CAPACITY,
             stateless_overload_retry_after_secs: Arc::new(AtomicU32::new(1)),
+            contact_params: Arc::new(
+                crate::transaction::contact_params::ContactParamPolicy::default(),
+            ),
             transaction_dispatch_priority_burst_max: Arc::new(AtomicUsize::new(
                 DEFAULT_TRANSACTION_DISPATCH_PRIORITY_BURST_MAX,
             )),
@@ -4943,6 +4963,9 @@ impl TransactionManager {
             transaction_dispatch_queue_capacity: 100,
             transaction_command_channel_capacity: DEFAULT_TRANSACTION_COMMAND_CHANNEL_CAPACITY,
             stateless_overload_retry_after_secs: Arc::new(AtomicU32::new(1)),
+            contact_params: Arc::new(
+                crate::transaction::contact_params::ContactParamPolicy::default(),
+            ),
             transaction_dispatch_priority_burst_max: Arc::new(AtomicUsize::new(
                 DEFAULT_TRANSACTION_DISPATCH_PRIORITY_BURST_MAX,
             )),
@@ -5087,6 +5110,9 @@ impl TransactionManager {
             transaction_dispatch_queue_capacity: 10,
             transaction_command_channel_capacity: DEFAULT_TRANSACTION_COMMAND_CHANNEL_CAPACITY,
             stateless_overload_retry_after_secs: Arc::new(AtomicU32::new(1)),
+            contact_params: Arc::new(
+                crate::transaction::contact_params::ContactParamPolicy::default(),
+            ),
             transaction_dispatch_priority_burst_max: Arc::new(AtomicUsize::new(
                 DEFAULT_TRANSACTION_DISPATCH_PRIORITY_BURST_MAX,
             )),
@@ -5298,8 +5324,9 @@ impl TransactionManager {
     async fn send_response_within_operation(
         &self,
         transaction_id: &TransactionKey,
-        response: Response,
+        mut response: Response,
     ) -> Result<()> {
+        self.contact_params.apply_to_response(&mut response);
         rvoip_sip_core::validation::validate_wire_response(&response)?;
         let is_200_ok = response.status().as_u16() == 200;
 
@@ -7389,7 +7416,7 @@ impl TransactionManager {
 
     async fn create_client_transaction_on_route_inner(
         &self,
-        request: Request,
+        mut request: Request,
         mut request_route: TransportRoute,
         timer_settings_override: Option<TimerSettings>,
     ) -> Result<(
@@ -7397,6 +7424,7 @@ impl TransactionManager {
         TransactionAdmissionOwner,
         ClientTransactionCompletionHandle,
     )> {
+        self.contact_params.apply_to_request(&mut request);
         crate::transaction::transport::multiplexed::validate_request_route_security(
             &request,
             &request_route,

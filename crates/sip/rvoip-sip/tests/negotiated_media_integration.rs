@@ -45,19 +45,19 @@ fn assert_pcmu(media: &rvoip_sip::NegotiatedMedia, side: &str) {
 async fn negotiated_media_matches_the_sdp_answer_on_both_sides() {
     let _ = tracing_subscriber::fmt::try_init();
 
-    let mut bob = StreamPeer::with_config(pcmu_only_config(
-        "negotiated-bob",
-        BOB_SIP_PORT,
-        BOB_MEDIA,
-    ))
-    .await
-    .expect("bob peer starts (PCMU-only offer)");
+    let mut bob =
+        StreamPeer::with_config(pcmu_only_config("negotiated-bob", BOB_SIP_PORT, BOB_MEDIA))
+            .await
+            .expect("bob peer starts (PCMU-only offer)");
     let bob_shutdown = bob.shutdown_handle();
 
-    let mut alice =
-        StreamPeer::with_config(default_config("negotiated-alice", ALICE_SIP_PORT, ALICE_MEDIA))
-            .await
-            .expect("alice peer starts (default offer)");
+    let mut alice = StreamPeer::with_config(default_config(
+        "negotiated-alice",
+        ALICE_SIP_PORT,
+        ALICE_MEDIA,
+    ))
+    .await
+    .expect("alice peer starts (default offer)");
 
     // Bob: accept the call and hold the handle.
     let bob_task = tokio::spawn(async move {
