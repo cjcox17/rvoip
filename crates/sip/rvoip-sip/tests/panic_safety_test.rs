@@ -25,6 +25,46 @@ use rvoip_sip::{
 };
 use tokio::time::timeout;
 
+/// A UDP port free at the time of the call. Fixed ports collided with other
+/// tests running in parallel, so every peer binds a port picked at run time.
+fn reserve_udp_port() -> u16 {
+    std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .expect("reserve UDP port")
+        .local_addr()
+        .expect("reserved UDP address")
+        .port()
+}
+
+/// Build a callback server on a reserved port, retrying when another process
+/// took the port between the reservation and the bind.
+async fn server_on_free_port<H, F>(make_handler: F) -> (CallbackPeer<H>, u16)
+where
+    H: CallHandler + 'static,
+    F: Fn() -> H,
+{
+    let mut last_error = None;
+    for _ in 0..5 {
+        let port = reserve_udp_port();
+        match CallbackPeer::new(make_handler(), Config::local("srv", port)).await {
+            Ok(server) => return (server, port),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    panic!("build server: {last_error:?}");
+}
+
+/// Build a stream peer on a reserved port, retrying on a lost race.
+async fn caller_on_free_port() -> StreamPeer {
+    let mut last_error = None;
+    for _ in 0..5 {
+        match StreamPeer::with_config(Config::local("caller", reserve_udp_port())).await {
+            Ok(caller) => return caller,
+            Err(error) => last_error = Some(error),
+        }
+    }
+    panic!("build caller: {last_error:?}");
+}
+
 /// Handler that panics as soon as it receives an incoming call, without
 /// resolving it. Drop's panic-aware path must send a 500 in its place.
 struct PanickingHandler {
@@ -41,18 +81,11 @@ impl CallHandler for PanickingHandler {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn panicking_handler_triggers_drop_safety_net() {
-    // Unique ports for this test.
-    const SERVER_PORT: u16 = 15310;
-    const CLIENT_PORT: u16 = 15311;
-
     let called = Arc::new(AtomicBool::new(false));
-    let handler = PanickingHandler {
+    let (server, server_port) = server_on_free_port(|| PanickingHandler {
         called: called.clone(),
-    };
-
-    let server = CallbackPeer::new(handler, Config::local("srv", SERVER_PORT))
-        .await
-        .expect("build server");
+    })
+    .await;
     let stop = server.shutdown_handle();
 
     let server_task = tokio::spawn(async move {
@@ -63,16 +96,14 @@ async fn panicking_handler_triggers_drop_safety_net() {
 
     // Subscribe to UAC events before placing the call so we don't race
     // against the 500 arriving.
-    let caller = StreamPeer::with_config(Config::local("caller", CLIENT_PORT))
-        .await
-        .expect("build caller");
+    let caller = caller_on_free_port().await;
     let mut events = caller
         .control()
         .subscribe_events()
         .await
         .expect("subscribe");
     let call_id = caller
-        .invite(format!("sip:srv@127.0.0.1:{}", SERVER_PORT))
+        .invite(format!("sip:srv@127.0.0.1:{}", server_port))
         .send()
         .await
         .expect("send INVITE");
@@ -118,9 +149,6 @@ async fn panicking_handler_triggers_drop_safety_net() {
 /// test would fail because accept wouldn't have completed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn normal_path_drop_is_noop() {
-    const SERVER_PORT: u16 = 15312;
-    const CLIENT_PORT: u16 = 15313;
-
     struct AcceptHandler;
     #[async_trait]
     impl CallHandler for AcceptHandler {
@@ -131,20 +159,16 @@ async fn normal_path_drop_is_noop() {
         }
     }
 
-    let server = CallbackPeer::new(AcceptHandler, Config::local("srv", SERVER_PORT))
-        .await
-        .expect("build server");
+    let (server, server_port) = server_on_free_port(|| AcceptHandler).await;
     let stop = server.shutdown_handle();
     let server_task = tokio::spawn(async move {
         let _ = server.run().await;
     });
     sleep(Duration::from_millis(500)).await;
 
-    let mut caller = StreamPeer::with_config(Config::local("caller", CLIENT_PORT))
-        .await
-        .expect("build caller");
+    let mut caller = caller_on_free_port().await;
     let call_id = caller
-        .invite(format!("sip:srv@127.0.0.1:{}", SERVER_PORT))
+        .invite(format!("sip:srv@127.0.0.1:{}", server_port))
         .send()
         .await
         .expect("send INVITE");
