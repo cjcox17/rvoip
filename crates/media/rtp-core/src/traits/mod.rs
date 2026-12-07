@@ -119,6 +119,25 @@ pub enum RtpEvent {
         /// SSRC — lets the consumer disambiguate simultaneous DTMF
         /// streams on the same socket (rare, but possible for b2bua).
         ssrc: u32,
+        /// RTP sequence number. Telephone-event packets share the audio
+        /// stream's sequence space, so a receive-side reorder window needs
+        /// it to step over the event instead of waiting for it as audio.
+        sequence_number: u16,
+    },
+
+    /// A duplicate final telephone-event frame (RFC 4733 §2.5.1.4) that the
+    /// transport suppressed instead of surfacing as another
+    /// [`RtpEvent::DtmfEvent`]. It carries no tone; it reports only the
+    /// sequence number the packet consumed on the audio stream.
+    DtmfRetransmit {
+        /// RTP sequence number of the suppressed packet.
+        sequence_number: u16,
+        /// RTP timestamp (the tone's).
+        timestamp: u32,
+        /// Source address.
+        source: SocketAddr,
+        /// SSRC that sent it.
+        ssrc: u32,
     },
 
     /// Transport error occurred

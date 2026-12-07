@@ -83,6 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             event_count, event, source
                         );
                     }
+                    RtpEvent::DtmfRetransmit { .. } => {}
                     RtpEvent::StunPacket { source, .. } => {
                         println!("STUN packet received from {}", source);
                     }

@@ -1257,7 +1257,19 @@ impl UdpRtpTransport {
                                                     now.duration_since(*seen_at) < DTMF_DEDUP_TTL
                                                 });
                                                 if dtmf_seen.insert(key, now).is_some() {
-                                                    continue; // retransmit — suppress
+                                                    // Retransmit: no new tone, but the
+                                                    // packet still used a sequence number
+                                                    // on the audio stream.
+                                                    let _ =
+                                                        event_tx.send(RtpEvent::DtmfRetransmit {
+                                                            sequence_number: packet
+                                                                .header
+                                                                .sequence_number,
+                                                            timestamp: packet.header.timestamp,
+                                                            source: addr,
+                                                            ssrc: packet.header.ssrc,
+                                                        });
+                                                    continue;
                                                 }
                                             }
 
@@ -1269,6 +1281,7 @@ impl UdpRtpTransport {
                                                 timestamp: packet.header.timestamp,
                                                 source: addr,
                                                 ssrc: packet.header.ssrc,
+                                                sequence_number: packet.header.sequence_number,
                                             };
                                             if event_tx.receiver_count() > 0 {
                                                 if let Err(e) = event_tx.send(dtmf) {
@@ -2990,6 +3003,7 @@ mod tests {
                 duration,
                 timestamp,
                 ssrc,
+                sequence_number,
                 ..
             } => {
                 assert_eq!(event, 5);
@@ -2998,6 +3012,7 @@ mod tests {
                 assert_eq!(duration, 800);
                 assert_eq!(timestamp, 0xAABBCCDD);
                 assert_eq!(ssrc, 0x12345678);
+                assert_eq!(sequence_number, 1000);
             }
             other => panic!("expected DtmfEvent, got {other:?}"),
         }
@@ -4040,7 +4055,25 @@ mod tests {
             other => panic!("expected first DtmfEvent, got {:?}", other),
         }
 
-        // Subsequent retransmits must be suppressed — no further event.
+        // Subsequent retransmits fire no further tone. Each surfaces only as
+        // a `DtmfRetransmit` carrying the sequence number it consumed, so a
+        // receive-side reorder window can step over it.
+        for _ in 0..2 {
+            match tokio::time::timeout(tokio::time::Duration::from_millis(500), events.recv()).await
+            {
+                Ok(Ok(RtpEvent::DtmfRetransmit {
+                    sequence_number,
+                    timestamp,
+                    ssrc,
+                    ..
+                })) => {
+                    assert_eq!(sequence_number, 1);
+                    assert_eq!(timestamp, 12345);
+                    assert_eq!(ssrc, 0xdead_beef);
+                }
+                other => panic!("expected DtmfRetransmit, got {:?}", other),
+            }
+        }
         let leftover =
             tokio::time::timeout(tokio::time::Duration::from_millis(150), events.recv()).await;
         assert!(

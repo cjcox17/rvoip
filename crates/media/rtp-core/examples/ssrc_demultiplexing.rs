@@ -164,6 +164,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 event, ssrc
                             );
                         },
+                        Ok(RtpSessionEvent::DtmfRetransmit { .. }) => {},
                         Err(e) => {
                             info!("Event channel error: {}", e);
                             break;
