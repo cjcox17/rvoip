@@ -22,6 +22,7 @@ const PAIR_SECOND: (u16, u16) = (16840, 16850);
 const PAIR_DTMF: (u16, u16) = (16860, 16870);
 const PAIR_OWNER: (u16, u16) = (16880, 16890);
 const PAIR_HELD: (u16, u16) = (16900, 16910);
+const PAIR_PENDING: (u16, u16) = (16920, 16930);
 
 const VIDEO: &str = "application/vnd.sudocast.video+json";
 
@@ -312,5 +313,67 @@ async fn an_info_is_sent_and_answered_while_the_sender_holds_the_call() {
     let (status, after) = info_response(&mut pair.alice_events, sent).await;
     assert_eq!(status, 200);
     assert!(after < Duration::from_secs(2), "{after:?}");
+    pair.end().await;
+}
+
+/// An outbound INFO while the sender's own re-INVITE is pending: the stack
+/// refuses it at once (`InvalidTransition`, nothing on the wire) until the
+/// re-INVITE completes, and takes it again right after; an application
+/// that retries the refusal (as SudoSIP's video control does) gets its
+/// INFO through and answered. The re-INVITE is unaffected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_info_refused_while_a_re_invite_is_pending_goes_through_after_it() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let mut pair = pair(PAIR_PENDING, "pending").await;
+    let alice = Arc::clone(&pair.alice);
+    let call_id = pair.call_id.clone();
+    let hold = tokio::spawn(async move { alice.hold(&call_id).await });
+    // Once the re-INVITE is on the wire, before its answer is read.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match pair.alice_events.next().await {
+                Some(Event::SipTrace(trace))
+                    if trace.direction == SipTraceDirection::Outbound
+                        && trace.start_line.starts_with("INVITE ") =>
+                {
+                    break;
+                }
+                Some(_) => continue,
+                None => panic!("event stream closed before the re-INVITE"),
+            }
+        }
+    })
+    .await
+    .expect("Alice sent no re-INVITE");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let sent = loop {
+        let attempt = Instant::now();
+        match pair
+            .alice
+            .info(&pair.call_id, VIDEO)
+            .with_body(r#"{"type":"view","video":true,"speaker":"f","tiles":2}"#.to_string())
+            .send()
+            .await
+        {
+            Ok(_) => break attempt,
+            Err(SessionError::InvalidTransition(_)) => {
+                assert!(Instant::now() < deadline, "the INFO was refused for 5 s");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(other) => panic!("the INFO failed otherwise: {other:?}"),
+        }
+    };
+    let request = pair.bob_info().await;
+    answer(&request, 200).await;
+    let (status, after) = info_response(&mut pair.alice_events, sent).await;
+    assert_eq!(status, 200);
+    assert!(after < Duration::from_secs(2), "{after:?}");
+    hold.await.expect("hold task").expect("Alice holds");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pair.alice.get_state(&pair.call_id).await.expect("state") != rvoip_sip::CallState::OnHold
+    {
+        assert!(Instant::now() < deadline, "the hold did not complete");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     pair.end().await;
 }

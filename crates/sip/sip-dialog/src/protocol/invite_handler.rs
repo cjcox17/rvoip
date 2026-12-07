@@ -276,6 +276,7 @@ impl DialogManager {
 
         if let Ok(mut dialog) = self.get_dialog_mut(&dialog_id) {
             dialog.peer_supports_100rel = peer_supports_100rel;
+            dialog.peer_requires_100rel = peer_requires_100rel;
             dialog.invite_cseq = invite_cseq;
             dialog.session_expires_secs = negotiated_session_secs;
             dialog.is_session_refresher = uas_is_refresher;

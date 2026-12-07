@@ -90,3 +90,96 @@ async fn inbound_provisional_fires_call_progress_detailed_with_response() {
     let _ = tokio::time::timeout(Duration::from_secs(2), bob_task).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
 }
+
+/// The answering device's `Contact` on the 200 OK of an outbound call,
+/// feature tags included (RFC 3840 `;video`), is readable on
+/// `Event::CallEstablishedDetailed`: an application that rang a device can
+/// tell whether the device that answered takes video.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_answering_devices_contact_is_on_call_established_detailed() {
+    use rvoip_sip::{HeaderName, SipHeaderView};
+    use tokio::net::UdpSocket;
+
+    let alice_port = 18_102;
+    let device = UdpSocket::bind("127.0.0.1:0").await.expect("device");
+    let device_port = device.local_addr().expect("device address").port();
+    let alice = UnifiedCoordinator::new(cfg("alice-contact", alice_port))
+        .await
+        .expect("alice");
+    let mut alice_events = alice.events().await.expect("alice events");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let call = alice
+        .invite(
+            Some(format!("sip:alice@127.0.0.1:{alice_port}")),
+            format!("sip:bob@127.0.0.1:{device_port}"),
+        )
+        .send()
+        .await
+        .expect("invite.send()");
+
+    // The device answers the INVITE with a Contact that carries `video`.
+    let mut buffer = vec![0_u8; 65_535];
+    let (size, from) = tokio::time::timeout(Duration::from_secs(5), device.recv_from(&mut buffer))
+        .await
+        .expect("an INVITE")
+        .expect("recv");
+    let invite = String::from_utf8_lossy(&buffer[..size]).to_string();
+    assert!(invite.starts_with("INVITE "), "{invite}");
+    let header = |name: &str| {
+        invite
+            .split("\r\n")
+            .take_while(|line| !line.is_empty())
+            .find(|line| {
+                line.split_once(':')
+                    .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            })
+            .unwrap_or_else(|| panic!("no {name} in {invite}"))
+            .to_string()
+    };
+    let sdp = "v=0\r\no=bob 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+               m=audio 40002 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n";
+    let ok = format!(
+        "SIP/2.0 200 OK\r\n{}\r\n{}\r\n{};tag=device-1\r\n{}\r\n{}\r\n\
+         Contact: <sip:bob@127.0.0.1:{device_port};transport=udp>;+sip.instance=\"<urn:uuid:1>\";video\r\n\
+         Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
+        header("via"),
+        header("from"),
+        header("to"),
+        header("call-id"),
+        header("cseq"),
+        sdp.len()
+    );
+    device.send_to(ok.as_bytes(), from).await.expect("send 200");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut detailed = None;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), alice_events.next()).await {
+            Ok(Some(Event::CallEstablishedDetailed(response))) => {
+                detailed = Some(response);
+                break;
+            }
+            Ok(Some(_)) | Ok(None) | Err(_) => continue,
+        }
+    }
+    let detailed = detailed.expect("Event::CallEstablishedDetailed must fire on the 200 OK");
+    assert_eq!(detailed.call_id, call);
+    assert_eq!(detailed.status_code, 200);
+    let contacts: Vec<String> = detailed
+        .headers_named(&HeaderName::Contact)
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(contacts.len(), 1, "{contacts:?}");
+    assert!(
+        contacts[0].contains(&format!("sip:bob@127.0.0.1:{device_port}")),
+        "{contacts:?}"
+    );
+    assert!(
+        contacts[0]
+            .split(';')
+            .any(|param| param.trim().eq_ignore_ascii_case("video")),
+        "the video feature tag is kept: {contacts:?}"
+    );
+    let _ = alice.hangup(&call).await;
+    alice.shutdown();
+}

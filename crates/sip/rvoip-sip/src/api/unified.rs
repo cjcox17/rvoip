@@ -12166,7 +12166,13 @@ impl UnifiedCoordinator {
     /// # Errors
     ///
     /// The session is unknown, or is no longer `Ringing` (early media, an
-    /// answer or a final response has been sent): nothing is sent.
+    /// answer or a final response has been sent, or the caller cancelled):
+    /// nothing is sent.
+    ///
+    /// The INVITE has `Require: 100rel`: RFC 3262 §4 forbids an unreliable
+    /// 180 then, so this refuses with [`SessionError::ProtocolError`] and
+    /// sends nothing. Send a reliable provisional instead
+    /// ([`send_early_media`](Self::send_early_media)), or answer.
     ///
     /// # Examples
     ///
@@ -12184,6 +12190,25 @@ impl UnifiedCoordinator {
             .store
             .lifecycle_handle(session_id)
             .ok_or_else(|| SessionError::SessionNotFound(session_id.to_string()))?;
+        // The table has no row for a call past `Ringing`, and the executor
+        // drops such an event without an error: refuse it here.
+        let state = self
+            .helpers
+            .state_machine
+            .store
+            .get_session_snapshot_exact(&handle)
+            .map_err(|_| SessionError::SessionNotFound(session_id.to_string()))?
+            .call_state;
+        if state != crate::types::CallState::Ringing {
+            return Err(SessionError::InvalidTransition(format!(
+                "send_ringing needs a ringing call, the call is {state:?}"
+            )));
+        }
+        if self.dialog_adapter.peer_requires_100rel(session_id).await? {
+            return Err(SessionError::ProtocolError(
+                "the INVITE requires 100rel; a plain 180 is not sent".to_string(),
+            ));
+        }
         self.helpers.send_ringing_exact(&handle).await
     }
 

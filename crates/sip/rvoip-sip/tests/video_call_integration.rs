@@ -232,7 +232,8 @@ async fn next_rtp(stream: &mut VideoStream) -> RtpPacket {
         loop {
             match stream.recv().await.expect("video stream ended") {
                 VideoEvent::Rtp(packet) => return packet,
-                VideoEvent::Feedback(_) | VideoEvent::Lagged(_) => {}
+                VideoEvent::Feedback(_) | VideoEvent::Lagged(_) | VideoEvent::FeedbackLagged(_) => {
+                }
             }
         }
     })
@@ -248,7 +249,7 @@ async fn next_feedback(stream: &mut VideoStream) -> VideoFeedback {
                     VideoFeedback::Other => {}
                     feedback => return feedback,
                 },
-                VideoEvent::Rtp(_) | VideoEvent::Lagged(_) => {}
+                VideoEvent::Rtp(_) | VideoEvent::Lagged(_) | VideoEvent::FeedbackLagged(_) => {}
             }
         }
     })
@@ -503,7 +504,8 @@ async fn the_peer_removes_video_and_a_re_added_section_keeps_its_ssrcs() {
     )
     .await;
 
-    // bob adds it back: the declined slot is reused under the same name.
+    // bob adds it back: the declined slot is recycled under a new name
+    // (RFC 8829 §5.2.2), which both ends agree on.
     call.bob
         .renegotiate_video(&call.bob_session, true)
         .await
@@ -512,8 +514,9 @@ async fn the_peer_removes_video_and_a_re_added_section_keeps_its_ssrcs() {
     let alice_again = negotiated(&call.alice, &call.alice_session, 1)
         .await
         .remove(0);
-    assert_eq!(bob_again.mid, bob_first.mid);
-    assert_eq!(alice_again.mid, alice_first.mid);
+    assert_eq!(alice_first.mid, bob_first.mid);
+    assert_ne!(bob_again.mid, bob_first.mid);
+    assert_eq!(alice_again.mid, bob_again.mid);
 
     // A hold and resume from alice re-offers and re-answers the section;
     // nobody's SSRC changes, so no receiver has to start over.
@@ -532,5 +535,47 @@ async fn the_peer_removes_video_and_a_re_added_section_keeps_its_ssrcs() {
     assert_eq!(bob_held.local_ssrc, bob_again.local_ssrc);
     assert_eq!(alice_held.remote_ssrcs, alice_again.remote_ssrcs);
     assert_eq!(bob_held.remote_ssrcs, bob_again.remote_ssrcs);
+    end(call).await;
+}
+
+/// `take_out_video_content` on a call whose only video is a camera (no
+/// `a=content`): nothing to take out, so no re-INVITE; the camera stays and
+/// the switch holds for later offers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn taking_out_a_content_the_call_does_not_carry_sends_nothing() {
+    let call = secure_audio_call(video_policy()).await;
+    assert!(!call
+        .alice
+        .take_out_video_content(&call.alice_session, "slides")
+        .await
+        .expect("no video at all"));
+    call.alice
+        .renegotiate_video(&call.alice_session, true)
+        .await
+        .expect("alice offers video");
+    let camera = negotiated(&call.alice, &call.alice_session, 1)
+        .await
+        .remove(0);
+    assert_eq!(camera.content, None);
+    assert!(!call
+        .bob
+        .take_out_video_content(&call.bob_session, "slides")
+        .await
+        .expect("a camera only"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        negotiated(&call.alice, &call.alice_session, 1).await[0].mid,
+        camera.mid
+    );
+    assert_eq!(negotiated(&call.bob, &call.bob_session, 1).await.len(), 1);
+    // A later re-offer from bob keeps the camera: only `slides` is off.
+    call.bob.hold(&call.bob_session).await.expect("hold");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    call.bob.resume(&call.bob_session).await.expect("resume");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        negotiated(&call.bob, &call.bob_session, 1).await[0].mid,
+        camera.mid
+    );
     end(call).await;
 }
