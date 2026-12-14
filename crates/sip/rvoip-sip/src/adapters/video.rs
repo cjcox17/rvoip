@@ -89,6 +89,17 @@ pub struct NegotiatedVideo {
     pub content: Option<String>,
 }
 
+/// Whether this endpoint receives on a section it has `direction` on: the
+/// peer may send there. A content switched off is a content the peer may
+/// not send; a section with it that this endpoint only sends on (a viewer's
+/// slot for a screen share, offered `recvonly`) stays.
+pub(crate) fn receives(direction: MediaDirection) -> bool {
+    matches!(
+        direction,
+        MediaDirection::SendRecv | MediaDirection::RecvOnly
+    )
+}
+
 /// Whether a section's `a=content` value names `content`. The value is a
 /// comma-separated list of tokens (RFC 4796 §5), compared without case.
 pub fn content_names(value: &str, content: &str) -> bool {
@@ -113,8 +124,9 @@ pub(crate) struct VideoRegistry<K> {
     /// Whether this endpoint's own offers carry a video section.
     offered: DashMap<SessionId, bool>,
     /// `a=content` values switched off on a session: an offered section
-    /// with one is declined, and this endpoint's own offers decline a live
-    /// one.
+    /// with one that the peer would send on is declined, and this
+    /// endpoint's own offers decline a live one this endpoint would receive
+    /// on. A section with one that only this endpoint sends on stays.
     disabled_contents: DashMap<SessionId, Vec<String>>,
     /// Committed video.
     negotiated: DashMap<K, Vec<NegotiatedVideo>>,
@@ -309,6 +321,20 @@ fn answer_direction(offered: &[&str]) -> Option<MediaDirection> {
     }
 }
 
+/// This endpoint's direction on a section of its own offer (no attribute
+/// is `sendrecv`, RFC 3264 §5.1).
+fn offer_direction(lines: &[&str]) -> MediaDirection {
+    if has_flag(lines, "inactive") {
+        MediaDirection::Inactive
+    } else if has_flag(lines, "sendonly") {
+        MediaDirection::SendOnly
+    } else if has_flag(lines, "recvonly") {
+        MediaDirection::RecvOnly
+    } else {
+        MediaDirection::SendRecv
+    }
+}
+
 fn direction_line(direction: MediaDirection) -> &'static str {
     match direction {
         MediaDirection::SendRecv => "a=sendrecv",
@@ -448,7 +474,7 @@ pub(super) struct VideoAnswerContext<'a> {
     /// SSRC to announce on a section this endpoint has not sent on before.
     pub(crate) fresh_ssrc: u32,
     /// `a=content` values switched off on the session: an offered section
-    /// with one is declined.
+    /// with one that the peer would send on is declined.
     pub(crate) disabled_contents: &'a [String],
 }
 
@@ -486,12 +512,16 @@ pub(super) fn answer_video_section(
         return None;
     }
     let content = section_content(offered);
+    // A content switched off is one the peer may not send: a section with
+    // it that the peer only receives on (offered `recvonly`, such as a
+    // viewer's slot for someone else's screen share) is answered as usual.
     if content.as_deref().is_some_and(|value| {
         context
             .disabled_contents
             .iter()
             .any(|off| content_names(value, off))
-    }) {
+    }) && answer_direction(&offered.lines).is_none_or(receives)
+    {
         return None;
     }
     let mid = offered.mid()?;
@@ -834,8 +864,10 @@ pub(crate) fn offer_video(
 }
 
 /// Decline, in a local offer, every live video section whose `a=content`
-/// names one of `disabled`: port 0 and its `a=mid`, out of the bundle
-/// (RFC 3264 §8.2). Returns the offer unchanged when there is none.
+/// names one of `disabled` and that this endpoint would receive on (the
+/// offer's direction `sendrecv` or `recvonly`): port 0 and its `a=mid`, out
+/// of the bundle (RFC 3264 §8.2). A section this endpoint only sends on (or
+/// `inactive`) stays. Returns the offer unchanged when there is none.
 pub(crate) fn decline_video_content(offer: &str, disabled: &[String]) -> String {
     if disabled.is_empty() {
         return offer.to_string();
@@ -847,6 +879,7 @@ pub(crate) fn decline_video_content(offer: &str, disabled: &[String]) -> String 
         .filter(|(_, section)| {
             is_video(section)
                 && !section.port_is_zero()
+                && receives(offer_direction(&section.lines))
                 && section_content(section)
                     .is_some_and(|value| disabled.iter().any(|off| content_names(&value, off)))
         })
@@ -911,8 +944,9 @@ pub(crate) fn video_payload_types(sdp: &str) -> Vec<u8> {
 /// when it is a live VP8 section.
 ///
 /// A section whose `a=content`, in the offer or only in the answer, names
-/// one of `disabled` (switched off on the session) is not taken: its
-/// packets are not delivered, as if it had been declined.
+/// one of `disabled` (switched off on the session) and that the peer sends
+/// on is not taken: its packets are not delivered, as if it had been
+/// declined. One this endpoint only sends on is taken.
 pub(crate) fn answered_video(
     offer: &str,
     answer: &str,
@@ -948,9 +982,10 @@ pub(crate) fn answered_video(
                 MediaDirection::SendRecv | MediaDirection::SendOnly
             );
             let content = section_content(ours).or_else(|| section_content(theirs));
-            if content
-                .as_deref()
-                .is_some_and(|value| disabled.iter().any(|off| content_names(value, off)))
+            if receives(direction)
+                && content
+                    .as_deref()
+                    .is_some_and(|value| disabled.iter().any(|off| content_names(value, off)))
             {
                 return None;
             }
@@ -1801,6 +1836,125 @@ a=ssrc:2222 cname:x\r\n";
         let declined = decline_video_content(&share_only, &disabled);
         assert!(declined.contains("a=group:BUNDLE 0\r\n"), "{declined}");
         assert!(declined.contains("m=video 0 "), "{declined}");
+    }
+
+    /// A viewer's slot for someone else's screen share: `recvonly`,
+    /// marked `slides` (sudosip `docs/video-clients.md`).
+    const SLOT: &str = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+c=IN IP4 0.0.0.0\r\na=mid:3\r\na=content:slides\r\na=rtcp-mux\r\na=recvonly\r\n\
+a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+a=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 nack pli\r\n";
+
+    fn three() -> VideoConfig {
+        VideoConfig {
+            max_sections: 3,
+            ..one()
+        }
+    }
+
+    fn taken_mids(negotiated: &[NegotiatedVideo]) -> Vec<&str> {
+        negotiated.iter().map(|video| video.mid.as_str()).collect()
+    }
+
+    /// While someone else shares, the node switches `slides` off on every
+    /// other participant so a second share is refused. A viewer who turns
+    /// the camera on (a re-offer with the camera `sendrecv` and the share
+    /// slot `recvonly`) keeps the slot: it only receives there.
+    #[test]
+    fn a_switched_off_content_keeps_a_slot_the_peer_only_receives_on() {
+        let disabled = vec!["slides".to_string()];
+        let camera_on = offer("a=group:BUNDLE 0 1 3\r\n", &format!("{CAMERA}{SLOT}"));
+        let (text, negotiated) = answer_without(&camera_on, &two(), &disabled);
+        assert_eq!(taken_mids(&negotiated), vec!["1", "3"], "{text}");
+        let slot = &negotiated[1];
+        assert_eq!(slot.direction, MediaDirection::SendOnly);
+        assert_eq!(slot.content.as_deref(), Some("slides"));
+        assert!(text.contains("a=group:BUNDLE 0 1 3\r\n"), "{text}");
+        assert!(!text.contains("m=video 0 "), "{text}");
+        // Answered exactly as with nothing switched off.
+        assert_eq!(answer(&camera_on, &two()).0, text);
+    }
+
+    /// A participant refused as a second sharer offers its own share
+    /// `sendonly` and its slot `recvonly`: only the share it would send is
+    /// declined.
+    #[test]
+    fn a_switched_off_content_declines_only_the_section_the_peer_would_send() {
+        let disabled = vec!["slides".to_string()];
+        let both = offer(
+            "a=group:BUNDLE 0 1 2 3\r\n",
+            &format!("{CAMERA}{SHARE}{SLOT}"),
+        );
+        let (text, negotiated) = answer_without(&both, &three(), &disabled);
+        assert_eq!(taken_mids(&negotiated), vec!["1", "3"], "{text}");
+        assert!(text.contains("a=group:BUNDLE 0 1 3\r\n"), "{text}");
+        assert!(
+            text.contains("m=video 0 UDP/TLS/RTP/SAVPF 96\r\n"),
+            "{text}"
+        );
+        // A share section offered `sendrecv` would send too: declined.
+        let sendrecv = offer(
+            "a=group:BUNDLE 0 3\r\n",
+            &SLOT.replace("a=recvonly", "a=sendrecv"),
+        );
+        let (text, negotiated) = answer_without(&sendrecv, &one(), &disabled);
+        assert!(negotiated.is_empty(), "{text}");
+    }
+
+    /// Hold and resume while someone else shares: the hold offer has the
+    /// slot `inactive` (declined, as every inactive video section is), and
+    /// the resume offer has it `recvonly` again: it is answered.
+    #[test]
+    fn a_resume_after_hold_answers_the_slot_while_its_content_is_switched_off() {
+        let disabled = vec!["slides".to_string()];
+        let held = offer(
+            "a=group:BUNDLE 0 1 3\r\n",
+            &format!(
+                "{}{}",
+                CAMERA.replace("a=sendrecv", "a=sendonly"),
+                SLOT.replace("a=recvonly", "a=inactive")
+            ),
+        );
+        let (_, on_hold) = answer_without(&held, &two(), &disabled);
+        assert_eq!(taken_mids(&on_hold), vec!["1"]);
+        let resumed = offer("a=group:BUNDLE 0 1 3\r\n", &format!("{CAMERA}{SLOT}"));
+        let (text, negotiated) = answer_without(&resumed, &two(), &disabled);
+        assert_eq!(taken_mids(&negotiated), vec!["1", "3"], "{text}");
+        assert_eq!(negotiated[1].direction, MediaDirection::SendOnly);
+    }
+
+    /// This endpoint's own re-offer (after a refused share, or any later
+    /// one) keeps the section it only sends on, the peer's share slot, and
+    /// declines the one it would receive the refused share on.
+    #[test]
+    fn a_local_offer_keeps_a_switched_off_section_it_only_sends_on() {
+        let disabled = vec!["slides".to_string()];
+        let both = offer(
+            "a=group:BUNDLE 0 1 2 3\r\n",
+            &format!("{CAMERA}{SHARE}{SLOT}"),
+        );
+        // This endpoint's last answer, as its re-offer repeats it: the
+        // peer's share `recvonly` here, its slot `sendonly`.
+        let (answered, negotiated) = answer(&both, &three());
+        assert_eq!(taken_mids(&negotiated), vec!["1", "2", "3"], "{answered}");
+        let offer = decline_video_content(&answered, &disabled);
+        assert!(
+            offer.contains("m=video 0 UDP/TLS/RTP/SAVPF 96\r\na=mid:2\r\n"),
+            "{offer}"
+        );
+        assert!(offer.contains("a=group:BUNDLE 0 1 3\r\n"), "{offer}");
+        let slot_start = offer.find("a=mid:3").expect("slot section");
+        assert!(offer[slot_start..].contains("a=content:slides"), "{offer}");
+        assert!(offer[slot_start..].contains("a=sendonly"), "{offer}");
+        // The peer's answer to it takes the slot and the camera.
+        let theirs = offer.replace("a=sendonly", "a=recvonly");
+        let taken = answered_video(&offer, &theirs, &disabled);
+        assert_eq!(taken_mids(&taken), vec!["1", "3"], "{theirs}");
+        // A slot the answer turns `sendrecv` (the peer would send there)
+        // is not taken while slides are off.
+        let sending = offer.replacen("a=sendonly", "a=sendrecv", 1);
+        let taken = answered_video(&offer, &sending, &disabled);
+        assert!(!taken_mids(&taken).contains(&"3"), "{sending}");
     }
 
     fn offer_text_with_share_only() -> String {
