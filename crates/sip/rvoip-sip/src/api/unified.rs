@@ -13021,20 +13021,25 @@ impl UnifiedCoordinator {
 
     /// Switch offered video sections marked `a=content:<content>` (RFC 4796,
     /// for example `slides` for a shared screen) on or off for one session.
-    /// Every content is on until it is switched off. While off, a section
-    /// with that content in an offer this session answers is declined with
-    /// port 0 and every other section is answered as before; this
-    /// endpoint's own later offers decline a live one. A section without
-    /// `a=content` is never affected.
+    /// Every content is on until it is switched off. While off, the peer
+    /// may not send that content: a section with it in an offer this
+    /// session answers is declined with port 0 when the peer would send on
+    /// it (`sendrecv` or `sendonly`), and every other section is answered
+    /// as before; this endpoint's own later offers decline a live one this
+    /// endpoint would receive on. A section with that content that only
+    /// this endpoint sends on (offered `recvonly`, such as a viewer's slot
+    /// for someone else's screen share) is answered and kept. A section
+    /// without `a=content` is never affected.
     pub fn set_video_content_enabled(&self, session: &SessionId, content: &str, enabled: bool) {
         self.media_adapter
             .set_video_content_enabled(session, content, enabled);
     }
 
     /// Switch `content` off on the session ([`set_video_content_enabled`](Self::set_video_content_enabled))
-    /// and, when the session has a live section with it now, take that
-    /// section out with a re-INVITE from this endpoint: the offer declines
-    /// it with port 0 and keeps every other section as it is. Returns
+    /// and, when the session has a live section with it that the peer sends
+    /// on, take that section out with a re-INVITE from this endpoint: the
+    /// offer declines it with port 0 and keeps every other section, the
+    /// peer's receive-only one with the same content included, as it is. Returns
     /// whether a re-INVITE was sent.
     pub async fn take_out_video_content(
         self: &Arc<Self>,

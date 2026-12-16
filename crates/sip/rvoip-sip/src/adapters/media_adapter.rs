@@ -2658,11 +2658,14 @@ impl MediaAdapter {
     /// Whether the session's committed video has a live section whose
     /// `a=content` names `content`.
     pub(crate) fn has_video_content(&self, session_id: &SessionId, content: &str) -> bool {
+        // Only a section the peer sends on: one this endpoint only sends on
+        // (the peer's slot for someone else's share) is not taken out.
         self.negotiated_video(session_id).iter().any(|video| {
-            video
-                .content
-                .as_deref()
-                .is_some_and(|value| crate::adapters::video::content_names(value, content))
+            crate::adapters::video::receives(video.direction)
+                && video
+                    .content
+                    .as_deref()
+                    .is_some_and(|value| crate::adapters::video::content_names(value, content))
         })
     }
 
