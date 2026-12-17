@@ -2632,6 +2632,9 @@ pub struct Config {
     /// [`DtlsSetupRole::Active`] for a client behind NAT that must open the
     /// media path by sending the first DTLS packet.
     pub dtls_setup_role: DtlsSetupRole,
+    /// DTLS engine for initial and subsequent media handshakes.
+    #[cfg(feature = "dtls-srtp")]
+    pub dtls_provider: crate::DtlsProvider,
 
     /// Inbound jitter buffer: playout smoothing and packet-loss concealment
     /// for received audio.
@@ -3543,6 +3546,8 @@ impl Config {
             rtcp_reduced_minimum_interval: false,
             srtp_keying: SrtpKeyingMode::Sdes,
             dtls_setup_role: DtlsSetupRole::Actpass,
+            #[cfg(feature = "dtls-srtp")]
+            dtls_provider: crate::DtlsProvider::default(),
             srtp_required: false,
             amr_dtx: false,
             amr_auto_cmr: false,
@@ -3681,6 +3686,8 @@ impl Config {
             rtcp_reduced_minimum_interval: false,
             srtp_keying: SrtpKeyingMode::Sdes,
             dtls_setup_role: DtlsSetupRole::Actpass,
+            #[cfg(feature = "dtls-srtp")]
+            dtls_provider: crate::DtlsProvider::default(),
             srtp_required: false,
             amr_dtx: false,
             amr_auto_cmr: false,
@@ -4334,6 +4341,13 @@ impl Config {
     /// unavailable or signaling-only combination instead of downgrading.
     pub fn with_srtp_keying(mut self, keying: SrtpKeyingMode) -> Self {
         self.srtp_keying = keying;
+        self
+    }
+
+    /// Select the DTLS engine. Hybrid mode requires mandatory DTLS-SRTP.
+    #[cfg(feature = "dtls-srtp")]
+    pub fn with_dtls_provider(mut self, provider: crate::DtlsProvider) -> Self {
+        self.dtls_provider = provider;
         self
     }
 
@@ -5716,6 +5730,19 @@ impl Config {
             return Err(SessionError::ConfigError(
                 "DTLS-SRTP requires enabled media so the handshake and fingerprint check remain owned by RVoIP"
                     .to_string(),
+            ));
+        }
+        #[cfg(feature = "dtls-hybrid")]
+        if self.dtls_provider == crate::DtlsProvider::DimplHybrid
+            && (!self.offer_srtp
+                || !self.srtp_required
+                || self.srtp_keying != SrtpKeyingMode::DtlsSrtp
+                || !self
+                    .srtp_offered_suites
+                    .contains(&CryptoSuite::AesCm128HmacSha1_80))
+        {
+            return Err(SessionError::ConfigError(
+                "Hybrid DTLS requires mandatory DTLS-SRTP with AES_CM_128_HMAC_SHA1_80".into(),
             ));
         }
         if self.offer_srtp && self.srtp_offered_suites.is_empty() {
@@ -10036,6 +10063,8 @@ impl UnifiedCoordinator {
             config.offer_srtp && config.srtp_keying == SrtpKeyingMode::DtlsSrtp,
         );
         media_adapter_inner.set_dtls_setup_role(config.dtls_setup_role);
+        #[cfg(feature = "dtls-srtp")]
+        media_adapter_inner.set_dtls_provider(config.dtls_provider);
         media_adapter_inner.set_sdes_base64_mode(sdes_base64_mode);
         // Sprint 3 C1 — propagate Comfort Noise opt-in.
         media_adapter_inner.set_comfort_noise(config.comfort_noise_enabled);

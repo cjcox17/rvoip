@@ -69,6 +69,7 @@ time = { version = "0.3.47", features = ["std"] }
 # Renamed to `dtls_ext` to avoid any confusion with this crate's own
 # `crate::dtls` module.
 dtls_ext = { package = "dtls", version = "0.17.4", optional = true }
+dimpl = { path = "../../../../dimpl", optional = true, default-features = false, features = ["aws-lc-rs"] }
 # Only the `Conn` transport trait and the `KeyingMaterialExporter` trait
 # (RFC 5705 keying-material export, used for RFC 5764 SRTP key derivation)
 # are used from this.
@@ -78,6 +79,8 @@ webrtc-util = { version = "0.17", optional = true, default-features = false, fea
 default = []
 memory-diagnostics = ["rvoip-infra-common/memory-diagnostics"]
 dtls-webrtc = ["dep:dtls_ext", "dep:webrtc-util"]
+# Build the opt-in provider. Existing calls keep DTLS 1.2 by default.
+dtls-hybrid = ["dtls-webrtc", "dep:dimpl"]
 
 [dev-dependencies]
 criterion = { workspace = true }

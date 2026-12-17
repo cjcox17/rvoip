@@ -79,6 +79,8 @@ vapi     = ["dep:rvoip-vapi"]
 
 # ── SIP media add-ons ──
 dtls-srtp = ["sip", "rvoip-sip/dtls-srtp"]
+# Build the opt-in provider. Existing calls keep DTLS 1.2 by default.
+dtls-hybrid = ["dtls-srtp", "rvoip-sip/dtls-hybrid"]
 g729 = ["sip", "rvoip-sip/g729", "rvoip-core/g729"]
 amr-nb = ["sip", "rvoip-sip/amr-nb", "rvoip-core/amr-nb"]
 amr-wb = ["sip", "rvoip-sip/amr-wb", "rvoip-core/amr-wb"]

@@ -1,4 +1,5 @@
-//! DTLS-SRTP (RFC 5764) via a real, external DTLS 1.2 engine.
+//! DTLS-SRTP with a default DTLS 1.2 provider and opt-in hybrid DTLS 1.3.
+//! Use [`DtlsIdentity::with_provider`] to pin the peer before exporting keys.
 //!
 //! The in-house handshake in `crate::dtls` never completes a real handshake
 //! between two independent parties: it never sends `Certificate`/
@@ -41,6 +42,20 @@ use crate::srtp::{
 };
 use crate::Result;
 
+#[cfg(feature = "dtls-hybrid")]
+mod hybrid;
+
+/// Enabling the Cargo feature alone never changes a call's key exchange.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DtlsProvider {
+    /// Existing DTLS 1.2 engine.
+    #[default]
+    Legacy,
+    /// DTLS 1.3 with X25519MLKEM768 only. No fallback on failure.
+    #[cfg(feature = "dtls-hybrid")]
+    DimplHybrid,
+}
+
 /// SRTP standard salt length in bytes (RFC 5764/3711).
 const SRTP_SALT_LENGTH: usize = 14;
 
@@ -61,9 +76,35 @@ pub fn default_srtp_profiles() -> Vec<SrtpProtectionProfile> {
 #[derive(Clone)]
 pub struct DtlsIdentity {
     certificate: DtlsCertificate,
+    provider: DtlsProvider,
+    peer_pin: Option<[u8; 32]>,
     /// SHA-256 fingerprint of `certificate`, for the outgoing SDP
     /// `a=fingerprint` line.
     pub fingerprint_sha256: [u8; 32],
+}
+
+impl DtlsIdentity {
+    /// Bind this handshake to the remote fingerprint from authenticated SDP.
+    /// Call on a clone when reusing the local identity across negotiations.
+    pub fn with_provider(mut self, provider: DtlsProvider, peer_pin: [u8; 32]) -> Self {
+        self.provider = provider;
+        self.peer_pin = Some(peer_pin);
+        self
+    }
+
+    /// The provider selected for this identity.
+    pub fn provider(&self) -> DtlsProvider {
+        self.provider
+    }
+}
+
+fn verify_pin(actual: [u8; 32], expected: Option<[u8; 32]>) -> Result<()> {
+    if expected.is_some_and(|pin| pin != actual) {
+        return Err(Error::CertificateValidationError(
+            "DTLS-SRTP certificate fingerprint does not match the authenticated SDP".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Generate a fresh self-signed certificate and its fingerprint.
@@ -73,12 +114,14 @@ pub fn generate_identity() -> Result<DtlsIdentity> {
     let fingerprint_sha256 = sha256_fingerprint(certificate.certificate[0].as_ref());
     Ok(DtlsIdentity {
         certificate,
+        provider: DtlsProvider::default(),
+        peer_pin: None,
         fingerprint_sha256,
     })
 }
 
 /// Result of a completed DTLS-SRTP handshake.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DtlsSrtpHandshakeResult {
     /// Negotiated SRTP crypto suite.
     pub profile: SrtpCryptoSuite,
@@ -92,6 +135,14 @@ pub struct DtlsSrtpHandshakeResult {
     /// SHA-256 fingerprint of our own certificate, for the outgoing SDP
     /// `a=fingerprint` line.
     pub local_fingerprint_sha256: [u8; 32],
+}
+
+impl std::fmt::Debug for DtlsSrtpHandshakeResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DtlsSrtpHandshakeResult")
+            .field("profile", &self.profile)
+            .finish_non_exhaustive()
+    }
 }
 
 fn to_dtls_error(e: dtls_ext::Error) -> Error {
@@ -148,6 +199,7 @@ fn build_config(identity: DtlsIdentity, srtp_profiles: Vec<SrtpProtectionProfile
 async fn finish_handshake(
     conn: DTLSConn,
     local_fingerprint: [u8; 32],
+    peer_pin: Option<[u8; 32]>,
 ) -> Result<DtlsSrtpHandshakeResult> {
     let profile = conn.selected_srtpprotection_profile();
     let suite = convert_profile(profile)?;
@@ -158,6 +210,7 @@ async fn finish_handshake(
         Error::DtlsHandshakeError("peer completed the handshake without a certificate".to_string())
     })?;
     let remote_fingerprint = sha256_fingerprint(remote_cert);
+    verify_pin(remote_fingerprint, peer_pin)?;
 
     let key_length = suite.key_length;
     let total_length = (key_length + SRTP_SALT_LENGTH) * 2;
@@ -166,6 +219,26 @@ async fn finish_handshake(
         .await
         .map_err(|e| Error::DtlsHandshakeError(format!("keying material export failed: {e}")))?;
 
+    split_exporter(
+        suite,
+        &keying_material,
+        local_fingerprint,
+        remote_fingerprint,
+    )
+}
+
+fn split_exporter(
+    suite: SrtpCryptoSuite,
+    keying_material: &[u8],
+    local_fingerprint: [u8; 32],
+    remote_fingerprint: [u8; 32],
+) -> Result<DtlsSrtpHandshakeResult> {
+    let key_length = suite.key_length;
+    if keying_material.len() != 2 * (key_length + SRTP_SALT_LENGTH) {
+        return Err(Error::DtlsHandshakeError(
+            "unexpected SRTP exporter length".into(),
+        ));
+    }
     // RFC 5764 §4.2: client key, server key, client salt, server salt, in
     // that order, packed back-to-back in the exported keying material.
     let mut offset = 0;
@@ -186,24 +259,34 @@ async fn finish_handshake(
     })
 }
 
-/// Perform a DTLS-SRTP handshake as the client (the offerer side that sends
-/// `a=setup:active`, or the answerer when it sends `a=setup:passive` and
-/// therefore acts as the DTLS server; see RFC 4145/5763 for the
-/// active/passive-to-client/server mapping), over any transport that
-/// behaves like a connected point-to-point socket (a real connected
-/// `UdpSocket`, or a demux bridge over a shared socket — see
-/// `transport::dtls_bridge` for the latter).
+async fn handshake(
+    conn: Arc<dyn UtilConn + Send + Sync>,
+    identity: DtlsIdentity,
+    srtp_profiles: Vec<SrtpProtectionProfile>,
+    client: bool,
+) -> Result<DtlsSrtpHandshakeResult> {
+    match identity.provider {
+        DtlsProvider::Legacy => {
+            let local = identity.fingerprint_sha256;
+            let pin = identity.peer_pin;
+            let config = build_config(identity, srtp_profiles);
+            let session = DTLSConn::new(conn, config, client, None)
+                .await
+                .map_err(to_dtls_error)?;
+            finish_handshake(session, local, pin).await
+        }
+        #[cfg(feature = "dtls-hybrid")]
+        DtlsProvider::DimplHybrid => hybrid::run(conn, identity, srtp_profiles, client).await,
+    }
+}
+
+/// Perform the active DTLS role on a connected socket or shared RTP bridge.
 pub async fn handshake_client(
     conn: Arc<dyn UtilConn + Send + Sync>,
     identity: DtlsIdentity,
     srtp_profiles: Vec<SrtpProtectionProfile>,
 ) -> Result<DtlsSrtpHandshakeResult> {
-    let local_fingerprint = identity.fingerprint_sha256;
-    let config = build_config(identity, srtp_profiles);
-    let dtls_conn = DTLSConn::new(conn, config, true, None)
-        .await
-        .map_err(to_dtls_error)?;
-    finish_handshake(dtls_conn, local_fingerprint).await
+    handshake(conn, identity, srtp_profiles, true).await
 }
 
 /// Perform a DTLS-SRTP handshake as the server (the passive/"listen") side,
@@ -214,10 +297,5 @@ pub async fn handshake_server(
     identity: DtlsIdentity,
     srtp_profiles: Vec<SrtpProtectionProfile>,
 ) -> Result<DtlsSrtpHandshakeResult> {
-    let local_fingerprint = identity.fingerprint_sha256;
-    let config = build_config(identity, srtp_profiles);
-    let dtls_conn = DTLSConn::new(conn, config, false, None)
-        .await
-        .map_err(to_dtls_error)?;
-    finish_handshake(dtls_conn, local_fingerprint).await
+    handshake(conn, identity, srtp_profiles, false).await
 }

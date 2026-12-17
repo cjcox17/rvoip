@@ -66,6 +66,8 @@ fn assert_dtls_srtp_installed(event: Event, endpoint: &str, expected_suite: Cryp
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dtls_srtp_call_negotiates_and_installs_contexts_on_both_endpoints() {
     run_dtls_srtp_call(
+        rvoip_sip::DtlsProvider::Legacy,
+        rvoip_sip::DtlsProvider::Legacy,
         DtlsSetupRole::Actpass,
         vec![
             CryptoSuite::AesCm128HmacSha1_80,
@@ -79,6 +81,8 @@ async fn dtls_srtp_call_negotiates_and_installs_contexts_on_both_endpoints() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn active_dtls_offer_negotiates_the_only_configured_profile() {
     run_dtls_srtp_call(
+        rvoip_sip::DtlsProvider::Legacy,
+        rvoip_sip::DtlsProvider::Legacy,
         DtlsSetupRole::Active,
         vec![CryptoSuite::AesCm128HmacSha1_32],
         CryptoSuite::AesCm128HmacSha1_32,
@@ -86,7 +90,35 @@ async fn active_dtls_offer_negotiates_the_only_configured_profile() {
     .await;
 }
 
+#[cfg(feature = "dtls-hybrid")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hybrid_dtls_installs_contexts_on_both_endpoints() {
+    run_dtls_srtp_call(
+        rvoip_sip::DtlsProvider::DimplHybrid,
+        rvoip_sip::DtlsProvider::DimplHybrid,
+        DtlsSetupRole::Actpass,
+        vec![CryptoSuite::AesCm128HmacSha1_80],
+        CryptoSuite::AesCm128HmacSha1_80,
+    )
+    .await;
+}
+
+#[cfg(feature = "dtls-hybrid")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hybrid_and_legacy_endpoints_report_media_failure_without_downgrade() {
+    run_dtls_srtp_call(
+        rvoip_sip::DtlsProvider::DimplHybrid,
+        rvoip_sip::DtlsProvider::Legacy,
+        DtlsSetupRole::Active,
+        vec![CryptoSuite::AesCm128HmacSha1_80],
+        CryptoSuite::AesCm128HmacSha1_80,
+    )
+    .await;
+}
+
 async fn run_dtls_srtp_call(
+    alice_provider: rvoip_sip::DtlsProvider,
+    bob_provider: rvoip_sip::DtlsProvider,
     setup_role: DtlsSetupRole,
     suites: Vec<CryptoSuite>,
     expected_suite: CryptoSuite,
@@ -99,14 +131,14 @@ async fn run_dtls_srtp_call(
         bob_port = reserve_loopback_port();
     }
 
-    let mut alice_cfg = Config::local("alice", alice_port);
+    let mut alice_cfg = Config::local("alice", alice_port).with_dtls_provider(alice_provider);
     alice_cfg.offer_srtp = true;
     alice_cfg.srtp_required = true;
     alice_cfg.srtp_keying = SrtpKeyingMode::DtlsSrtp;
     alice_cfg.dtls_setup_role = setup_role;
     alice_cfg.srtp_offered_suites = suites.clone();
 
-    let mut bob_cfg = Config::local("bob", bob_port);
+    let mut bob_cfg = Config::local("bob", bob_port).with_dtls_provider(bob_provider);
     bob_cfg.offer_srtp = true;
     bob_cfg.srtp_required = true;
     bob_cfg.srtp_keying = SrtpKeyingMode::DtlsSrtp;
@@ -144,6 +176,28 @@ async fn run_dtls_srtp_call(
     bob.accept_call(&bob_session_id)
         .await
         .expect("bob accept_call");
+
+    if alice_provider != bob_provider {
+        let security_event = |event: &Event| {
+            matches!(
+                event,
+                Event::MediaSecurityNegotiated { .. } | Event::MediaSecurityFailed { .. }
+            )
+        };
+        let (alice_result, bob_result) = tokio::join!(
+            wait_for(&mut alice_events, Duration::from_secs(15), security_event),
+            wait_for(&mut bob_events, Duration::from_secs(15), security_event)
+        );
+        bob.terminate_current_session().await.ok();
+        alice.terminate_current_session().await.ok();
+        for event in [alice_result, bob_result] {
+            assert!(
+                matches!(event, Some(Event::MediaSecurityFailed { .. })),
+                "unexpected security result: {event:?}"
+            );
+        }
+        return;
+    }
 
     let answered = wait_for(&mut alice_events, Duration::from_secs(8), |event| {
         matches!(event, Event::CallAnswered { .. } | Event::CallFailed { .. })

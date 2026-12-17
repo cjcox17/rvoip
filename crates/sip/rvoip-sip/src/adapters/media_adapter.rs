@@ -1560,6 +1560,8 @@ pub struct MediaAdapter {
 
     /// Role advertised in outgoing DTLS-SRTP offers.
     dtls_setup_role: DtlsSetupRole,
+    #[cfg(feature = "dtls-srtp")]
+    dtls_provider: crate::DtlsProvider,
 
     /// Per-negotiation certificate identity retained until the exact SIP
     /// answer/ACK commit boundary starts the handshake.
@@ -1747,6 +1749,8 @@ impl MediaAdapter {
             negotiated_srtp: Arc::new(DashMap::new()),
             offer_dtls_srtp: false,
             dtls_setup_role: DtlsSetupRole::Actpass,
+            #[cfg(feature = "dtls-srtp")]
+            dtls_provider: crate::DtlsProvider::default(),
             #[cfg(feature = "dtls-srtp")]
             pending_dtls_identities: Arc::new(DashMap::new()),
             #[cfg(feature = "dtls-srtp")]
@@ -2373,6 +2377,11 @@ impl MediaAdapter {
     /// Select DTLS-SRTP rather than SDES for secure media negotiation.
     pub fn set_dtls_srtp_policy(&mut self, enabled: bool) {
         self.offer_dtls_srtp = enabled;
+    }
+
+    #[cfg(feature = "dtls-srtp")]
+    pub(crate) fn set_dtls_provider(&mut self, provider: crate::DtlsProvider) {
+        self.dtls_provider = provider;
     }
 
     /// Select the role advertised in outgoing DTLS-SRTP offers.
@@ -4217,6 +4226,8 @@ impl MediaAdapter {
     ) -> Result<()> {
         let role = setup_role_to_dtls_role(plan.role)?;
         let profiles = dtls_protection_profiles(&self.srtp_offered_suites)?;
+        let identity =
+            identity.with_provider(self.dtls_provider, plan.expected_remote_fingerprint_sha256);
         let timeout = Duration::from_secs(10);
         let result = if rehandshake {
             self.controller
@@ -7028,6 +7039,8 @@ impl Clone for MediaAdapter {
             negotiated_srtp: self.negotiated_srtp.clone(),
             offer_dtls_srtp: self.offer_dtls_srtp,
             dtls_setup_role: self.dtls_setup_role,
+            #[cfg(feature = "dtls-srtp")]
+            dtls_provider: self.dtls_provider,
             #[cfg(feature = "dtls-srtp")]
             pending_dtls_identities: self.pending_dtls_identities.clone(),
             #[cfg(feature = "dtls-srtp")]

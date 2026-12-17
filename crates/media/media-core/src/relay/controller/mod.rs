@@ -2600,7 +2600,12 @@ impl MediaSessionController {
             })?
             .map_err(|e| {
                 (
-                    DtlsFailure::Handshake,
+                    match &e {
+                        rtp_core::Error::CertificateValidationError(_) => {
+                            DtlsFailure::FingerprintMismatch
+                        }
+                        _ => DtlsFailure::Handshake,
+                    },
                     Error::config(format!("DTLS-SRTP handshake failed: {e}")),
                 )
             })?;

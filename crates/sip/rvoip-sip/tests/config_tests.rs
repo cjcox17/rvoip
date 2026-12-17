@@ -696,3 +696,23 @@ fn short_session_timers_need_the_test_escape_hatch() {
         Err(SessionError::ConfigError(_))
     ));
 }
+
+#[cfg(feature = "dtls-hybrid")]
+#[test]
+fn hybrid_requires_explicit_selection_mandatory_dtls_and_common_profile() {
+    use rvoip_sip::DtlsProvider;
+    let mut config = Config::local("alice", 5060);
+    assert_eq!(config.dtls_provider, DtlsProvider::Legacy);
+    config = config.with_dtls_provider(DtlsProvider::DimplHybrid);
+    assert!(config.validate().is_err());
+    config.offer_srtp = true;
+    config.srtp_required = true;
+    assert!(config.validate().is_err());
+    config.srtp_keying = SrtpKeyingMode::DtlsSrtp;
+    config.srtp_offered_suites = vec![CryptoSuite::AesCm128HmacSha1_32];
+    assert!(config.validate().is_err());
+    config.srtp_offered_suites = vec![CryptoSuite::AesCm128HmacSha1_80];
+    config.validate().unwrap();
+    config.srtp_required = false;
+    assert!(config.validate().is_err());
+}

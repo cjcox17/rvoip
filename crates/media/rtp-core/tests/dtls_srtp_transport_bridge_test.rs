@@ -14,12 +14,22 @@
 use std::time::Duration;
 
 use rvoip_rtp_core::dtls_srtp::{
-    default_srtp_profiles, generate_identity, handshake_client, handshake_server,
+    default_srtp_profiles, generate_identity, handshake_client, handshake_server, DtlsProvider,
 };
 use rvoip_rtp_core::transport::{RtpTransport, RtpTransportConfig, UdpRtpTransport};
 
 #[tokio::test]
 async fn handshake_completes_through_the_shared_socket_demux_bridge() {
+    check_bridge(DtlsProvider::Legacy).await;
+}
+
+#[cfg(feature = "dtls-hybrid")]
+#[tokio::test]
+async fn hybrid_handshake_through_shared_socket() {
+    check_bridge(DtlsProvider::DimplHybrid).await;
+}
+
+async fn check_bridge(provider: DtlsProvider) {
     // Bind to an address that is valid as a peer destination. The transport
     // default intentionally binds the wildcard address, whose `local_addr()`
     // is not a portable send target (notably on macOS).
@@ -53,6 +63,8 @@ async fn handshake_completes_through_the_shared_socket_demux_bridge() {
     let identity_a = generate_identity().unwrap();
     let identity_b = generate_identity().unwrap();
 
+    let identity_a = identity_a.with_provider(provider, identity_b.fingerprint_sha256);
+    let identity_b = identity_b.with_provider(provider, identity_a.fingerprint_sha256);
     let client_task = tokio::spawn(handshake_client(
         conn_a,
         identity_a,
@@ -77,6 +89,18 @@ async fn handshake_completes_through_the_shared_socket_demux_bridge() {
         .expect("server task panicked")
         .expect("server handshake failed");
 
+    assert_eq!(
+        client_result.client_write_key.salt(),
+        server_result.client_write_key.salt()
+    );
+    assert_eq!(
+        client_result.server_write_key.salt(),
+        server_result.server_write_key.salt()
+    );
+    assert_ne!(
+        client_result.client_write_key.key(),
+        client_result.server_write_key.key()
+    );
     assert_eq!(client_result.profile, server_result.profile);
     assert_eq!(
         client_result.client_write_key.key(),

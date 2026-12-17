@@ -489,6 +489,8 @@ opus-sim = ["opus"]
 all-codecs = ["g729", "opus", "amr"]
 # Real DTLS-SRTP (RFC 5763/5764) media keying. Off by default.
 dtls-srtp = ["rvoip-media-core/dtls-srtp", "rvoip-rtp-core/dtls-webrtc"]
+# Build the opt-in provider. Existing calls keep DTLS 1.2 by default.
+dtls-hybrid = ["dtls-srtp", "rvoip-media-core/dtls-hybrid"]
 # Heap profiling for `examples/profiling/dhat_*.rs`. Pulls in the dhat
 # global allocator and turns the gated examples into compilable
 # binaries. Off by default so `cargo build` / `cargo test` never see

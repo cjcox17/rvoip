@@ -159,3 +159,110 @@ async fn each_handshake_uses_a_fresh_certificate() {
         second_client.local_fingerprint_sha256
     );
 }
+
+#[test]
+fn generating_an_identity_preserves_the_legacy_default() {
+    assert_eq!(
+        generate_identity().unwrap().provider(),
+        rvoip_rtp_core::dtls_srtp::DtlsProvider::Legacy
+    );
+}
+
+#[cfg(feature = "dtls-hybrid")]
+mod hybrid {
+    use super::*;
+    use rvoip_rtp_core::{
+        dtls_srtp::{DtlsProvider::DimplHybrid, SrtpProtectionProfile},
+        Error,
+    };
+
+    #[tokio::test]
+    async fn each_role_rejects_an_incorrect_sdp_pin() {
+        for bad_client_pin in [true, false] {
+            let (a, b) = connected_socket_pair().await;
+            let alice = generate_identity().unwrap();
+            let bob = generate_identity().unwrap();
+            let alice_pin = if bad_client_pin {
+                [0; 32]
+            } else {
+                bob.fingerprint_sha256
+            };
+            let bob_pin = if bad_client_pin {
+                alice.fingerprint_sha256
+            } else {
+                [0; 32]
+            };
+            let client = handshake_client(
+                a,
+                alice.with_provider(DimplHybrid, alice_pin),
+                default_srtp_profiles(),
+            );
+            let server = handshake_server(
+                b,
+                bob.with_provider(DimplHybrid, bob_pin),
+                default_srtp_profiles(),
+            );
+            let rejected = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::pin!(client, server);
+                tokio::select! {
+                    result = &mut client => if bad_client_pin { result } else { server.await },
+                    result = &mut server => if bad_client_pin { client.await } else { result },
+                }
+            });
+            assert!(matches!(
+                rejected.await.unwrap(),
+                Err(Error::CertificateValidationError(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn no_common_profile_fails_before_sending() {
+        let (a, b) = connected_socket_pair().await;
+        let id = generate_identity()
+            .unwrap()
+            .with_provider(DimplHybrid, [0; 32]);
+        let result = handshake_client(
+            a,
+            id,
+            vec![SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_32],
+        )
+        .await;
+        assert!(matches!(result, Err(Error::UnsupportedFeature(_))));
+        assert_eq!(
+            b.try_recv(&mut [0; 1]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_peer_times_out() {
+        let (a, _b) = connected_socket_pair().await;
+        let id = generate_identity()
+            .unwrap()
+            .with_provider(DimplHybrid, [0; 32]);
+        let start = tokio::time::Instant::now();
+        assert!(handshake_server(a, id, default_srtp_profiles())
+            .await
+            .is_err());
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn hybrid_cannot_complete_with_legacy_peer() {
+        let (a, b) = connected_socket_pair().await;
+        let bob = generate_identity().unwrap();
+        let alice = generate_identity()
+            .unwrap()
+            .with_provider(DimplHybrid, bob.fingerprint_sha256);
+        let (left, right) = tokio::join!(
+            handshake_client(a, alice, default_srtp_profiles()),
+            tokio::time::timeout(
+                Duration::from_secs(11),
+                handshake_server(b, bob, default_srtp_profiles())
+            )
+        );
+        assert!(left.is_err());
+        assert!(!matches!(right, Ok(Ok(_))));
+    }
+}

@@ -635,6 +635,8 @@ pub use api::{
     SdesBase64Mode, SipContactMode, SipTlsMode, SrtpKeyingMode, SrtpSuitePolicy,
     UnifiedCoordinator,
 };
+#[cfg(feature = "dtls-srtp")]
+pub use rvoip_rtp_core::dtls_srtp::DtlsProvider;
 
 // Events
 pub use api::dialog_package::{
