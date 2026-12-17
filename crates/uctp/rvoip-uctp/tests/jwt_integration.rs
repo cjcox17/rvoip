@@ -34,7 +34,7 @@ fn mint(sub: &str, expires_in_secs: i64) -> String {
     encode(
         &Header::default(),
         &claims,
-        &EncodingKey::from_secret(SECRET),
+        &EncodingKey::from_secret(SECRET).expect("valid test key"),
     )
     .expect("encode")
 }

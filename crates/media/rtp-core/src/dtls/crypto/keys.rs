@@ -322,7 +322,12 @@ pub fn generate_ecdhe_pre_master_secret(
     })?;
 
     // Parse the private key
-    let private_key = SecretKey::from_bytes(private_key_bytes.into()).map_err(|e| {
+    if private_key_bytes.len() != 32 {
+        return Err(crate::error::Error::CryptoError(
+            "Expected a 32-byte P-256 private key".into(),
+        ));
+    }
+    let private_key = SecretKey::from_slice(private_key_bytes).map_err(|e| {
         crate::error::Error::CryptoError(format!("Failed to parse private key: {}", e))
     })?;
 
@@ -338,10 +343,10 @@ pub fn generate_ecdhe_pre_master_secret(
 
 /// Generate an ephemeral ECDH key pair for P-256 curve
 pub fn generate_ecdh_keypair() -> Result<(SecretKey, PublicKey)> {
-    use rand::rngs::OsRng;
+    use p256::elliptic_curve::Generate;
 
     // Generate a new random private key
-    let private_key = SecretKey::random(&mut OsRng);
+    let private_key = SecretKey::generate();
 
     // Derive the public key from the private key
     let public_key = PublicKey::from_secret_scalar(&private_key.to_nonzero_scalar());
@@ -488,4 +493,25 @@ pub fn calculate_verify_data(
     )?;
 
     Ok(verify_data)
+}
+
+#[cfg(test)]
+mod key_agreement_tests {
+    use super::*;
+
+    #[test]
+    fn p256_peers_agree_and_require_fixed_width_private_keys() -> Result<()> {
+        let (a, a_pub) = generate_ecdh_keypair()?;
+        let (b, b_pub) = generate_ecdh_keypair()?;
+        let a_bytes = encode_private_key(&a)?;
+        let b_bytes = encode_private_key(&b)?;
+        let peer = encode_public_key(&b_pub)?;
+        let shared = generate_ecdhe_pre_master_secret(&peer, &a_bytes)?;
+        let other = generate_ecdhe_pre_master_secret(&encode_public_key(&a_pub)?, &b_bytes)?;
+        assert!(shared.len() == 32 && shared == other);
+        for size in [0, 31, 33] {
+            assert!(generate_ecdhe_pre_master_secret(&peer, &vec![1; size]).is_err());
+        }
+        Ok(())
+    }
 }

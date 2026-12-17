@@ -403,3 +403,8 @@ inherits = "release"
 opt-level = 3            # Keep optimization for realistic profiling
 debug = true             # Include debug symbols for flamegraph
 strip = false            # Don't strip symbols
+
+[patch.crates-io]
+dtls = { path = "vendor/dtls" }
+rtc-dtls = { path = "vendor/rtc-dtls" }
+rtc-shared = { path = "vendor/rtc-shared" }

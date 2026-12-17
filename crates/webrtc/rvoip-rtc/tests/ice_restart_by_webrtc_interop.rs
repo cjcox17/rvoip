@@ -21,13 +21,11 @@ use rtc::peer_connection::message::RTCMessage;
 use rtc::peer_connection::state::RTCIceConnectionState;
 use rtc::peer_connection::state::RTCPeerConnectionState;
 use rtc::peer_connection::transport::RTCDtlsRole;
-use rtc::peer_connection::transport::RTCIceServer;
 use rtc::peer_connection::transport::{CandidateConfig, CandidateHostConfig};
 use webrtc::api::APIBuilder;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
-use webrtc::ice_transport::ice_server::RTCIceServer as WebrtcIceServer;
 use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::RTCPeerConnection as WebrtcPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration as WebrtcRTCConfiguration;
@@ -49,18 +47,18 @@ async fn create_webrtc_peer() -> Result<Arc<WebrtcPeerConnection>> {
     let mut registry = Registry::new();
     registry = register_default_interceptors(registry, &mut media_engine)?;
 
+    // The answering socket is IPv4 loopback. Keep both ICE generations
+    // on that interface, including on hosts with scoped IPv6 addresses.
+    let mut settings = webrtc::api::setting_engine::SettingEngine::default();
+    settings.set_include_loopback_candidate(true);
+    settings.set_ip_filter(Box::new(|ip| ip.is_ipv4() && ip.is_loopback()));
     let api = APIBuilder::new()
+        .with_setting_engine(settings)
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
         .build();
 
-    let config = WebrtcRTCConfiguration {
-        ice_servers: vec![WebrtcIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
+    let config = WebrtcRTCConfiguration::default();
 
     let peer_connection = api.new_peer_connection(config).await?;
     Ok(Arc::new(peer_connection))
@@ -149,12 +147,7 @@ async fn test_ice_restart_interop() -> Result<()> {
     let mut rtc_setting_engine = SettingEngine::default();
     rtc_setting_engine.set_answering_dtls_role(RTCDtlsRole::Client)?;
 
-    let rtc_config = RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-            ..Default::default()
-        }])
-        .build();
+    let rtc_config = RTCConfigurationBuilder::new().build();
 
     let mut rtc_pc = RTCPeerConnectionBuilder::new()
         .with_configuration(rtc_config)

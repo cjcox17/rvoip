@@ -79,7 +79,7 @@ fn mint(claims: &TestClaims) -> String {
     encode(
         &Header::default(),
         claims,
-        &EncodingKey::from_secret(HMAC_SECRET),
+        &EncodingKey::from_secret(HMAC_SECRET).expect("valid test key"),
     )
     .expect("encode test JWT")
 }
@@ -88,7 +88,7 @@ fn mint_json(claims: &serde_json::Value) -> String {
     encode(
         &Header::default(),
         claims,
-        &EncodingKey::from_secret(HMAC_SECRET),
+        &EncodingKey::from_secret(HMAC_SECRET).expect("valid test key"),
     )
     .expect("encode test JWT")
 }
@@ -227,8 +227,10 @@ async fn issued_at_range_and_order_fail_closed() {
 
 #[tokio::test]
 async fn validator_from_decoding_key_validates_hmac_token() {
-    let validator =
-        JwtValidator::from_decoding_key(DecodingKey::from_secret(HMAC_SECRET), Algorithm::HS256);
+    let validator = JwtValidator::from_decoding_key(
+        DecodingKey::from_secret(HMAC_SECRET).expect("valid test key"),
+        Algorithm::HS256,
+    );
     let token = mint(&TestClaims::default());
 
     let assurance = validator
@@ -267,7 +269,7 @@ async fn token_signed_with_different_secret_rejects() {
     let token = encode(
         &Header::default(),
         &claims,
-        &EncodingKey::from_secret(b"wrong-secret"),
+        &EncodingKey::from_secret(b"wrong-secret").expect("valid test key"),
     )
     .expect("encode");
     let result = validator.validate(&token).await;
@@ -281,7 +283,7 @@ async fn token_with_unexpected_algorithm_rejects() {
     let token = encode(
         &Header::new(Algorithm::HS384),
         &claims,
-        &EncodingKey::from_secret(HMAC_SECRET),
+        &EncodingKey::from_secret(HMAC_SECRET).expect("valid test key"),
     )
     .expect("encode HS384 token");
 
@@ -490,4 +492,14 @@ async fn revocation_checker_rejects_missing_jti() {
 
     let result = validator.validate(&token).await;
     assert!(matches!(result, Err(BearerAuthError::Invalid(err)) if err.contains("missing jti")));
+}
+
+#[tokio::test]
+async fn empty_hmac_secret_fails_closed() {
+    let validator = JwtValidator::from_hmac_secret(b"");
+    let token = mint(&TestClaims::default());
+    assert!(matches!(
+        validator.validate(&token).await,
+        Err(BearerAuthError::Unavailable(_))
+    ));
 }

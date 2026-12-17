@@ -114,7 +114,7 @@ impl fmt::Debug for RoleAccess {
 /// the variant), and produces
 /// [`IdentityAssurance::UserAuthorized`] on success.
 pub struct JwtValidator {
-    decoding_key: DecodingKey,
+    decoding_key: Option<DecodingKey>,
     validation: Validation,
     revocation_checker: Option<Arc<dyn TokenRevocationChecker>>,
     require_jti: bool,
@@ -129,7 +129,7 @@ impl JwtValidator {
         let mut validation = Validation::new(algorithm);
         validation.validate_aud = false;
         Self {
-            decoding_key,
+            decoding_key: Some(decoding_key),
             validation,
             revocation_checker: None,
             require_jti: false,
@@ -146,7 +146,7 @@ impl JwtValidator {
         validation.set_audience::<&str>(&[]);
         validation.validate_aud = false;
         Self {
-            decoding_key: DecodingKey::from_secret(secret),
+            decoding_key: DecodingKey::from_secret(secret).ok(),
             validation,
             revocation_checker: None,
             require_jti: false,
@@ -161,7 +161,7 @@ impl JwtValidator {
         let mut validation = Validation::new(Algorithm::RS256);
         validation.validate_aud = false;
         Ok(Self {
-            decoding_key: key,
+            decoding_key: Some(key),
             validation,
             revocation_checker: None,
             require_jti: false,
@@ -175,7 +175,7 @@ impl JwtValidator {
         let mut validation = Validation::new(Algorithm::ES256);
         validation.validate_aud = false;
         Ok(Self {
-            decoding_key: key,
+            decoding_key: Some(key),
             validation,
             revocation_checker: None,
             require_jti: false,
@@ -268,7 +268,12 @@ impl BearerValidator for JwtValidator {
         if token.is_empty() {
             return Err(BearerAuthError::Empty);
         }
-        let data = decode::<Claims>(token, &self.decoding_key, &self.validation)
+        // Keep the infallible constructor compatible, but never accept an empty secret.
+        let key = self
+            .decoding_key
+            .as_ref()
+            .ok_or_else(|| BearerAuthError::Unavailable("invalid JWT signing secret".into()))?;
+        let data = decode::<Claims>(token, key, &self.validation)
             .map_err(|e| BearerAuthError::Invalid(e.to_string()))?;
         let claims = data.claims;
         let token_id = validate_optional_token_id(claims.jti.clone())?;

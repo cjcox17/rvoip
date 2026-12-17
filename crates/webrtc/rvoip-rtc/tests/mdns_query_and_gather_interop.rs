@@ -29,7 +29,6 @@ use rtc::peer_connection::message::RTCMessage;
 use rtc::peer_connection::state::RTCIceConnectionState;
 use rtc::peer_connection::state::RTCPeerConnectionState;
 use rtc::peer_connection::transport::RTCDtlsRole;
-use rtc::peer_connection::transport::RTCIceServer;
 use rtc::peer_connection::transport::{CandidateConfig, CandidateHostConfig};
 use rtc::peer_connection::{RTCPeerConnection as RtcPeerConnection, RTCPeerConnectionBuilder};
 
@@ -39,7 +38,6 @@ use webrtc::api::media_engine::MediaEngine;
 use webrtc::api::setting_engine::SettingEngine as WebrtcSettingEngine;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::ice::mdns::MulticastDnsMode as WebrtcMulticastDnsMode;
-use webrtc::ice_transport::ice_server::RTCIceServer as WebrtcIceServer;
 use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::RTCPeerConnection as WebrtcPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration as WebrtcRTCConfiguration;
@@ -50,8 +48,16 @@ const DEFAULT_TIMEOUT_DURATION: Duration = Duration::from_secs(30);
 const MDNS_LOCAL_NAME: &str = "webrtc-rs-test-mdns.local";
 const WEBRTC_MDNS_LOCAL_NAME: &str = "webrtc-peer-mdns.local";
 
+// An mDNS answer must advertise the same address it is sent from.
+// Ask the OS which local interface routes multicast without sending data.
+fn multicast_ip() -> Result<std::net::IpAddr> {
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    probe.connect(("224.0.0.251", MDNS_PORT))?;
+    Ok(probe.local_addr()?.ip())
+}
+
 /// Helper function to create a webrtc peer connection with QueryAndGather mDNS mode
-async fn create_webrtc_peer() -> Result<Arc<WebrtcPeerConnection>> {
+async fn create_webrtc_peer(local_ip: std::net::IpAddr) -> Result<Arc<WebrtcPeerConnection>> {
     let mut media_engine = MediaEngine::default();
     media_engine.register_default_codecs()?;
 
@@ -63,19 +69,15 @@ async fn create_webrtc_peer() -> Result<Arc<WebrtcPeerConnection>> {
     setting_engine.set_ice_multicast_dns_mode(WebrtcMulticastDnsMode::QueryAndGather);
     setting_engine.set_multicast_dns_host_name(WEBRTC_MDNS_LOCAL_NAME.to_string());
 
+    setting_engine.set_include_loopback_candidate(true);
+    setting_engine.set_ip_filter(Box::new(move |ip| ip == local_ip));
     let api = APIBuilder::new()
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
         .with_setting_engine(setting_engine)
         .build();
 
-    let config = WebrtcRTCConfiguration {
-        ice_servers: vec![WebrtcIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
+    let config = WebrtcRTCConfiguration::default();
 
     let peer_connection = Arc::new(api.new_peer_connection(config).await?);
     Ok(peer_connection)
@@ -105,12 +107,7 @@ fn create_rtc_peer_with_mdns(
         setting_engine.set_multicast_dns_local_ip(Some(local_addr.ip()));
     }
 
-    let config = RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-            ..Default::default()
-        }])
-        .build();
+    let config = RTCConfigurationBuilder::new().build();
 
     Ok(RTCPeerConnectionBuilder::new()
         .with_configuration(config)
@@ -287,6 +284,7 @@ async fn run_rtc_event_loop(
 /// advertise its own IP via mDNS.
 #[tokio::test]
 async fn test_mdns_query_only_webrtc_offerer_rtc_answerer() -> Result<()> {
+    let local_ip: std::net::IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
     env_logger::builder()
         .filter_level(log::LevelFilter::Info)
         .is_test(true)
@@ -296,7 +294,7 @@ async fn test_mdns_query_only_webrtc_offerer_rtc_answerer() -> Result<()> {
     log::info!("Starting mDNS QueryOnly test: webrtc (offerer) -> sansio RTC (answerer)");
 
     // Create webrtc peer (offerer)
-    let webrtc_pc = create_webrtc_peer().await?;
+    let webrtc_pc = create_webrtc_peer(local_ip).await?;
     log::info!("Created webrtc peer connection");
 
     // Track received messages
@@ -350,7 +348,7 @@ async fn test_mdns_query_only_webrtc_offerer_rtc_answerer() -> Result<()> {
         rtc::peer_connection::sdp::RTCSessionDescription::offer(offer_with_candidates.sdp.clone())?;
 
     // Create RTC peer (answerer) with QueryOnly mode
-    let pc_socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let pc_socket = UdpSocket::bind((local_ip, 0)).await?;
     let local_addr = pc_socket.local_addr()?;
     let mdns_socket = UdpSocket::from_std(MulticastSocket::new().into_std()?)?;
     log::info!("RTC peer bound to {}", local_addr);
@@ -452,6 +450,7 @@ async fn test_mdns_query_only_webrtc_offerer_rtc_answerer() -> Result<()> {
 /// advertises its own IP via an mDNS name.
 #[tokio::test]
 async fn test_mdns_query_and_gather_webrtc_offerer_rtc_answerer() -> Result<()> {
+    let local_ip: std::net::IpAddr = multicast_ip()?;
     env_logger::builder()
         .filter_level(log::LevelFilter::Info)
         .is_test(true)
@@ -461,7 +460,7 @@ async fn test_mdns_query_and_gather_webrtc_offerer_rtc_answerer() -> Result<()> 
     log::info!("Starting mDNS QueryAndGather test: webrtc (offerer) -> sansio RTC (answerer)");
 
     // Create webrtc peer (offerer)
-    let webrtc_pc = create_webrtc_peer().await?;
+    let webrtc_pc = create_webrtc_peer(local_ip).await?;
 
     let webrtc_received_messages = Arc::new(Mutex::new(Vec::<String>::new()));
     let webrtc_received_messages_clone = Arc::clone(&webrtc_received_messages);
@@ -508,7 +507,7 @@ async fn test_mdns_query_and_gather_webrtc_offerer_rtc_answerer() -> Result<()> 
         rtc::peer_connection::sdp::RTCSessionDescription::offer(offer_with_candidates.sdp.clone())?;
 
     // Create RTC peer with QueryAndGather mode
-    let pc_socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let pc_socket = UdpSocket::bind((local_ip, 0)).await?;
     let local_addr = pc_socket.local_addr()?;
     let mdns_socket = UdpSocket::from_std(MulticastSocket::new().into_std()?)?;
 
@@ -605,6 +604,7 @@ async fn test_mdns_query_and_gather_webrtc_offerer_rtc_answerer() -> Result<()> 
 /// Test mDNS QueryOnly mode: sansio RTC as offerer, webrtc as answerer
 #[tokio::test]
 async fn test_mdns_query_only_rtc_offerer_webrtc_answerer() -> Result<()> {
+    let local_ip: std::net::IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
     env_logger::builder()
         .filter_level(log::LevelFilter::Info)
         .is_test(true)
@@ -614,7 +614,7 @@ async fn test_mdns_query_only_rtc_offerer_webrtc_answerer() -> Result<()> {
     log::info!("Starting mDNS QueryOnly test: sansio RTC (offerer) -> webrtc (answerer)");
 
     // Create RTC peer (offerer) with QueryOnly mode
-    let pc_socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let pc_socket = UdpSocket::bind((local_ip, 0)).await?;
     let local_addr = pc_socket.local_addr()?;
     let mdns_socket = UdpSocket::from_std(MulticastSocket::new().into_std()?)?;
 
@@ -647,7 +647,7 @@ async fn test_mdns_query_only_rtc_offerer_webrtc_answerer() -> Result<()> {
     rtc_pc.set_local_description(offer.clone())?;
 
     // Create webrtc peer (answerer)
-    let webrtc_pc = create_webrtc_peer().await?;
+    let webrtc_pc = create_webrtc_peer(local_ip).await?;
 
     let webrtc_received_messages = Arc::new(Mutex::new(Vec::<String>::new()));
     let webrtc_received_messages_clone = Arc::clone(&webrtc_received_messages);
@@ -779,6 +779,7 @@ async fn test_mdns_query_only_rtc_offerer_webrtc_answerer() -> Result<()> {
 /// Test mDNS QueryAndGather mode: sansio RTC as offerer, webrtc as answerer
 #[tokio::test]
 async fn test_mdns_query_and_gather_rtc_offerer_webrtc_answerer() -> Result<()> {
+    let local_ip: std::net::IpAddr = multicast_ip()?;
     env_logger::builder()
         .filter_level(log::LevelFilter::Info)
         .is_test(true)
@@ -788,7 +789,7 @@ async fn test_mdns_query_and_gather_rtc_offerer_webrtc_answerer() -> Result<()> 
     log::info!("Starting mDNS QueryAndGather test: sansio RTC (offerer) -> webrtc (answerer)");
 
     // Create RTC peer (offerer) with QueryAndGather mode
-    let pc_socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let pc_socket = UdpSocket::bind((local_ip, 0)).await?;
     let local_addr = pc_socket.local_addr()?;
     let mdns_socket = UdpSocket::from_std(MulticastSocket::new().into_std()?)?;
 
@@ -824,7 +825,7 @@ async fn test_mdns_query_and_gather_rtc_offerer_webrtc_answerer() -> Result<()> 
     rtc_pc.set_local_description(offer.clone())?;
 
     // Create webrtc peer (answerer)
-    let webrtc_pc = create_webrtc_peer().await?;
+    let webrtc_pc = create_webrtc_peer(local_ip).await?;
 
     let webrtc_received_messages = Arc::new(Mutex::new(Vec::<String>::new()));
     let webrtc_received_messages_clone = Arc::clone(&webrtc_received_messages);

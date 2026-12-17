@@ -25,7 +25,7 @@ fn mint(secret: &[u8], claims: &Claims<'_>) -> String {
     encode(
         &Header::default(),
         claims,
-        &EncodingKey::from_secret(secret),
+        &EncodingKey::from_secret(secret).expect("valid test key"),
     )
     .expect("mint AAuth test token")
 }

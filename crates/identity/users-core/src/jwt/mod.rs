@@ -260,7 +260,8 @@ impl JwtIssuer {
         let encoding_key = match config.algorithm.as_str() {
             "RS256" => EncodingKey::from_rsa_pem(signing_key.as_bytes())
                 .map_err(|e| Error::Config(format!("Invalid RSA key: {}", e)))?,
-            "HS256" => EncodingKey::from_secret(signing_key.as_bytes()),
+            "HS256" => EncodingKey::from_secret(signing_key.as_bytes())
+                .map_err(|_| Error::Config("Invalid HMAC key".into()))?,
             _ => {
                 return Err(Error::Config(format!(
                     "Unsupported algorithm: {}",
@@ -272,7 +273,8 @@ impl JwtIssuer {
         let decoding_key = match config.algorithm.as_str() {
             "RS256" => DecodingKey::from_rsa_pem(signing_key.as_bytes())
                 .map_err(|e| Error::Config(format!("Invalid RSA verification key: {}", e)))?,
-            "HS256" => DecodingKey::from_secret(signing_key.as_bytes()),
+            "HS256" => DecodingKey::from_secret(signing_key.as_bytes())
+                .map_err(|_| Error::Config("Invalid HMAC key".into()))?,
             _ => unreachable!(),
         };
 

@@ -25,7 +25,6 @@ use rtc::peer_connection::message::RTCMessage;
 use rtc::peer_connection::state::RTCIceConnectionState;
 use rtc::peer_connection::state::RTCPeerConnectionState;
 use rtc::peer_connection::transport::RTCDtlsRole;
-use rtc::peer_connection::transport::RTCIceServer;
 use rtc::peer_connection::transport::{CandidateConfig, CandidateHostConfig, RTCIceCandidate};
 use rtc::rtp_transceiver::RTCRtpTransceiverDirection;
 use rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters;
@@ -36,7 +35,6 @@ use shared::error::Error;
 use webrtc::api::APIBuilder;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::MediaEngine as WebrtcMediaEngine;
-use webrtc::ice_transport::ice_server::RTCIceServer as WebrtcIceServer;
 use webrtc::interceptor::registry::Registry;
 use webrtc::media::Sample;
 use webrtc::peer_connection::RTCPeerConnection as WebrtcPeerConnection;
@@ -176,12 +174,7 @@ async fn test_save_to_disk_vpx_webrtc_to_rtc() -> Result<()> {
             &mut media_engine,
         )?;
 
-    let config = RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-            ..Default::default()
-        }])
-        .build();
+    let config = RTCConfigurationBuilder::new().build();
 
     let mut rtc_pc = RTCPeerConnectionBuilder::new()
         .with_configuration(config)
@@ -248,10 +241,17 @@ async fn test_save_to_disk_vpx_webrtc_to_rtc() -> Result<()> {
         Arc::new(Mutex::new(HashMap::<RTCRtpReceiverId, RtpCodecKind>::new()));
     let track_id2_receiver_id = Arc::new(Mutex::new(HashMap::new()));
 
+    // Count samples only after the transport is ready. Negotiation time
+    // must not use up the finite input before the tracks can send.
+    let (ready, mut video_ready) = tokio::sync::watch::channel(false);
+    let mut audio_ready = video_ready.clone();
     // Spawn media streaming tasks
     let video_track_clone = Arc::clone(&video_track);
     let video_count_clone = Arc::clone(&video_packets_received_clone);
     tokio::spawn(async move {
+        if video_ready.changed().await.is_err() {
+            return;
+        }
         // Send some dummy video frames
         for i in 0..30 {
             let sample = Sample {
@@ -275,6 +275,9 @@ async fn test_save_to_disk_vpx_webrtc_to_rtc() -> Result<()> {
     let audio_track_clone = Arc::clone(&audio_track);
     let audio_count_clone = Arc::clone(&audio_packets_received_clone);
     tokio::spawn(async move {
+        if audio_ready.changed().await.is_err() {
+            return;
+        }
         // Send some dummy audio frames
         for i in 0..30 {
             let sample = Sample {
@@ -424,6 +427,9 @@ async fn test_save_to_disk_vpx_webrtc_to_rtc() -> Result<()> {
             webrtc_connected = true;
         }
 
+        if rtc_connected && webrtc_connected && !*ready.borrow() {
+            ready.send_replace(true);
+        }
         // Check if we've received enough packets
         if rtc_connected && webrtc_connected && video_received >= 20 && audio_received >= 20 {
             log::info!("✅ Test completed successfully!");
@@ -508,18 +514,17 @@ async fn create_webrtc_peer() -> Result<Arc<WebrtcPeerConnection>> {
     let mut registry = Registry::new();
     registry = register_default_interceptors(registry, &mut media_engine)?;
 
+    let mut setting_engine = webrtc::api::setting_engine::SettingEngine::default();
+    // Match the IPv4 loopback endpoint used by the sans-I/O peer.
+    setting_engine.set_include_loopback_candidate(true);
+    setting_engine.set_ip_filter(Box::new(|ip| ip.is_ipv4() && ip.is_loopback()));
     let api = APIBuilder::new()
+        .with_setting_engine(setting_engine)
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
         .build();
 
-    let config = WebrtcRTCConfiguration {
-        ice_servers: vec![WebrtcIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
+    let config = WebrtcRTCConfiguration::default();
 
     let peer_connection = Arc::new(api.new_peer_connection(config).await?);
     Ok(peer_connection)

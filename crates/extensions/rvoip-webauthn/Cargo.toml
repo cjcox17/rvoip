@@ -21,7 +21,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 url = { version = "2.5", features = ["serde"] }
 uuid = { workspace = true, features = ["v4", "serde"] }
-webauthn-rs = "0.6.1-dev"
+webauthn-rs = "0.6.2"
 
 [dev-dependencies]
 tempfile = "3.14"
