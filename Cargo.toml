@@ -408,3 +408,4 @@ strip = false            # Don't strip symbols
 dtls = { path = "vendor/dtls" }
 rtc-dtls = { path = "vendor/rtc-dtls" }
 rtc-shared = { path = "vendor/rtc-shared" }
+sqlx-sqlite = { path = "vendor/sqlx-sqlite" }

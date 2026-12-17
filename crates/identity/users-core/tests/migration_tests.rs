@@ -59,6 +59,23 @@ async fn assert_migrated_schema(pool: &SqlitePool) {
 }
 
 #[tokio::test]
+async fn user_store_links_patched_sqlite() {
+    let temp_dir = TempDir::new().unwrap();
+    let store = SqliteUserStore::new(&db_url(&temp_dir)).await.unwrap();
+    let version: String = query("SELECT sqlite_version()")
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+        .get(0);
+    let mut parts = version.split('.').map(|s| s.parse::<u32>().unwrap());
+    let release = (parts.next().unwrap(), parts.next().unwrap());
+    assert!(
+        release >= (3, 54),
+        "RUSTSEC-2026-0459 requires SQLite 3.54.0 or newer, found {version}"
+    );
+}
+
+#[tokio::test]
 async fn fresh_database_runs_all_migrations() {
     let temp_dir = TempDir::new().unwrap();
     let store = SqliteUserStore::new(&db_url(&temp_dir)).await.unwrap();
@@ -143,6 +160,31 @@ async fn migrations_are_idempotent_on_reopen() {
     assert_migrated_schema(store.pool()).await;
     assert_eq!(
         applied_migrations(store.pool()).await,
+        expected_migrations()
+    );
+}
+
+#[tokio::test]
+async fn wal_migrations_visible_to_another_pool_and_after_reopen() {
+    let dir = TempDir::new().unwrap();
+    let url = db_url(&dir);
+    let writer = SqlitePool::connect(&url).await.unwrap();
+    let mode: String = query("PRAGMA journal_mode = WAL")
+        .fetch_one(&writer)
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(mode, "wal");
+
+    let store = SqliteUserStore::new(&url).await.unwrap();
+    assert_eq!(applied_migrations(&writer).await, expected_migrations());
+    store.pool().close().await;
+    writer.close().await;
+
+    let reopened = SqliteUserStore::new(&url).await.unwrap();
+    assert_migrated_schema(reopened.pool()).await;
+    assert_eq!(
+        applied_migrations(reopened.pool()).await,
         expected_migrations()
     );
 }
