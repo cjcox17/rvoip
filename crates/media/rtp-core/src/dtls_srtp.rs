@@ -24,6 +24,7 @@
 //! *before* it knows which role (`a=setup:active`/`passive`) it ends up
 //! playing, let alone before the handshake itself can start.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -54,6 +55,46 @@ pub enum DtlsProvider {
     /// DTLS 1.3 with X25519MLKEM768 only. No fallback on failure.
     #[cfg(feature = "dtls-hybrid")]
     DimplHybrid,
+    /// Prefer hybrid in one authenticated handshake. Never retry at a lower level.
+    #[cfg(feature = "dtls-hybrid")]
+    HybridPreferred,
+}
+
+/// Observed after handshake completion, independent of the requested policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DtlsNegotiation {
+    Dtls12,
+    Classical13,
+    X25519MlKem768,
+}
+
+/// Local process totals for completed handshake attempts (one per endpoint).
+/// No identifying data, persistence or network reporting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DtlsCounters {
+    pub dtls12: u64,
+    pub classical13: u64,
+    pub hybrid13: u64,
+    pub failed: u64,
+    /// Subset of failed attempts rejected by the version marker check.
+    pub downgrade_rejections: u64,
+}
+
+static DTLS12: AtomicU64 = AtomicU64::new(0);
+static CLASSICAL13: AtomicU64 = AtomicU64::new(0);
+static HYBRID13: AtomicU64 = AtomicU64::new(0);
+static FAILED: AtomicU64 = AtomicU64::new(0);
+static DOWNGRADES: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of independently updated counters. Cancelled futures are excluded.
+pub fn dtls_counters() -> DtlsCounters {
+    DtlsCounters {
+        dtls12: DTLS12.load(Ordering::Relaxed),
+        classical13: CLASSICAL13.load(Ordering::Relaxed),
+        hybrid13: HYBRID13.load(Ordering::Relaxed),
+        failed: FAILED.load(Ordering::Relaxed),
+        downgrade_rejections: DOWNGRADES.load(Ordering::Relaxed),
+    }
 }
 
 /// SRTP standard salt length in bytes (RFC 5764/3711).
@@ -123,6 +164,7 @@ pub fn generate_identity() -> Result<DtlsIdentity> {
 /// Result of a completed DTLS-SRTP handshake.
 #[derive(Clone)]
 pub struct DtlsSrtpHandshakeResult {
+    pub negotiation: DtlsNegotiation,
     /// Negotiated SRTP crypto suite.
     pub profile: SrtpCryptoSuite,
     /// Key the client (the handshake-initiating side) uses to encrypt.
@@ -140,6 +182,7 @@ pub struct DtlsSrtpHandshakeResult {
 impl std::fmt::Debug for DtlsSrtpHandshakeResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DtlsSrtpHandshakeResult")
+            .field("negotiation", &self.negotiation)
             .field("profile", &self.profile)
             .finish_non_exhaustive()
     }
@@ -220,6 +263,7 @@ async fn finish_handshake(
         .map_err(|e| Error::DtlsHandshakeError(format!("keying material export failed: {e}")))?;
 
     split_exporter(
+        DtlsNegotiation::Dtls12,
         suite,
         &keying_material,
         local_fingerprint,
@@ -228,6 +272,7 @@ async fn finish_handshake(
 }
 
 fn split_exporter(
+    negotiation: DtlsNegotiation,
     suite: SrtpCryptoSuite,
     keying_material: &[u8],
     local_fingerprint: [u8; 32],
@@ -251,6 +296,7 @@ fn split_exporter(
     let server_salt = keying_material[offset..offset + SRTP_SALT_LENGTH].to_vec();
 
     Ok(DtlsSrtpHandshakeResult {
+        negotiation,
         profile: suite,
         client_write_key: SrtpCryptoKey::new(client_key, client_salt),
         server_write_key: SrtpCryptoKey::new(server_key, server_salt),
@@ -265,19 +311,32 @@ async fn handshake(
     srtp_profiles: Vec<SrtpProtectionProfile>,
     client: bool,
 ) -> Result<DtlsSrtpHandshakeResult> {
-    match identity.provider {
-        DtlsProvider::Legacy => {
-            let local = identity.fingerprint_sha256;
-            let pin = identity.peer_pin;
-            let config = build_config(identity, srtp_profiles);
-            let session = DTLSConn::new(conn, config, client, None)
-                .await
-                .map_err(to_dtls_error)?;
-            finish_handshake(session, local, pin).await
+    let result = async {
+        match identity.provider {
+            DtlsProvider::Legacy => {
+                let local = identity.fingerprint_sha256;
+                let pin = identity.peer_pin;
+                let config = build_config(identity, srtp_profiles);
+                let session = DTLSConn::new(conn, config, client, None)
+                    .await
+                    .map_err(to_dtls_error)?;
+                finish_handshake(session, local, pin).await
+            }
+            #[cfg(feature = "dtls-hybrid")]
+            DtlsProvider::DimplHybrid | DtlsProvider::HybridPreferred => {
+                hybrid::run(conn, identity, srtp_profiles, client).await
+            }
         }
-        #[cfg(feature = "dtls-hybrid")]
-        DtlsProvider::DimplHybrid => hybrid::run(conn, identity, srtp_profiles, client).await,
     }
+    .await;
+    let counter = match result.as_ref().map(|r| r.negotiation) {
+        Ok(DtlsNegotiation::Dtls12) => &DTLS12,
+        Ok(DtlsNegotiation::Classical13) => &CLASSICAL13,
+        Ok(DtlsNegotiation::X25519MlKem768) => &HYBRID13,
+        Err(_) => &FAILED,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+    result
 }
 
 /// Perform the active DTLS role on a connected socket or shared RTP bridge.

@@ -636,7 +636,7 @@ pub use api::{
     UnifiedCoordinator,
 };
 #[cfg(feature = "dtls-srtp")]
-pub use rvoip_rtp_core::dtls_srtp::DtlsProvider;
+pub use rvoip_rtp_core::dtls_srtp::{dtls_counters, DtlsCounters, DtlsProvider};
 
 // Events
 pub use api::dialog_package::{

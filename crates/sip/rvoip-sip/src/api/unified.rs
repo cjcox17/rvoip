@@ -5733,7 +5733,7 @@ impl Config {
             ));
         }
         #[cfg(feature = "dtls-hybrid")]
-        if self.dtls_provider == crate::DtlsProvider::DimplHybrid
+        if self.dtls_provider != crate::DtlsProvider::Legacy
             && (self.accept_plain_rtp_offers
                 || !self.offer_srtp
                 || !self.srtp_required

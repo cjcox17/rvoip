@@ -2,12 +2,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use dimpl::{Config, Dtls, DtlsCertificate, NamedGroup, Output, SrtpProfile};
+use dimpl::{Config, Dtls, DtlsCertificate, NamedGroup, Output, ProtocolVersion, SrtpProfile};
 use tokio::time::{timeout, timeout_at, Instant};
 
 use super::{
-    convert_profile, sha256_fingerprint, split_exporter, verify_pin, DtlsIdentity,
-    DtlsSrtpHandshakeResult, Error, Result, SrtpProtectionProfile, UtilConn,
+    convert_profile, sha256_fingerprint, split_exporter, verify_pin, DtlsIdentity, DtlsNegotiation,
+    DtlsProvider, DtlsSrtpHandshakeResult, Error, Result, SrtpProtectionProfile, UtilConn,
 };
 
 type Socket = Arc<dyn UtilConn + Send + Sync>;
@@ -18,16 +18,25 @@ fn failed(reason: impl std::fmt::Display) -> Error {
     Error::DtlsHandshakeError(format!("hybrid DTLS: {reason}"))
 }
 
-fn hybrid_config() -> Result<Config> {
-    Config::builder()
+fn hybrid_config(preferred: bool) -> Result<Config> {
+    let builder = Config::builder()
         .mtu(1200)
         .require_client_certificate(true)
-        .dtls12_cipher_suites(&[])
-        .kx_groups(&[NamedGroup::X25519MLKEM768])
         .srtp_profiles(&[SrtpProfile::AES128_CM_SHA1_80])
-        .handshake_timeout(LIMIT)
-        .build()
-        .map_err(failed)
+        .handshake_timeout(LIMIT);
+    let builder = if preferred {
+        builder.kx_groups(&[
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::Secp256r1,
+            NamedGroup::Secp384r1,
+        ])
+    } else {
+        builder
+            .dtls12_cipher_suites(&[])
+            .kx_groups(&[NamedGroup::X25519MLKEM768])
+    };
+    builder.build().map_err(failed)
 }
 
 pub(super) async fn run(
@@ -44,16 +53,25 @@ pub(super) async fn run(
     let pin = identity
         .peer_pin
         .ok_or_else(|| failed("missing peer fingerprint"))?;
-    let cfg = hybrid_config()?;
+    let preferred = identity.provider() == DtlsProvider::HybridPreferred;
+    let cfg = hybrid_config(preferred)?;
     let cert = DtlsCertificate {
         certificate: identity.certificate.certificate[0].as_ref().to_vec(),
         private_key: identity.certificate.private_key.serialized_der,
     };
-    let mut dtls = Dtls::new_13(Arc::new(cfg), cert, Instant::now().into_std());
+    let constructor = if preferred {
+        Dtls::new_auto
+    } else {
+        Dtls::new_13
+    };
+    let mut dtls = constructor(Arc::new(cfg), cert, Instant::now().into_std());
     dtls.set_active(client);
-    timeout(LIMIT, drive(conn, dtls, identity.fingerprint_sha256, pin))
-        .await
-        .map_err(|_| failed("handshake timeout"))?
+    timeout(
+        LIMIT,
+        drive(conn, dtls, identity.fingerprint_sha256, pin, preferred),
+    )
+    .await
+    .map_err(|_| failed("handshake timeout"))?
 }
 
 async fn drive(
@@ -61,6 +79,7 @@ async fn drive(
     mut dtls: Dtls,
     local: [u8; 32],
     pin: [u8; 32],
+    preferred: bool,
 ) -> Result<DtlsSrtpHandshakeResult> {
     let peer = conn.remote_addr();
     let mut connected = false;
@@ -93,14 +112,22 @@ async fn drive(
             }
         };
         if connected {
-            if dtls.protocol_version() != Some(dimpl::ProtocolVersion::DTLS1_3) {
-                return Err(failed("expected DTLS 1.3"));
-            }
+            let negotiation = match (dtls.protocol_version(), dtls.selected_dtls13_group()) {
+                (Some(ProtocolVersion::DTLS1_3), Some(NamedGroup::X25519MLKEM768)) => {
+                    DtlsNegotiation::X25519MlKem768
+                }
+                (
+                    Some(ProtocolVersion::DTLS1_3),
+                    Some(NamedGroup::X25519 | NamedGroup::Secp256r1 | NamedGroup::Secp384r1),
+                ) if preferred => DtlsNegotiation::Classical13,
+                (Some(ProtocolVersion::DTLS1_2), None) if preferred => DtlsNegotiation::Dtls12,
+                _ => return Err(failed("negotiation outside configured DTLS policy")),
+            };
             if !verified {
                 return Err(failed("missing peer certificate"));
             }
             let keys = material.ok_or_else(|| failed("missing SRTP exporter"))?;
-            let result = split_exporter(convert_profile(PROFILE)?, &keys, local, pin)?;
+            let result = split_exporter(negotiation, convert_profile(PROFILE)?, &keys, local, pin)?;
             // Connected can precede the final ACK. Keep serving retries on this
             // generation's demux receiver only, bounded even on a silent peer.
             if conn
@@ -134,7 +161,21 @@ impl Input {
     async fn advance(&mut self, conn: &Socket, dtls: &mut Dtls, wake: Instant) -> Result<()> {
         // Drain timer output before feeding the datagram, as required by dimpl.
         if let Some(n) = self.pending.take() {
-            return dtls.handle_packet(&self.packet[..n]).map_err(failed);
+            let result = dtls.handle_packet(&self.packet[..n]);
+            if matches!(
+                result,
+                Err(dimpl::Error::SecurityError(
+                    dimpl::SecurityError::DowngradeDetected
+                ))
+            ) {
+                super::DOWNGRADES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Only the fatal illegal_parameter alert remains after abort.
+                let mut buf = [0; 1200];
+                while let Output::Packet(p) = dtls.poll_output(&mut buf) {
+                    let _ = send(conn, p).await;
+                }
+            }
+            return result.map_err(failed);
         }
         self.packet.resize(65536, 0);
         self.pending = timeout_at(wake, conn.recv(&mut self.packet))
@@ -179,7 +220,7 @@ mod tests {
 
     #[test]
     fn hybrid_policy_does_not_offer_classical_alternatives() {
-        let config = hybrid_config().unwrap();
+        let config = hybrid_config(false).unwrap();
         assert_eq!(
             config.kx_groups().map(|g| g.name()).collect::<Vec<_>>(),
             [NamedGroup::X25519MLKEM768]
@@ -190,5 +231,45 @@ mod tests {
             config.srtp_profiles().unwrap(),
             &[SrtpProfile::AES128_CM_SHA1_80]
         );
+    }
+
+    #[tokio::test]
+    async fn preferred_accepts_classical_dtls13_without_forcing_dtls12() {
+        use tokio::net::UdpSocket;
+        for active in [true, false] {
+            let a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            a.connect(b.local_addr().unwrap()).await.unwrap();
+            b.connect(a.local_addr().unwrap()).await.unwrap();
+            let peer = super::super::generate_identity().unwrap();
+            let our = super::super::generate_identity()
+                .unwrap()
+                .with_provider(DtlsProvider::HybridPreferred, peer.fingerprint_sha256);
+            let pin = our.fingerprint_sha256;
+            let cert = DtlsCertificate {
+                certificate: peer.certificate.certificate[0].as_ref().to_vec(),
+                private_key: peer.certificate.private_key.serialized_der,
+            };
+            let cfg = Config::builder()
+                .require_client_certificate(true)
+                .kx_groups(&[NamedGroup::X25519])
+                .srtp_profiles(&[SrtpProfile::AES128_CM_SHA1_80])
+                .build()
+                .unwrap();
+            let mut other = Dtls::new_13(Arc::new(cfg), cert, Instant::now().into_std());
+            other.set_active(!active);
+            let (left, right) = timeout(LIMIT, async {
+                tokio::try_join!(
+                    run(a, our, vec![PROFILE], active),
+                    drive(b, other, peer.fingerprint_sha256, pin, true)
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(left.negotiation, DtlsNegotiation::Classical13);
+            assert_eq!(right.negotiation, left.negotiation);
+            assert!(left.client_write_key.key() == right.client_write_key.key());
+        }
     }
 }

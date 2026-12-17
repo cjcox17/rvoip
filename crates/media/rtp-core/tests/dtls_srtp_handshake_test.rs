@@ -178,7 +178,15 @@ mod hybrid {
 
     #[tokio::test]
     async fn each_role_rejects_an_incorrect_sdp_pin() {
-        for bad_client_pin in [true, false] {
+        use rvoip_rtp_core::dtls_srtp::DtlsProvider::{HybridPreferred, Legacy};
+        for (client_provider, server_provider, bad_client_pin) in [
+            (DimplHybrid, DimplHybrid, true),
+            (DimplHybrid, DimplHybrid, false),
+            (HybridPreferred, HybridPreferred, true),
+            (HybridPreferred, HybridPreferred, false),
+            (HybridPreferred, Legacy, true),
+            (Legacy, HybridPreferred, false),
+        ] {
             let (a, b) = connected_socket_pair().await;
             let alice = generate_identity().unwrap();
             let bob = generate_identity().unwrap();
@@ -194,12 +202,12 @@ mod hybrid {
             };
             let client = handshake_client(
                 a,
-                alice.with_provider(DimplHybrid, alice_pin),
+                alice.with_provider(client_provider, alice_pin),
                 default_srtp_profiles(),
             );
             let server = handshake_server(
                 b,
-                bob.with_provider(DimplHybrid, bob_pin),
+                bob.with_provider(server_provider, bob_pin),
                 default_srtp_profiles(),
             );
             let rejected = tokio::time::timeout(Duration::from_secs(3), async {
@@ -214,6 +222,33 @@ mod hybrid {
                 Err(Error::CertificateValidationError(_))
             ));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preferred_timeout_only_retransmits_the_original_offer() {
+        use rvoip_rtp_core::dtls_srtp::DtlsProvider::HybridPreferred;
+        let (a, b) = connected_socket_pair().await;
+        let id = generate_identity()
+            .unwrap()
+            .with_provider(HybridPreferred, [0; 32]);
+        let start = tokio::time::Instant::now();
+        let result = handshake_client(a, id, default_srtp_profiles()).await;
+        assert!(matches!(result, Err(Error::DtlsHandshakeError(_))));
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        let mut buf = [0; 1500];
+        let mut offers = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), b.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        while let Ok(n) = b.try_recv(&mut buf) {
+            // Strip the DTLS record header (its sequence number can change).
+            assert_eq!(buf[0], 22);
+            assert_eq!(buf[13], 1);
+            offers.push(buf[13..n].to_vec());
+        }
+        assert!(offers.len() > 1);
+        assert!(offers.iter().all(|offer| offer == &offers[0]));
     }
 
     #[tokio::test]
@@ -265,4 +300,39 @@ mod hybrid {
         assert!(left.is_err());
         assert!(!matches!(right, Ok(Ok(_))));
     }
+}
+
+#[cfg(feature = "dtls-hybrid")]
+#[tokio::test]
+async fn preferred_uses_strongest_shared_policy_in_both_roles() {
+    use rvoip_rtp_core::dtls_srtp::{dtls_counters, DtlsNegotiation::*, DtlsProvider::*};
+    let before = dtls_counters();
+    for (client, server, want) in [
+        (HybridPreferred, HybridPreferred, X25519MlKem768),
+        (HybridPreferred, DimplHybrid, X25519MlKem768),
+        (DimplHybrid, HybridPreferred, X25519MlKem768),
+        (HybridPreferred, Legacy, Dtls12),
+        (Legacy, HybridPreferred, Dtls12),
+    ] {
+        let (left, right) = connected_socket_pair().await;
+        let a = generate_identity().unwrap();
+        let b = generate_identity().unwrap();
+        let a = a.with_provider(client, b.fingerprint_sha256);
+        let b = b.with_provider(server, a.fingerprint_sha256);
+        let (x, y) = tokio::time::timeout(Duration::from_secs(12), async {
+            tokio::try_join!(
+                handshake_client(left, a, default_srtp_profiles()),
+                handshake_server(right, b, default_srtp_profiles())
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap_or_else(|e| panic!("{client:?} to {server:?}: {e}"));
+        assert_eq!((x.negotiation, y.negotiation), (want, want));
+        assert!(x.client_write_key.key() == y.client_write_key.key());
+        assert!(x.server_write_key.salt() == y.server_write_key.salt());
+    }
+    let after = dtls_counters();
+    assert!(after.hybrid13 >= before.hybrid13 + 6);
+    assert!(after.dtls12 >= before.dtls12 + 4);
 }

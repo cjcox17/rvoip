@@ -177,7 +177,17 @@ async fn run_dtls_srtp_call(
         .await
         .expect("bob accept_call");
 
-    if alice_provider != bob_provider {
+    #[cfg(feature = "dtls-hybrid")]
+    if matches!(
+        (alice_provider, bob_provider),
+        (
+            rvoip_sip::DtlsProvider::Legacy,
+            rvoip_sip::DtlsProvider::DimplHybrid
+        ) | (
+            rvoip_sip::DtlsProvider::DimplHybrid,
+            rvoip_sip::DtlsProvider::Legacy
+        )
+    ) {
         let security_event = |event: &Event| {
             matches!(
                 event,
@@ -258,4 +268,25 @@ async fn hybrid_rejects_a_per_call_plain_rtp_override() {
         peer.try_recv(&mut buf).unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+#[cfg(feature = "dtls-hybrid")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preferred_media_works_with_modern_and_legacy_peers() {
+    use rvoip_sip::DtlsProvider::*;
+    for (a, b) in [
+        (HybridPreferred, HybridPreferred),
+        (HybridPreferred, Legacy),
+        (Legacy, HybridPreferred),
+        (DimplHybrid, HybridPreferred),
+    ] {
+        run_dtls_srtp_call(
+            a,
+            b,
+            DtlsSetupRole::Active,
+            vec![CryptoSuite::AesCm128HmacSha1_80],
+            CryptoSuite::AesCm128HmacSha1_80,
+        )
+        .await;
+    }
 }

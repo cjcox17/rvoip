@@ -6,7 +6,7 @@ remains DTLS 1.2. No browser, phone or carrier is switched automatically.
 ## Local build
 
 Keep the patched dimpl checkout at `../dimpl` relative to the RVoIP repository
-root. This build uses commit `8c656f2` on `fix/212-flight-recovery`. Cargo
+root. This build uses commit `96a11a4` on `feat/stage-4d`. Cargo
 resolves the optional path when loading the workspace, so the checkout must
 exist even for a legacy build. Cargo.lock does not pin the contents of a path
 dependency. Replace the path with a reviewed revision before distribution.
@@ -20,19 +20,34 @@ use rvoip_sip::{Config, DtlsProvider, SrtpKeyingMode};
 
 let mut config = Config::local("alice", 5060)
     .with_srtp_keying(SrtpKeyingMode::DtlsSrtp)
-    .with_dtls_provider(DtlsProvider::DimplHybrid);
+    .with_dtls_provider(DtlsProvider::HybridPreferred);
 config.offer_srtp = true;
 config.srtp_required = true;
 config.validate().unwrap();
 ```
 
-The offered suite list must include AES_CM_128_HMAC_SHA1_80. Hybrid mode
-offers only this SRTP profile and requires DTLS 1.3 with X25519MLKEM768.
-It has no retry with classical key exchange, SDES or plaintext. The SIP
-configuration rejects `accept_plain_rtp_offers` on hybrid endpoints. A
-per-call `with_plain_rtp(true)` request fails before the INVITE is sent. Selecting
-`DtlsProvider::Legacy` explicitly or removing the provider selection restores
-the existing provider for new coordinators.
+| Provider | Negotiated media key exchange |
+| --- | --- |
+| `Legacy` (default) | Existing DTLS 1.2 stack |
+| `HybridPreferred` | Offers X25519MLKEM768, allows classical DTLS 1.3 and DTLS 1.2 |
+| `DimplHybrid` | Requires DTLS 1.3 with X25519MLKEM768 |
+
+Both opt-in providers require AES_CM_128_HMAC_SHA1_80 and offer only that
+SRTP profile. Both reject `accept_plain_rtp_offers` and per-call plaintext
+overrides before sending an INVITE. Preferred negotiates in one handshake.
+A failed handshake, invalid pin or timeout never starts a weaker attempt.
+A peer may select a classical group. Use the strict provider wherever
+hybrid key agreement is mandatory.
+
+The auto server marks its DTLS 1.2 ServerHello when it also supports 1.3.
+An auto client rejects either downgrade sentinel even after a cookie challenge.
+A 1.2-only peer remains interoperable. See [RFC 9147 §5.3](https://www.rfc-editor.org/rfc/rfc9147.html#section-5.3)
+and [RFC 8446 §4.1.3](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.1.3).
+
+Read `DtlsSrtpHandshakeResult.negotiation` after success. The process-local
+`dtls_counters()` snapshot counts completed handshake attempts by result.
+`downgrade_rejections` is a subset of `failed`. Counters are read independently,
+exclude cancelled futures and reset on restart. No export is configured.
 
 ## Security boundary
 
@@ -60,7 +75,7 @@ cargo test --locked -p rvoip-sip -p rvoip --tests --features dtls-hybrid
 ```
 
 The SIP integration test checks installation of both SRTP contexts.
-A mixed-provider call can complete signaling before both peers report
+A strict-to-legacy call can complete signaling before both peers report
 `MediaSecurityFailed`. Treat that event as a failed media connection.
 The shared-socket suite reverses ClientHello fragments and drops a reply.
 The sibling SudoSIP workspace exercises browser media and call lifecycle

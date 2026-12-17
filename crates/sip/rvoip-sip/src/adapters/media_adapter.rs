@@ -5793,7 +5793,7 @@ impl MediaAdapter {
         // WebRTC; the answer is validated against this offer.
         let plain_rtp = session.plain_rtp_offer;
         #[cfg(feature = "dtls-hybrid")]
-        if plain_rtp && self.dtls_provider == crate::DtlsProvider::DimplHybrid {
+        if plain_rtp && self.dtls_provider != crate::DtlsProvider::Legacy {
             return Err(SessionError::MediaError(
                 "Hybrid DTLS forbids per-call plain RTP offers".into(),
             ));
