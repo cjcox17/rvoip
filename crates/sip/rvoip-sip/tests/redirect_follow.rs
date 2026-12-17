@@ -32,8 +32,6 @@ use rvoip_sip_core::types::headers::HeaderValue;
 
 use rvoip_sip_dialog::transaction::utils::response_builders::create_response;
 
-const REDIRECTOR_PORT: u16 = 35200;
-const ACCEPTOR_PORT: u16 = 35201;
 const CLIENT_PORT: u16 = 35202;
 const UAS_REDIRECT_PORT: u16 = 35203;
 
@@ -272,11 +270,16 @@ async fn uac_follows_302_and_reissues_invite_to_new_contact() {
         .try_init();
 
     // --- Mock redirector (port A): answer first INVITE with 302 → Contact: sip:bob@127.0.0.1:B ---
+    // Hold both loopback sockets throughout the test. A parallel media test
+    // can otherwise occupy a fixed port before the redirect arrives.
     let redirector_sock = Arc::new(
-        UdpSocket::bind(format!("127.0.0.1:{}", REDIRECTOR_PORT))
+        UdpSocket::bind("127.0.0.1:0")
             .await
             .expect("redirector bind"),
     );
+    let acceptor_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("acceptor bind"));
+    let redirector_port = redirector_sock.local_addr().unwrap().port();
+    let acceptor_port = acceptor_sock.local_addr().unwrap().port();
     let redirector_invites = Arc::new(AtomicU32::new(0));
     let redirector_sock_task = redirector_sock.clone();
     let redirector_invites_task = redirector_invites.clone();
@@ -299,8 +302,7 @@ async fn uac_follows_302_and_reissues_invite_to_new_contact() {
                 Method::Invite => {
                     redirector_invites_task.fetch_add(1, Ordering::SeqCst);
                     let mut resp = create_response(&request, StatusCode::MovedTemporarily);
-                    // Contact: <sip:bob@127.0.0.1:ACCEPTOR_PORT>
-                    let contact_val = format!("<sip:bob@127.0.0.1:{}>", ACCEPTOR_PORT);
+                    let contact_val = format!("<sip:bob@127.0.0.1:{acceptor_port}>");
                     resp.headers.push(TypedHeader::Other(
                         HeaderName::Contact,
                         HeaderValue::Raw(contact_val.into_bytes()),
@@ -317,11 +319,6 @@ async fn uac_follows_302_and_reissues_invite_to_new_contact() {
     });
 
     // --- Mock acceptor (port B): count the re-issued INVITE, reject with 486 ---
-    let acceptor_sock = Arc::new(
-        UdpSocket::bind(format!("127.0.0.1:{}", ACCEPTOR_PORT))
-            .await
-            .expect("acceptor bind"),
-    );
     let acceptor_invites = Arc::new(AtomicU32::new(0));
     let acceptor_sock_task = acceptor_sock.clone();
     let acceptor_invites_task = acceptor_invites.clone();
@@ -357,7 +354,7 @@ async fn uac_follows_302_and_reissues_invite_to_new_contact() {
 
     let peer = StreamPeer::with_config(config).await.expect("peer");
     let _call_id = peer
-        .invite(format!("sip:bob@127.0.0.1:{}", REDIRECTOR_PORT))
+        .invite(format!("sip:bob@127.0.0.1:{redirector_port}"))
         .send()
         .await
         .expect("invite.send()");

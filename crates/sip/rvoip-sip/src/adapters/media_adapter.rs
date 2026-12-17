@@ -3448,6 +3448,17 @@ impl MediaAdapter {
                 )
             }
         };
+        // A bundled video section can negotiate MID while our audio RTP
+        // packets have no MID extension. Identify audio by its actual wire
+        // SSRC so the browser can demultiplex both streams on this transport.
+        let mut answer = answer;
+        if !video.is_empty() {
+            let media = self.lane_owned_media(session)?;
+            if let Some(rtp) = self.controller.get_rtp_session(&media.dialog_id).await {
+                let ssrc = rtp.lock().await.get_ssrc();
+                answer = crate::adapters::sdp_sections::announce_audio_ssrc(&answer, ssrc);
+            }
+        }
         // The negotiation is only staged here: the video becomes the
         // session's when it commits, and is dropped when it is discarded.
         if self.video_config.is_some() {

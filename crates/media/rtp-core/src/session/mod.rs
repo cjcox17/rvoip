@@ -109,6 +109,33 @@ fn compact_ntp_rtt_ms(last_sender_report: u32, delay_since_last_report: u32) -> 
     Some(f64::from(elapsed) * 1_000.0 / 65_536.0)
 }
 
+/// Pair a wall-clock sample with its monotonic midpoint. A thread can be
+/// descheduled between reads, so retry a wide bracket and keep the tightest.
+/// Bound retries even if the host remains busy.
+fn report_clocks<T>(mut sample: impl FnMut() -> (Instant, T, Instant)) -> (Instant, T) {
+    let mut best = sample();
+    for _ in 0..3 {
+        if best.2.duration_since(best.0) <= Duration::from_micros(5) {
+            break;
+        }
+        let other = sample();
+        if other.2.duration_since(other.0) < best.2.duration_since(best.0) {
+            best = other;
+        }
+    }
+    (best.0 + best.2.duration_since(best.0) / 2, best.1)
+}
+
+fn sender_report_time() -> (Instant, crate::packet::rtcp::NtpTimestamp) {
+    report_clocks(|| {
+        (
+            Instant::now(),
+            crate::packet::rtcp::NtpTimestamp::now(),
+            Instant::now(),
+        )
+    })
+}
+
 /// RTP timestamp of "now" derived from the wall clock. Only used when a
 /// sender report must be produced before any media packet anchored the
 /// session's RTP clock.
@@ -802,19 +829,16 @@ impl RtcpReporter {
         bye: Option<crate::packet::rtcp::RtcpGoodbye>,
         periodic: bool,
     ) -> crate::packet::rtcp::RtcpCompoundPacket {
-        use crate::packet::rtcp::{
-            NtpTimestamp, RtcpCompoundPacket, RtcpReceiverReport, RtcpSenderReport,
-        };
+        use crate::packet::rtcp::{RtcpCompoundPacket, RtcpReceiverReport, RtcpSenderReport};
 
         let (packets, octets) = sender_report_totals(&self.stats, &self.sender_octets);
         let report_blocks = take_rtcp_report_blocks(&self.streams);
         let mut generator = self.generator.lock();
         generator.set_sent_totals(packets, octets);
         let mut compound = if generator.we_sent() {
-            // Capture the wall clock once so the NTP and RTP timestamps
+            // Pair the clocks so the NTP and RTP timestamps
             // describe the same instant.
-            let at = Instant::now();
-            let ntp_timestamp = NtpTimestamp::now();
+            let (at, ntp_timestamp) = sender_report_time();
             let rtp_timestamp = self.packet_sender.sr_rtp_timestamp(at).unwrap_or_else(|| {
                 wallclock_rtp_timestamp(self.clock_rate.load(Ordering::Relaxed))
             });
@@ -2411,9 +2435,9 @@ impl RtpSession {
 
         // RFC 3550 §6.4.1: the RTP timestamp names the same instant as the
         // NTP timestamp, on the media clock — the last sent media timestamp
-        // extrapolated to now. Capture the wall clock once for both.
-        let at = Instant::now();
-        sr.ntp_timestamp = crate::packet::rtcp::NtpTimestamp::now();
+        // extrapolated to now. Pair the clocks for both.
+        let (at, ntp_timestamp) = sender_report_time();
+        sr.ntp_timestamp = ntp_timestamp;
         sr.rtp_timestamp = self
             .packet_sender
             .sr_rtp_timestamp(at)
@@ -3780,6 +3804,21 @@ mod tests {
         })
         .await
         .ok()
+    }
+
+    #[test]
+    fn report_clocks_retry_scheduler_delay_and_bound_work() {
+        let start = Instant::now();
+        for (widths, want) in [(&[500, 2][..], 2), (&[60, 30, 40, 90][..], 30)] {
+            let mut widths = widths.iter();
+            let (at, selected) = report_clocks(|| {
+                let width = *widths.next().unwrap();
+                (start, width, start + Duration::from_micros(width))
+            });
+            assert_eq!(selected, want);
+            assert_eq!(at, start + Duration::from_micros(want / 2));
+            assert!(widths.next().is_none());
+        }
     }
 
     fn ntp_secs(ntp: crate::packet::rtcp::NtpTimestamp) -> f64 {

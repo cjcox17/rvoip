@@ -108,6 +108,29 @@ fn join(session: &[&str], sections: Vec<Vec<String>>) -> String {
     out
 }
 
+/// Bind bundled audio to the sender without changing any video SSRCs.
+pub(super) fn announce_audio_ssrc(sdp: &str, ssrc: u32) -> String {
+    let (session, sections) = split(sdp);
+    let mut announced = false;
+    let sections = sections
+        .into_iter()
+        .map(|section| {
+            let mut lines: Vec<String> =
+                section.lines.iter().map(|line| line.to_string()).collect();
+            if !announced && section.is_audio() && !section.port_is_zero() {
+                announced = true;
+                if !section.lines.iter().any(|line| {
+                    matches!(*line, "a=inactive" | "a=recvonly") || line.starts_with("a=ssrc:")
+                }) {
+                    lines.push(format!("a=ssrc:{ssrc} cname:rvoip"));
+                }
+            }
+            lines
+        })
+        .collect();
+    join(&session, sections)
+}
+
 /// The negotiated section's lines, carrying `mid` when the layout names one
 /// and the adapter's section does not.
 fn negotiated_lines(built: &Section<'_>, mid: Option<&str>) -> Vec<String> {
@@ -346,6 +369,21 @@ fn rebundled_lines(section: &Section<'_>, built: &Section<'_>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_identifies_the_sending_audio_section_once() {
+        let video = "m=video 5000 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\na=ssrc:77 cname:rvoip\r\n";
+        let audio = "m=audio 5000 UDP/TLS/RTP/SAVPF 0\r\na=mid:0\r\n";
+        let answer = format!("v=0\r\na=group:BUNDLE 1 0\r\n{video}{audio}");
+        let tagged = announce_audio_ssrc(&answer, 42);
+        assert_eq!(tagged, format!("{answer}a=ssrc:42 cname:rvoip\r\n"));
+        assert_eq!(announce_audio_ssrc(&tagged, 42), tagged);
+        for direction in ["inactive", "recvonly"] {
+            let held = format!("{answer}a={direction}\r\n");
+            assert_eq!(announce_audio_ssrc(&held, 42), held);
+        }
+    }
+
     use rvoip_sip_core::types::sdp::SdpSession;
     use std::str::FromStr;
 
