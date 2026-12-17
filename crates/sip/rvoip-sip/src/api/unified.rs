@@ -5734,7 +5734,8 @@ impl Config {
         }
         #[cfg(feature = "dtls-hybrid")]
         if self.dtls_provider == crate::DtlsProvider::DimplHybrid
-            && (!self.offer_srtp
+            && (self.accept_plain_rtp_offers
+                || !self.offer_srtp
                 || !self.srtp_required
                 || self.srtp_keying != SrtpKeyingMode::DtlsSrtp
                 || !self

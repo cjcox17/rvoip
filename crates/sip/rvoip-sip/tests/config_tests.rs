@@ -713,6 +713,9 @@ fn hybrid_requires_explicit_selection_mandatory_dtls_and_common_profile() {
     assert!(config.validate().is_err());
     config.srtp_offered_suites = vec![CryptoSuite::AesCm128HmacSha1_80];
     config.validate().unwrap();
+    config.accept_plain_rtp_offers = true;
+    assert!(config.validate().is_err());
+    config.accept_plain_rtp_offers = false;
     config.srtp_required = false;
     assert!(config.validate().is_err());
 }

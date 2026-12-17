@@ -119,3 +119,79 @@ async fn check_bridge(provider: DtlsProvider) {
         client_result.local_fingerprint_sha256
     );
 }
+
+#[cfg(feature = "dtls-hybrid")]
+#[tokio::test]
+async fn hybrid_recovers_from_reordering_and_loss_on_shared_sockets() {
+    use tokio::net::UdpSocket;
+    let bind = || RtpTransportConfig {
+        local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+        ..RtpTransportConfig::default()
+    };
+    let a = UdpRtpTransport::new(bind()).await.unwrap();
+    let b = UdpRtpTransport::new(bind()).await.unwrap();
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let left = a.local_rtp_addr().unwrap();
+    let right = b.local_rtp_addr().unwrap();
+    for endpoint in [&a, &b] {
+        endpoint
+            .set_remote_rtp_addr(relay.local_addr().unwrap())
+            .await;
+    }
+    let alice = generate_identity().unwrap();
+    let bob = generate_identity().unwrap();
+    let alice = alice.with_provider(DtlsProvider::DimplHybrid, bob.fingerprint_sha256);
+    let bob = bob.with_provider(DtlsProvider::DimplHybrid, alice.fingerprint_sha256);
+    let mut reordered = false;
+    let mut dropped = false;
+    let mut held = None;
+    let mut buf = [0; 65536];
+    let exchange = async {
+        tokio::try_join!(
+            handshake_client(
+                a.dtls_conn_adapter().unwrap(),
+                alice,
+                default_srtp_profiles()
+            ),
+            handshake_server(b.dtls_conn_adapter().unwrap(), bob, default_srtp_profiles())
+        )
+    };
+    tokio::pin!(exchange);
+    let (client, server) = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            tokio::select! {
+                result = &mut exchange => break result.unwrap(),
+                packet = relay.recv_from(&mut buf) => {
+                    let (n,from) = packet.unwrap();
+                    assert!(n <= 1200, "DTLS exceeded its configured MTU");
+                    if from == left {
+                        // Reverse the first two ClientHello fragments.
+                        if !reordered && held.is_none() {
+                            held = Some(buf[..n].to_vec());
+                            continue;
+                        }
+                        relay.send_to(&buf[..n],right).await.unwrap();
+                        if let Some(first) = held.take() {
+                            assert_eq!((first[13],buf[13]),(1,1));
+                            assert_ne!(&first[19..22], &buf[19..22]);
+                            relay.send_to(&first,right).await.unwrap();
+                            reordered = true;
+                        }
+                    } else {
+                        assert_eq!(from,right);
+                        if !dropped {
+                            dropped = true;
+                            continue;
+                        }
+                        relay.send_to(&buf[..n],left).await.unwrap();
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(reordered && dropped);
+    assert!(client.client_write_key.key() == server.client_write_key.key());
+    assert!(client.server_write_key.key() == server.server_write_key.key());
+}

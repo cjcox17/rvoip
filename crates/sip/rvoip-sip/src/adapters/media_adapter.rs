@@ -5792,6 +5792,12 @@ impl MediaAdapter {
         // advertise ICE/DTLS-SRTP/SDES even when the endpoint is configured for
         // WebRTC; the answer is validated against this offer.
         let plain_rtp = session.plain_rtp_offer;
+        #[cfg(feature = "dtls-hybrid")]
+        if plain_rtp && self.dtls_provider == crate::DtlsProvider::DimplHybrid {
+            return Err(SessionError::MediaError(
+                "Hybrid DTLS forbids per-call plain RTP offers".into(),
+            ));
+        }
         let ice_material = if !plain_rtp
             && self.ice_policy != crate::adapters::ice_adapter::SipIcePolicy::Disabled
         {

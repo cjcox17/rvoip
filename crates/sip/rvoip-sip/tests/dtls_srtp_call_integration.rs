@@ -231,3 +231,31 @@ async fn run_dtls_srtp_call(
     alice.terminate_current_session().await.ok();
     tokio::time::sleep(Duration::from_millis(200)).await;
 }
+
+#[cfg(feature = "dtls-hybrid")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hybrid_rejects_a_per_call_plain_rtp_override() {
+    let mut config = Config::local("alice", reserve_loopback_port())
+        .with_srtp_keying(SrtpKeyingMode::DtlsSrtp)
+        .with_dtls_provider(rvoip_sip::DtlsProvider::DimplHybrid);
+    config.offer_srtp = true;
+    config.srtp_required = true;
+    let alice = UnifiedCoordinator::new(config).await.unwrap();
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = format!("sip:bob@{}", peer.local_addr().unwrap());
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        alice
+            .invite(Some("sip:alice@127.0.0.1".to_string()), target)
+            .with_plain_rtp(true)
+            .send(),
+    )
+    .await
+    .unwrap();
+    assert!(result.is_err(), "plaintext override unexpectedly accepted");
+    let mut buf = [0; 2048];
+    assert_eq!(
+        peer.try_recv(&mut buf).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

@@ -1,6 +1,6 @@
 # DTLS-SRTP providers in RVoIP
 
-Stages 4A and 4B add provider selection and a local hybrid option. The default
+The SIP media controller supports an opt-in hybrid provider. The default
 remains DTLS 1.2. No browser, phone or carrier is switched automatically.
 
 ## Local build
@@ -28,7 +28,9 @@ config.validate().unwrap();
 
 The offered suite list must include AES_CM_128_HMAC_SHA1_80. Hybrid mode
 offers only this SRTP profile and requires DTLS 1.3 with X25519MLKEM768.
-It has no retry with classical key exchange, SDES or plaintext. Selecting
+It has no retry with classical key exchange, SDES or plaintext. The SIP
+configuration rejects `accept_plain_rtp_offers` on hybrid endpoints. A
+per-call `with_plain_rtp(true)` request fails before the INVITE is sent. Selecting
 `DtlsProvider::Legacy` explicitly or removing the provider selection restores
 the existing provider for new coordinators.
 
@@ -58,5 +60,8 @@ cargo test --locked -p rvoip-sip -p rvoip --tests --features dtls-hybrid
 ```
 
 The SIP integration test checks installation of both SRTP contexts.
-Stage 4C remains a separate decision covering real media and call lifecycle
-validation, including browser interoperability.
+A mixed-provider call can complete signaling before both peers report
+`MediaSecurityFailed`. Treat that event as a failed media connection.
+The shared-socket suite reverses ClientHello fragments and drops a reply.
+The sibling SudoSIP workspace exercises browser media and call lifecycle
+under its opt-in `sudosip-node/dtls-hybrid` test feature.
