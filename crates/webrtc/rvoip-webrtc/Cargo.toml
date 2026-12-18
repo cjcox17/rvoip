@@ -28,17 +28,16 @@ client-cpal = ["comprehensive", "dep:cpal", "dep:opus"]
 # (pure Rust). Concrete encoder backends are gated separately so users
 # can pick the codec they need without pulling both native deps.
 client-video = ["comprehensive"]
-# D3b — VP8 encoder via `vpx-encode` (libvpx). Camera capture via `nokhwa`.
+# D3b — VP8 encoder via `vpx-encode` (libvpx).
 # Native deps: `libvpx` on the build machine (e.g. `brew install libvpx`).
 # `env-libvpx-sys` is pulled in with the `generate` feature so bindgen
 # adapts to whichever libvpx version is installed locally.
-client-video-vp8 = ["client-video", "dep:vpx-encode", "dep:env-libvpx-sys", "dep:nokhwa"]
-# D3c — H.264 encoder via `openh264`. Camera capture via `nokhwa`.
-# Native deps: `nokhwa` requires platform camera frameworks (AVFoundation
-# on macOS, V4L2 on Linux). `openh264` fetches a BSD-licensed binary at
+client-video-vp8 = ["client-video", "dep:vpx-encode", "dep:env-libvpx-sys"]
+# D3c — H.264 encoder via `openh264`.
+# `openh264` fetches a BSD-licensed binary at
 # build time — see <https://github.com/cisco/openh264>.
-client-video-h264 = ["client-video", "dep:openh264", "dep:nokhwa"]
-tls-rustls = ["dep:axum-server", "dep:tokio-rustls", "dep:rustls", "dep:rustls-pemfile", "dep:webpki-roots"]
+client-video-h264 = ["client-video", "dep:openh264"]
+tls-rustls = ["dep:axum-server", "dep:tokio-rustls", "dep:rustls", "dep:webpki-roots"]
 # Headless-Chromium driven interop test (dev-only; needs Chromium binary on PATH).
 interop-browser = ["signaling-whip", "signaling-ws", "dep:chromiumoxide"]
 # Long-running soak test (default 60s; set SOAK_SECS=3600 for the full 1h run).
@@ -96,22 +95,19 @@ tokio-tungstenite = { workspace = true, optional = true, features = ["rustls-tls
 zeroize.workspace = true
 axum-server = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
-rustls-pemfile = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 chromiumoxide = { workspace = true, optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
 
 # D3a — cpal microphone/speaker + opus encoder. Both pinned to the same
-# versions audio-core (`cpal = "0.15"`) and media-core (`opus = "0.3"`)
+# versions audio-core (`cpal = "0.15"`) and media-core (`opus = "0.4"`)
 # already use, so cargo resolves a single copy across the workspace.
 cpal = { version = "0.15", optional = true }
-opus = { version = "0.3", optional = true }
+opus = { version = "0.4", optional = true }
 
-# D3b/c — video encoder + camera capture (all optional).
-# `nokhwa` 0.10 with `input-native` for cross-platform camera capture.
+# D3b/c — video encoders (all optional).
 # `vpx-encode` 0.7 wraps libvpx for VP8/VP9 encoding.
 # `openh264` 0.9 wraps Cisco's BSD-licensed H.264 encoder.
-nokhwa = { version = "0.10", default-features = false, features = ["input-native"], optional = true }
 vpx-encode = { version = "0.6", optional = true }
 # `env-libvpx-sys` ships pre-generated bindings only for older libvpx
 # versions; on macOS we install libvpx 1.16 from homebrew which doesn't
@@ -145,8 +141,8 @@ rvoip-harness = { workspace = true }
 rvoip-rtp-core.workspace = true
 rand = { workspace = true }
 tokio-util.workspace = true
-turn-server = { package = "turn", version = "0.11.0" }
-webrtc-util = { version = "0.12.0", features = ["conn", "vnet"] }
+turn-server = { package = "turn", version = "0.17.4" }
+webrtc-util = { version = "0.17.4", features = ["conn", "vnet"] }
 
 [[test]]
 name = "webrtc_bridge_e2e"

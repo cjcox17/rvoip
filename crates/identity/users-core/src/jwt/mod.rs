@@ -3,7 +3,11 @@
 use crate::{Error, Result, User};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use rsa::{pkcs1::DecodeRsaPrivateKey, pkcs8::DecodePrivateKey, traits::PublicKeyParts};
+use rsa::{
+    pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey},
+    pkcs8::DecodePrivateKey,
+    traits::PublicKeyParts,
+};
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
@@ -14,6 +18,7 @@ pub struct JwtIssuer {
     encoding_key: Arc<EncodingKey>,
     decoding_key: Arc<DecodingKey>,
     header: Header,
+    rsa_public_key: Option<rsa::PublicKey>,
 }
 
 /// JWT claims for user tokens
@@ -254,35 +259,48 @@ impl JwtIssuer {
             }
         }
 
-        let signing_key = config.signing_key.as_ref().unwrap();
-
-        // Create encoding key
-        let encoding_key = match config.algorithm.as_str() {
-            "RS256" => EncodingKey::from_rsa_pem(signing_key.as_bytes())
-                .map_err(|e| Error::Config(format!("Invalid RSA key: {}", e)))?,
-            "HS256" => EncodingKey::from_secret(signing_key.as_bytes())
-                .map_err(|_| Error::Config("Invalid HMAC key".into()))?,
-            _ => {
-                return Err(Error::Config(format!(
-                    "Unsupported algorithm: {}",
-                    config.algorithm
-                )))
-            }
-        };
-
-        let decoding_key = match config.algorithm.as_str() {
-            "RS256" => DecodingKey::from_rsa_pem(signing_key.as_bytes())
-                .map_err(|e| Error::Config(format!("Invalid RSA verification key: {}", e)))?,
-            "HS256" => DecodingKey::from_secret(signing_key.as_bytes())
-                .map_err(|_| Error::Config("Invalid HMAC key".into()))?,
-            _ => unreachable!(),
-        };
-
-        let algorithm = match config.algorithm.as_str() {
-            "RS256" => Algorithm::RS256,
-            "HS256" => Algorithm::HS256,
-            _ => unreachable!(),
-        };
+        let (algorithm, encoding_key, decoding_key, rsa_public_key) =
+            match config.algorithm.as_str() {
+                "RS256" => {
+                    let pem = config
+                        .signing_key
+                        .take()
+                        .ok_or_else(|| Error::Config("Missing RSA signing key".into()))?;
+                    let key = rsa::PrivateKey::from_pkcs8_pem(&pem)
+                        .or_else(|_| rsa::PrivateKey::from_pkcs1_pem(&pem))
+                        .map_err(|_| Error::Config("Invalid RSA signing key".into()))?;
+                    key.validate()
+                        .map_err(|_| Error::Config("Invalid RSA key components".into()))?;
+                    let der = key
+                        .to_pkcs1_der()
+                        .map_err(|_| Error::Config("Cannot encode RSA signing key".into()))?;
+                    let public = key.to_public_key();
+                    let verification = DecodingKey::from_rsa_raw_components(
+                        &public.n().to_be_bytes_trimmed_vartime(),
+                        &public.e().to_be_bytes_trimmed_vartime(),
+                    );
+                    (
+                        Algorithm::RS256,
+                        EncodingKey::from_rsa_der(der.as_bytes()),
+                        verification,
+                        Some(public),
+                    )
+                }
+                "HS256" => {
+                    let secret = config.signing_key.as_ref().unwrap().as_bytes();
+                    let encoding = EncodingKey::from_secret(secret)
+                        .map_err(|_| Error::Config("Invalid HMAC key".into()))?;
+                    let decoding = DecodingKey::from_secret(secret)
+                        .map_err(|_| Error::Config("Invalid HMAC key".into()))?;
+                    (Algorithm::HS256, encoding, decoding, None)
+                }
+                _ => {
+                    return Err(Error::Config(format!(
+                        "Unsupported algorithm: {}",
+                        config.algorithm
+                    )))
+                }
+            };
 
         let mut header = Header::new(algorithm);
         header.kid = Some("users-core-2024".to_string());
@@ -292,6 +310,7 @@ impl JwtIssuer {
             encoding_key: Arc::new(encoding_key),
             decoding_key: Arc::new(decoding_key),
             header,
+            rsa_public_key,
         })
     }
 
@@ -407,21 +426,17 @@ impl JwtIssuer {
             )));
         }
 
-        let signing_key = self.config.signing_key.as_ref().ok_or_else(|| {
-            Error::Config("RS256 public JWK requires the configured signing key".to_string())
+        let public_key = self.rsa_public_key.as_ref().ok_or_else(|| {
+            Error::Config("RS256 public JWK requires an RSA public key".to_string())
         })?;
-        let private_key = rsa::RsaPrivateKey::from_pkcs8_pem(signing_key)
-            .or_else(|_| rsa::RsaPrivateKey::from_pkcs1_pem(signing_key))
-            .map_err(|err| Error::Config(format!("invalid RSA signing key for JWK: {err}")))?;
-        let public_key = private_key.to_public_key();
 
         Ok(serde_json::json!({
             "kty": "RSA",
             "use": "sig",
             "kid": self.header.kid.as_ref().unwrap(),
             "alg": self.config.algorithm,
-            "n": URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be()),
-            "e": URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be()),
+            "n": URL_SAFE_NO_PAD.encode(public_key.n().to_be_bytes_trimmed_vartime()),
+            "e": URL_SAFE_NO_PAD.encode(public_key.e().to_be_bytes_trimmed_vartime()),
         }))
     }
 
@@ -458,6 +473,36 @@ impl JwtIssuer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rsa_signs_and_verifies_with_both_private_key_formats_and_public_jwk() {
+        use rsa::{
+            pkcs8::{EncodePrivateKey, LineEnding},
+            Generate,
+        };
+        let key = rsa::PrivateKey::generate();
+        for pem in [
+            key.to_pkcs1_pem(LineEnding::LF).unwrap(),
+            key.to_pkcs8_pem(LineEnding::LF).unwrap(),
+        ] {
+            let issuer = JwtIssuer::new(
+                JwtConfig::new("test", vec!["api".into()])
+                    .with_algorithm("RS256")
+                    .with_signing_key(pem.to_string()),
+            )
+            .unwrap();
+            let token = issuer.create_access_token(&test_user()).unwrap();
+            issuer.validate_access_token(&token).unwrap();
+            let jwk = issuer.public_key_jwk().unwrap();
+            assert_eq!(jwk["e"], "AQAB");
+            assert!(jwk.get("d").is_none());
+            let verifier =
+                DecodingKey::from_rsa_components(jwk["n"].as_str().unwrap(), "AQAB").unwrap();
+            let mut validation = Validation::new(Algorithm::RS256);
+            validation.set_audience(&["api"]);
+            decode::<UserClaims>(&token, &verifier, &validation).unwrap();
+        }
+    }
 
     fn configured_issuer(tenant: Option<&str>) -> JwtIssuer {
         JwtIssuer::new(JwtConfig {

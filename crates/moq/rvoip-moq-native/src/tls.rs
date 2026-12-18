@@ -4,12 +4,12 @@
 use anyhow::Context;
 use clap::{Parser, ValueEnum};
 use ring::digest::{digest, SHA256};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::RootCertStore;
 use std::fs;
-use std::io::{self, Cursor, Read};
+use std::io::Read;
 use std::path;
 use std::sync::Arc;
 
@@ -221,9 +221,9 @@ impl Args {
 fn load_server_roots(paths: &[path::PathBuf]) -> anyhow::Result<RootCertStore> {
     if paths.is_empty() {
         let mut roots = RootCertStore::empty();
-        for cert in
-            rustls_native_certs::load_native_certs().context("could not load platform certs")?
-        {
+        let platform = rustls_native_certs::load_native_certs();
+        anyhow::ensure!(platform.errors.is_empty(), "could not load platform certs");
+        for cert in platform.certs {
             roots.add(cert).context("failed to add platform root")?;
         }
         Ok(roots)
@@ -255,8 +255,7 @@ fn load_certificates(
 ) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     let file = fs::File::open(path)
         .with_context(|| format!("failed to open {description}: {}", path.display()))?;
-    let mut reader = io::BufReader::new(file);
-    let certificates = rustls_pemfile::certs(&mut reader)
+    let certificates = CertificateDer::pem_reader_iter(file)
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("failed to read {description}: {}", path.display()))?;
     anyhow::ensure!(
@@ -275,7 +274,9 @@ fn load_private_key(
         .with_context(|| format!("failed to open {description}: {}", path.display()))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    rustls_pemfile::private_key(&mut Cursor::new(bytes))?
+    PrivateKeyDer::pem_slice_iter(&bytes)
+        .next()
+        .transpose()?
         .with_context(|| format!("missing {description}: {}", path.display()))
 }
 

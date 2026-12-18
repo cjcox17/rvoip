@@ -379,7 +379,7 @@ availability, not a blanket production-readiness statement.
 | NAT traversal | Developer preview | STUN-discovered advertised addresses, with the mapping learned on the live RTP socket | [`rvoip-sip`](crates/sip/rvoip-sip) |
 | G.729A/G.729AB | Developer preview | Fully integrated optional path: PT 18 SDP/Annex B negotiation, RTP encode/decode, G.711 transcoding, Asterisk/FreeSWITCH matrix coverage | [Compatibility matrix](crates/sip/rvoip-sip/docs/COMPATIBILITY_MATRIX.md) |
 | AMR-NB and AMR-WB | Developer preview | Bit-exact against the 3GPP reference over committed fixtures, RFC 4867 octet-aligned and bandwidth-efficient framing, DTX, CMR and mode negotiation, live calls through Asterisk, FreeSWITCH, Kamailio, OpenSIPS | [AMR status](crates/media/codec-core/docs/AMR_IMPLEMENTATION_STATUS.md) |
-| Opus and G.722 | Developer preview | Feature-gated codec/media support; Opus needs libopus on the build host | [`rvoip-media-core`](crates/media/media-core) |
+| Opus and G.722 | Developer preview | Feature-gated codec/media support; Opus builds bundled libopus with CMake and a C compiler | [`rvoip-media-core`](crates/media/media-core) |
 | OS audio devices | Developer preview | Microphone/speaker bridge, drift-free pacing, resampling, jitter buffering, mute-as-silence, VU metering | [`02-softphone-audio`](examples/02-softphone-audio) |
 | Conference mixing | Developer preview | Lower-level N-way/N-1 mixing and conference monitoring primitives | [Media README](crates/media/media-core/README.md) |
 

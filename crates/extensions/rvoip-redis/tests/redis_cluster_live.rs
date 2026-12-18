@@ -530,7 +530,18 @@ async fn docker_cluster_follows_moved_after_cached_topology_changes() {
     let (namespace, slot, source) = (0..16_384)
         .find_map(|candidate| {
             let namespace = format!("{base_namespace}:{candidate}");
-            let slot = redis::cluster_routing::get_slot(digest_slot_key(&namespace).as_bytes());
+            let slot = fixture
+                .redis_cli(
+                    nodes[0].port,
+                    &[
+                        "CLUSTER".into(),
+                        "KEYSLOT".into(),
+                        digest_slot_key(&namespace),
+                    ],
+                )
+                .trim()
+                .parse::<u16>()
+                .expect("Redis must return a numeric cluster slot");
             let source = nodes
                 .iter()
                 .find(|node| node.owns(slot))

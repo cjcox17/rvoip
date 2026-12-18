@@ -11,7 +11,11 @@ use users_core::{
 
 async fn live_store() -> Option<PostgresUserStore> {
     let url = std::env::var("RVOIP_USERS_POSTGRES_URL").ok()?;
-    PostgresUserStore::new(&url).await.ok()
+    Some(
+        PostgresUserStore::new(&url)
+            .await
+            .expect("configured PostgreSQL test store must initialize"),
+    )
 }
 
 #[tokio::test]

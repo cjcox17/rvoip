@@ -85,8 +85,8 @@ impl AuthSecurityStore for SqliteUserStore {
         )
         .bind(jti)
         .bind(user_id)
-        .bind(expires_at)
-        .bind(Utc::now())
+        .bind(crate::db_time::encode(expires_at)?)
+        .bind(crate::db_time::encode(Utc::now())?)
         .execute(self.pool())
         .await?;
         Ok(())
@@ -101,7 +101,9 @@ impl AuthSecurityStore for SqliteUserStore {
         let Some(row) = row else {
             return Err(Error::InvalidCredentials);
         };
-        let revoked_at: Option<DateTime<Utc>> = row.get("revoked_at");
+        let revoked_at: Option<DateTime<Utc>> = row
+            .get::<Option<_>, _>("revoked_at")
+            .map(crate::db_time::decode);
         if revoked_at.is_some() {
             return Err(Error::InvalidCredentials);
         }
@@ -110,7 +112,7 @@ impl AuthSecurityStore for SqliteUserStore {
 
     async fn revoke_refresh_tokens_for_user(&self, user_id: &str) -> Result<()> {
         query("UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL")
-            .bind(Utc::now())
+            .bind(crate::db_time::encode(Utc::now())?)
             .bind(user_id)
             .execute(self.pool())
             .await?;
@@ -133,8 +135,8 @@ impl AuthSecurityStore for SqliteUserStore {
         )
         .bind(jti)
         .bind(user_id)
-        .bind(expires_at)
-        .bind(Utc::now())
+        .bind(crate::db_time::encode(expires_at)?)
+        .bind(crate::db_time::encode(Utc::now())?)
         .execute(self.pool())
         .await?;
         Ok(())
@@ -149,7 +151,7 @@ impl AuthSecurityStore for SqliteUserStore {
             return Ok(false);
         };
 
-        let expires_at: DateTime<Utc> = row.get("expires_at");
+        let expires_at: DateTime<Utc> = crate::db_time::decode(row.get("expires_at"));
         if expires_at > Utc::now() {
             return Ok(true);
         }
@@ -164,7 +166,7 @@ impl AuthSecurityStore for SqliteUserStore {
     async fn update_password_hash(&self, user_id: &str, password_hash: &str) -> Result<()> {
         query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
             .bind(password_hash)
-            .bind(Utc::now())
+            .bind(crate::db_time::encode(Utc::now())?)
             .bind(user_id)
             .execute(self.pool())
             .await?;
@@ -173,7 +175,7 @@ impl AuthSecurityStore for SqliteUserStore {
 
     async fn update_last_login(&self, user_id: &str) -> Result<()> {
         query("UPDATE users SET last_login = ? WHERE id = ?")
-            .bind(Utc::now())
+            .bind(crate::db_time::encode(Utc::now())?)
             .bind(user_id)
             .execute(self.pool())
             .await?;
@@ -197,8 +199,8 @@ impl AuthSecurityStore for SqliteUserStore {
         .bind(&credential.realm)
         .bind(credential.algorithm.as_str())
         .bind(&credential.ha1)
-        .bind(credential.created_at)
-        .bind(credential.updated_at)
+        .bind(crate::db_time::encode(credential.created_at)?)
+        .bind(crate::db_time::encode(credential.updated_at)?)
         .execute(self.pool())
         .await?;
         Ok(())
@@ -257,8 +259,8 @@ impl AuthSecurityStore for PostgresUserStore {
         )
         .bind(jti)
         .bind(user_id)
-        .bind(expires_at)
-        .bind(Utc::now())
+        .bind(crate::db_time::encode(expires_at)?)
+        .bind(crate::db_time::encode(Utc::now())?)
         .execute(self.pool())
         .await?;
         Ok(())
@@ -272,7 +274,9 @@ impl AuthSecurityStore for PostgresUserStore {
         let Some(row) = row else {
             return Err(Error::InvalidCredentials);
         };
-        let revoked_at: Option<DateTime<Utc>> = row.get("revoked_at");
+        let revoked_at: Option<DateTime<Utc>> = row
+            .get::<Option<_>, _>("revoked_at")
+            .map(crate::db_time::decode);
         if revoked_at.is_some() {
             return Err(Error::InvalidCredentials);
         }
@@ -284,7 +288,7 @@ impl AuthSecurityStore for PostgresUserStore {
             "UPDATE refresh_tokens SET revoked_at = $1
              WHERE user_id = $2 AND revoked_at IS NULL",
         )
-        .bind(Utc::now())
+        .bind(crate::db_time::encode(Utc::now())?)
         .bind(user_id)
         .execute(self.pool())
         .await?;
@@ -307,8 +311,8 @@ impl AuthSecurityStore for PostgresUserStore {
         )
         .bind(jti)
         .bind(user_id)
-        .bind(expires_at)
-        .bind(Utc::now())
+        .bind(crate::db_time::encode(expires_at)?)
+        .bind(crate::db_time::encode(Utc::now())?)
         .execute(self.pool())
         .await?;
         Ok(())
@@ -323,7 +327,7 @@ impl AuthSecurityStore for PostgresUserStore {
             return Ok(false);
         };
 
-        let expires_at: DateTime<Utc> = row.get("expires_at");
+        let expires_at: DateTime<Utc> = crate::db_time::decode(row.get("expires_at"));
         if expires_at > Utc::now() {
             return Ok(true);
         }
@@ -338,7 +342,7 @@ impl AuthSecurityStore for PostgresUserStore {
     async fn update_password_hash(&self, user_id: &str, password_hash: &str) -> Result<()> {
         query("UPDATE users SET password_hash = $1, updated_at = $2 WHERE id = $3")
             .bind(password_hash)
-            .bind(Utc::now())
+            .bind(crate::db_time::encode(Utc::now())?)
             .bind(user_id)
             .execute(self.pool())
             .await?;
@@ -347,7 +351,7 @@ impl AuthSecurityStore for PostgresUserStore {
 
     async fn update_last_login(&self, user_id: &str) -> Result<()> {
         query("UPDATE users SET last_login = $1 WHERE id = $2")
-            .bind(Utc::now())
+            .bind(crate::db_time::encode(Utc::now())?)
             .bind(user_id)
             .execute(self.pool())
             .await?;
@@ -371,8 +375,8 @@ impl AuthSecurityStore for PostgresUserStore {
         .bind(&credential.realm)
         .bind(credential.algorithm.as_str())
         .bind(&credential.ha1)
-        .bind(credential.created_at)
-        .bind(credential.updated_at)
+        .bind(crate::db_time::encode(credential.created_at)?)
+        .bind(crate::db_time::encode(credential.updated_at)?)
         .execute(self.pool())
         .await?;
         Ok(())
@@ -425,8 +429,8 @@ fn sqlite_row_to_credential(row: SqliteRow) -> Result<SipDigestCredential> {
         realm: row.get("realm"),
         algorithm: algorithm.parse()?,
         ha1: row.get("ha1"),
-        created_at: row.get("created_at"),
-        updated_at: row.get("updated_at"),
+        created_at: crate::db_time::decode(row.get("created_at")),
+        updated_at: crate::db_time::decode(row.get("updated_at")),
     })
 }
 
@@ -440,7 +444,7 @@ fn postgres_row_to_credential(row: PgRow) -> Result<SipDigestCredential> {
         realm: row.get("realm"),
         algorithm: algorithm.parse()?,
         ha1: row.get("ha1"),
-        created_at: row.get("created_at"),
-        updated_at: row.get("updated_at"),
+        created_at: crate::db_time::decode(row.get("created_at")),
+        updated_at: crate::db_time::decode(row.get("updated_at")),
     })
 }

@@ -32,31 +32,9 @@ all-features = true
 
 # RustSec security-advisory scanning. Enforced in CI (cargo-deny.yml runs
 # `check advisories`) alongside the local beta release gate's `cargo audit`.
-# Accepted transitive advisories are listed in `ignore` with rationale.
 [advisories]
-db-path = "~/.cargo/advisory-db"
-db-urls = ["https://github.com/rustsec/advisory-db"]
-yanked = "warn"
-# Unmaintained advisories are informational here, matching the beta release
-# gate's `cargo audit` (which does not fail the build on them). The ones
-# currently present are all deep transitive: paste, proc-macro-error2,
-# audiopus_sys (via the opus codec) and rustls-pemfile. Tighten to
-# "workspace" or "all" once those transitive stacks are cleaned up.
-unmaintained = "none"
-# Mirrors the accepted-advisory set enforced by the beta release gate
-# (crates/sip/rvoip-sip/scripts/beta_gate.sh -> `cargo audit`). Each is
-# transitive with no fixed upgrade adopted in the currently pinned versions;
-# full rationale is in the gate's security/accepted-advisories.md. Revisit
-# before stable release / when the upstream stacks publish fixes.
-ignore = [
-    # `rsa` — RustSec reports no fixed upgrade. Transitive via users-core
-    # RS256/JWK support and webauthn-rs crypto-glue.
-    "RUSTSEC-2023-0071",
-    # `rustls-webpki` — transitive via the rustls stack. Revisit on the fixed line.
-    "RUSTSEC-2026-0104",
-    "RUSTSEC-2026-0098",
-    "RUSTSEC-2026-0099",
-]
+yanked = "deny"
+unmaintained = "all"
 
 # License compliance — permissive default; revisit when shipping
 # binary releases. The workspace itself publishes under MIT only, but

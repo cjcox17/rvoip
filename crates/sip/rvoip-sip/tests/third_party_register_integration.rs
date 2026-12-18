@@ -23,8 +23,6 @@ use rvoip_sip_core::types::headers::{HeaderAccess, HeaderValue};
 
 use rvoip_sip_dialog::transaction::utils::response_builders::create_response;
 
-const REGISTRAR_PORT: u16 = 35220;
-const CLIENT_PORT: u16 = 35221;
 // Plain URI form expected by dialog-core's RegisterBuilder; the
 // SimpleRequestBuilder wraps it in `<>` on the wire.
 const PROXY_CONTACT_URI: &str = "sip:proxy@127.0.0.1:35221";
@@ -39,13 +37,13 @@ async fn third_party_register_rewrites_from_contact_and_pai_on_wire() {
         .with_max_level(tracing::Level::WARN)
         .try_init();
 
-    let registrar_addr = format!("127.0.0.1:{REGISTRAR_PORT}");
     let sock = Arc::new(
-        UdpSocket::bind(&registrar_addr)
+        UdpSocket::bind("127.0.0.1:0")
             .await
             .expect("mock registrar bind"),
     );
 
+    let registrar_addr = sock.local_addr().unwrap();
     let register_count = Arc::new(AtomicU32::new(0));
     // Capture (from, contact, pai) for each REGISTER.
     let captured = Arc::new(Mutex::new(Vec::<(String, String, Option<String>)>::new()));
@@ -99,17 +97,13 @@ async fn third_party_register_rewrites_from_contact_and_pai_on_wire() {
         }
     });
 
-    let coord = UnifiedCoordinator::new(Config::local("alice", CLIENT_PORT))
+    let coord = UnifiedCoordinator::new(Config::local("alice", 0))
         .await
         .expect("UAC coordinator");
     sleep(Duration::from_millis(150)).await;
 
     let _handle = coord
-        .register(
-            format!("sip:127.0.0.1:{REGISTRAR_PORT}"),
-            "alice",
-            "password",
-        )
+        .register(format!("sip:{registrar_addr}"), "alice", "password")
         .with_from_uri(BEHALF_AOR)
         .with_contact_uri(PROXY_CONTACT_URI)
         .with_raw_header(

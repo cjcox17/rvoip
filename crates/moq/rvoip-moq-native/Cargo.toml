@@ -24,8 +24,7 @@ web-transport = { workspace = true }
 web-transport-quinn = { version = "0.11.8", default-features = false, features = ["ring"] }
 
 rustls = { version = "0.23", features = ["ring"] }
-rustls-pemfile = "2"
-rustls-native-certs = "0.7"
+rustls-native-certs = "0.8"
 quinn = { version = "0.11.9", features = ["ring", "qlog"] }
 ring = "0.17"
 webpki = "0.22"

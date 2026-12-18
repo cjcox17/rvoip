@@ -55,9 +55,11 @@ impl PostgresUserStore {
             password_hash: row.get("password_hash"),
             roles: serde_json::from_str(row.get("roles")).unwrap_or_default(),
             active: row.get("active"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
-            last_login: row.get("last_login"),
+            created_at: crate::db_time::decode(row.get("created_at")),
+            updated_at: crate::db_time::decode(row.get("updated_at")),
+            last_login: row
+                .get::<Option<_>, _>("last_login")
+                .map(crate::db_time::decode),
         }
     }
 }
@@ -129,8 +131,8 @@ impl crate::UserStore for PostgresUserStore {
         .bind(&user.password_hash)
         .bind(&roles_json)
         .bind(user.active)
-        .bind(user.created_at)
-        .bind(user.updated_at)
+        .bind(crate::db_time::encode(user.created_at)?)
+        .bind(crate::db_time::encode(user.updated_at)?)
         .execute(&self.pool)
         .await?;
 
@@ -191,7 +193,7 @@ impl crate::UserStore for PostgresUserStore {
         .bind(&user.display_name)
         .bind(&roles_json)
         .bind(user.active)
-        .bind(user.updated_at)
+        .bind(crate::db_time::encode(user.updated_at)?)
         .bind(id)
         .execute(&self.pool)
         .await?;
@@ -335,8 +337,8 @@ impl crate::ApiKeyStore for PostgresUserStore {
         .bind(&api_key.key_hash)
         .bind(&permissions_json)
         .bind(api_key.active)
-        .bind(api_key.expires_at)
-        .bind(api_key.created_at)
+        .bind(api_key.expires_at.map(crate::db_time::encode).transpose()?)
+        .bind(crate::db_time::encode(api_key.created_at)?)
         .execute(&self.pool)
         .await?;
 
@@ -373,7 +375,7 @@ impl crate::ApiKeyStore for PostgresUserStore {
 
         let now = Utc::now();
         query("UPDATE api_keys SET last_used = $1 WHERE id = $2")
-            .bind(now)
+            .bind(crate::db_time::encode(now)?)
             .bind(&api_key.id)
             .execute(&self.pool)
             .await?;
@@ -425,8 +427,12 @@ fn row_to_api_key(row: PgRow) -> crate::ApiKey {
         key_hash: row.get("key_hash"),
         permissions: serde_json::from_str(row.get("permissions")).unwrap_or_default(),
         active: row.get("active"),
-        expires_at: row.get("expires_at"),
-        last_used: row.get("last_used"),
-        created_at: row.get("created_at"),
+        expires_at: row
+            .get::<Option<_>, _>("expires_at")
+            .map(crate::db_time::decode),
+        last_used: row
+            .get::<Option<_>, _>("last_used")
+            .map(crate::db_time::decode),
+        created_at: crate::db_time::decode(row.get("created_at")),
     }
 }

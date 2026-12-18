@@ -29,7 +29,9 @@ thiserror.workspace = true
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4", "serde"] }
 
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "chrono", "uuid", "json"] }
+# Keep the PostgreSQL driver and Rustls without pulling in MySQL or its RSA stack.
+sqlx-core = { version = "0.8", default-features = false, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "json"] }
+sqlx-postgres = { version = "0.8", default-features = false, features = ["uuid", "json"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }

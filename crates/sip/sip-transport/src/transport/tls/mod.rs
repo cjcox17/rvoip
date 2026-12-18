@@ -17,7 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::rustls::{
     self,
-    pki_types::{CertificateDer, PrivateKeyDer, ServerName},
+    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName},
     server::WebPkiClientVerifier,
     ClientConfig, RootCertStore, ServerConfig,
 };
@@ -2624,7 +2624,7 @@ pub(crate) fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
             error.kind()
         ))
     })?;
-    rustls_pemfile::certs(&mut cert_data.as_slice())
+    CertificateDer::pem_slice_iter(&cert_data)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| {
             let _ = e;
@@ -2647,7 +2647,9 @@ pub(crate) fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
             error.kind()
         ))
     })?;
-    rustls_pemfile::private_key(&mut key_data.as_slice())
+    PrivateKeyDer::pem_slice_iter(&key_data)
+        .next()
+        .transpose()
         .map_err(|e| {
             let _ = e;
             Error::TlsCertificateError("failed to parse private key".to_string())

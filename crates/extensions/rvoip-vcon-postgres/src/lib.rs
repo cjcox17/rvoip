@@ -2,7 +2,8 @@
 
 use async_trait::async_trait;
 use rvoip_vcon::{content_hash, Vcon, VconStore, VconStoreError};
-use sqlx::{postgres::PgPoolOptions, PgPool, Row};
+use sqlx_core::{query::query, row::Row};
+use sqlx_postgres::{PgPool, PgPoolOptions};
 use uuid::Uuid;
 
 pub const MIGRATION_SQL: &str = include_str!("../migrations/0001_vcon_store.sql");
@@ -35,7 +36,7 @@ impl PostgresVconStore {
             if statement.is_empty() {
                 continue;
             }
-            sqlx::query(statement)
+            query(statement)
                 .execute(&self.pool)
                 .await
                 .map_err(to_store_error)?;
@@ -44,7 +45,7 @@ impl PostgresVconStore {
     }
 
     pub async fn content_hash(&self, uuid: &Uuid) -> Result<String, VconStoreError> {
-        let row = sqlx::query("SELECT content_hash FROM rvoip_vcons WHERE uuid = $1")
+        let row = query("SELECT content_hash FROM rvoip_vcons WHERE uuid = $1")
             .bind(uuid)
             .fetch_optional(&self.pool)
             .await
@@ -66,7 +67,7 @@ impl VconStore for PostgresVconStore {
             .map_err(|e| VconStoreError::Backend(format!("serialize vcon: {e}")))?;
         let hash = content_hash(&encoded);
         let handle_url = format!("postgres:vcon/{uuid}");
-        sqlx::query(
+        query(
             "INSERT INTO rvoip_vcons (uuid, handle_url, vcon, content_hash)
              VALUES ($1, $2, $3, $4)",
         )
@@ -90,7 +91,7 @@ impl VconStore for PostgresVconStore {
             .map_err(|e| VconStoreError::Backend(format!("serialize vcon: {e}")))?;
         let hash = content_hash(&encoded);
         let handle_url = format!("postgres:vcon/{uuid}");
-        sqlx::query(
+        query(
             "INSERT INTO rvoip_vcons (uuid, handle_url, vcon, content_hash)
              VALUES ($1, $2, $3, $4)
              ON CONFLICT (uuid) DO UPDATE SET
@@ -112,7 +113,7 @@ impl VconStore for PostgresVconStore {
     }
 
     async fn get(&self, uuid: &Uuid) -> Result<Vcon, VconStoreError> {
-        let row = sqlx::query("SELECT vcon FROM rvoip_vcons WHERE uuid = $1")
+        let row = query("SELECT vcon FROM rvoip_vcons WHERE uuid = $1")
             .bind(uuid)
             .fetch_optional(&self.pool)
             .await
@@ -133,7 +134,7 @@ impl VconStore for PostgresVconStore {
     }
 
     async fn delete(&self, uuid: &Uuid) -> Result<(), VconStoreError> {
-        sqlx::query("DELETE FROM rvoip_vcons WHERE uuid = $1")
+        query("DELETE FROM rvoip_vcons WHERE uuid = $1")
             .bind(uuid)
             .execute(&self.pool)
             .await
@@ -142,7 +143,7 @@ impl VconStore for PostgresVconStore {
     }
 
     async fn len(&self) -> Option<usize> {
-        let row = sqlx::query("SELECT COUNT(*) AS n FROM rvoip_vcons")
+        let row = query("SELECT COUNT(*) AS n FROM rvoip_vcons")
             .fetch_one(&self.pool)
             .await
             .ok()?;
@@ -151,7 +152,7 @@ impl VconStore for PostgresVconStore {
     }
 }
 
-fn to_store_error(err: sqlx::Error) -> VconStoreError {
+fn to_store_error(err: sqlx_core::error::Error) -> VconStoreError {
     VconStoreError::Backend(err.to_string())
 }
 
@@ -181,7 +182,7 @@ mod core_bridge {
                 .map_err(|error| RvoipError::Adapter(format!("invalid vcon JSON: {error}")))?;
             let content_hash = content_hash(&vcon_bytes);
             let url = format!("postgres:vcon/{session_id}/{uuid}");
-            sqlx::query(
+            query(
                 "INSERT INTO rvoip_vcons
                     (uuid, handle_url, tenant_id, conversation_id, session_id, vcon, vcon_bytes, content_hash)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -201,7 +202,7 @@ mod core_bridge {
         }
 
         async fn get(&self, handle: &VconHandle) -> CoreResult<Option<Bytes>> {
-            let row = sqlx::query(
+            let row = query(
                 "SELECT COALESCE(vcon_bytes, vcon_jws) AS vcon_bytes
                  FROM rvoip_vcons WHERE handle_url = $1",
             )
@@ -217,7 +218,7 @@ mod core_bridge {
         }
 
         async fn list_for_session(&self, session_id: &SessionId) -> CoreResult<Vec<VconHandle>> {
-            let rows = sqlx::query(
+            let rows = query(
                 "SELECT handle_url, content_hash
                  FROM rvoip_vcons
                  WHERE session_id = $1 AND handle_url IS NOT NULL
@@ -240,7 +241,7 @@ mod core_bridge {
             &self,
             conversation_id: &ConversationId,
         ) -> CoreResult<Vec<VconHandle>> {
-            let rows = sqlx::query(
+            let rows = query(
                 "SELECT handle_url, content_hash
                  FROM rvoip_vcons
                  WHERE conversation_id = $1 AND handle_url IS NOT NULL
@@ -260,7 +261,7 @@ mod core_bridge {
         }
     }
 
-    fn to_core_error(err: sqlx::Error) -> RvoipError {
+    fn to_core_error(err: sqlx_core::error::Error) -> RvoipError {
         RvoipError::Adapter(format!("postgres vcon store: {err}"))
     }
 }

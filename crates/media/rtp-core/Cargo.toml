@@ -69,7 +69,7 @@ time = { version = "0.3.47", features = ["std"] }
 # Renamed to `dtls_ext` to avoid any confusion with this crate's own
 # `crate::dtls` module.
 dtls_ext = { package = "dtls", version = "0.17.4", optional = true }
-dimpl = { path = "../../../../dimpl", optional = true, default-features = false, features = ["aws-lc-rs"] }
+dimpl = { version = "0.9", path = "../../../../dimpl", optional = true, default-features = false, features = ["aws-lc-rs"] }
 # Only the `Conn` transport trait and the `KeyingMaterialExporter` trait
 # (RFC 5705 keying-material export, used for RFC 5764 SRTP key derivation)
 # are used from this.

@@ -19,7 +19,6 @@ use rtc::peer_connection::message::RTCMessage;
 use rtc::peer_connection::state::RTCIceConnectionState;
 use rtc::peer_connection::state::RTCPeerConnectionState;
 use rtc::peer_connection::transport::RTCDtlsRole;
-use rtc::peer_connection::transport::RTCIceServer;
 use rtc::peer_connection::transport::{CandidateConfig, CandidateHostConfig};
 use webrtc::data_channel::DataChannelEvent;
 use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler};
@@ -76,16 +75,11 @@ async fn run_test() -> Result<()> {
         connected_tx,
     });
 
-    let config = RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-            ..Default::default()
-        }])
-        .build();
+    // Both peers run in this process. Keep ICE on loopback so a VPN's
+    // virtual address and external STUN availability cannot affect SCTP.
+    let config = RTCConfigurationBuilder::new().build();
+    let local_addr_str = "127.0.0.1:0".to_owned();
 
-    let local_addr_str = format!("{}:0", signal::get_local_ip());
-
-    // Create webrtc peer (offerer) using new API
     let webrtc_pc = PeerConnectionBuilder::new()
         .with_configuration(config.clone())
         .with_handler(handler)

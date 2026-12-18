@@ -97,7 +97,9 @@ version = "2.0.17"
 version = "2.5.0"
 
 [target."cfg(not(windows))".dependencies.nix]
-version = "0.26.2"
+version = "0.31.4"
+features = ["net"]
+default-features = false
 
 [target."cfg(windows)".dependencies.bitflags]
 version = "1.3"

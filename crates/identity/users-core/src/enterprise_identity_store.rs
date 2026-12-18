@@ -104,9 +104,9 @@ impl EnterpriseIdentityStore for SqliteUserStore {
         .bind(&request.display_name)
         .bind(&groups_json)
         .bind(request.active)
-        .bind(now)
-        .bind(now)
-        .bind(now)
+        .bind(crate::db_time::encode(now)?)
+        .bind(crate::db_time::encode(now)?)
+        .bind(crate::db_time::encode(now)?)
         .execute(self.pool())
         .await?;
 
@@ -199,7 +199,7 @@ impl EnterpriseIdentityStore for SqliteUserStore {
         .bind(request.backup_eligible)
         .bind(request.backup_state)
         .bind(&request.display_name)
-        .bind(now)
+        .bind(crate::db_time::encode(now)?)
         .execute(self.pool())
         .await?;
 
@@ -248,7 +248,7 @@ impl EnterpriseIdentityStore for SqliteUserStore {
             .map_err(|_| Error::Validation("passkey sign_count exceeds i64".to_string()))?;
         query("UPDATE passkey_credentials SET sign_count = ?, last_used_at = ? WHERE credential_id = ?")
             .bind(sign_count)
-            .bind(Utc::now())
+            .bind(crate::db_time::encode(Utc::now())?)
             .bind(credential_id)
             .execute(self.pool())
             .await?;
@@ -275,9 +275,11 @@ fn sqlite_external_identity_from_row(row: SqliteRow) -> ExternalIdentity {
         display_name: row.get("display_name"),
         groups: serde_json::from_str(&groups_json).unwrap_or_default(),
         active: row.get("active"),
-        last_seen_at: row.get("last_seen_at"),
-        created_at: row.get("created_at"),
-        updated_at: row.get("updated_at"),
+        last_seen_at: row
+            .get::<Option<_>, _>("last_seen_at")
+            .map(crate::db_time::decode),
+        created_at: crate::db_time::decode(row.get("created_at")),
+        updated_at: crate::db_time::decode(row.get("updated_at")),
     }
 }
 
@@ -293,8 +295,10 @@ fn sqlite_passkey_from_row(row: SqliteRow) -> PasskeyCredential {
         backup_eligible: row.get("backup_eligible"),
         backup_state: row.get("backup_state"),
         display_name: row.get("display_name"),
-        created_at: row.get("created_at"),
-        last_used_at: row.get("last_used_at"),
+        created_at: crate::db_time::decode(row.get("created_at")),
+        last_used_at: row
+            .get::<Option<_>, _>("last_used_at")
+            .map(crate::db_time::decode),
     }
 }
 
@@ -331,9 +335,9 @@ impl EnterpriseIdentityStore for PostgresUserStore {
         .bind(&request.display_name)
         .bind(&groups_json)
         .bind(request.active)
-        .bind(now)
-        .bind(now)
-        .bind(now)
+        .bind(crate::db_time::encode(now)?)
+        .bind(crate::db_time::encode(now)?)
+        .bind(crate::db_time::encode(now)?)
         .execute(self.pool())
         .await?;
 
@@ -426,7 +430,7 @@ impl EnterpriseIdentityStore for PostgresUserStore {
         .bind(request.backup_eligible)
         .bind(request.backup_state)
         .bind(&request.display_name)
-        .bind(now)
+        .bind(crate::db_time::encode(now)?)
         .execute(self.pool())
         .await?;
 
@@ -479,7 +483,7 @@ impl EnterpriseIdentityStore for PostgresUserStore {
              WHERE credential_id = $3",
         )
         .bind(sign_count)
-        .bind(Utc::now())
+        .bind(crate::db_time::encode(Utc::now())?)
         .bind(credential_id)
         .execute(self.pool())
         .await?;
@@ -507,9 +511,11 @@ fn postgres_external_identity_from_row(row: PgRow) -> ExternalIdentity {
         display_name: row.get("display_name"),
         groups: serde_json::from_str(&groups_json).unwrap_or_default(),
         active: row.get("active"),
-        last_seen_at: row.get("last_seen_at"),
-        created_at: row.get("created_at"),
-        updated_at: row.get("updated_at"),
+        last_seen_at: row
+            .get::<Option<_>, _>("last_seen_at")
+            .map(crate::db_time::decode),
+        created_at: crate::db_time::decode(row.get("created_at")),
+        updated_at: crate::db_time::decode(row.get("updated_at")),
     }
 }
 
@@ -526,7 +532,9 @@ fn postgres_passkey_from_row(row: PgRow) -> PasskeyCredential {
         backup_eligible: row.get("backup_eligible"),
         backup_state: row.get("backup_state"),
         display_name: row.get("display_name"),
-        created_at: row.get("created_at"),
-        last_used_at: row.get("last_used_at"),
+        created_at: crate::db_time::decode(row.get("created_at")),
+        last_used_at: row
+            .get::<Option<_>, _>("last_used_at")
+            .map(crate::db_time::decode),
     }
 }

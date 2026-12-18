@@ -26,7 +26,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use axum_server::tls_rustls::RustlsConfig;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::ServerConfig;
 
 use crate::errors::{Result, WebRtcError};
@@ -76,16 +76,16 @@ impl TlsConfig {
 fn build_acceptor(cert_pem: &[u8], key_pem: &[u8]) -> Result<tokio_rustls::TlsAcceptor> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let mut cert_reader = std::io::BufReader::new(cert_pem);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
-        .filter_map(|c| c.ok())
-        .collect();
+    let certs = CertificateDer::pem_slice_iter(cert_pem)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| WebRtcError::Signaling(format!("parse PEM certificate: {e}")))?;
     if certs.is_empty() {
         return Err(WebRtcError::Signaling("no certs in PEM".into()));
     }
 
-    let mut key_reader = std::io::BufReader::new(key_pem);
-    let key = rustls_pemfile::private_key(&mut key_reader)
+    let key = PrivateKeyDer::pem_slice_iter(key_pem)
+        .next()
+        .transpose()
         .map_err(|e| WebRtcError::Signaling(format!("parse PEM key: {e}")))?
         .ok_or_else(|| WebRtcError::Signaling("no private key in PEM".into()))?;
 

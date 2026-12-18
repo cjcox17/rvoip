@@ -42,7 +42,6 @@ uuid.workspace = true
 # Substrate
 quinn.workspace = true
 rustls.workspace = true
-rustls-pemfile.workspace = true
 rcgen.workspace = true
 
 # Observability

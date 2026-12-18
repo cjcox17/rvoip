@@ -219,7 +219,7 @@ features = [
 workspace = true
 
 [dev-dependencies.chrono]
-version = "0.4.43"
+workspace = true
 
 [dev-dependencies.clap]
 workspace = true
@@ -233,7 +233,7 @@ workspace = true
 
 [dev-dependencies.hyper]
 version = "0.14.32"
-features = ["full"]
+features = ["client", "server", "http1", "runtime"]
 
 [dev-dependencies.rand]
 version = "0.10.0"

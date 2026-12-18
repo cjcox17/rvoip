@@ -16,3 +16,7 @@ members = [
     "14-vapi-agent",
 ]
 resolver = "2"
+
+[patch.crates-io]
+rtc-dtls = { path = "../vendor/rtc-dtls" }
+rtc-shared = { path = "../vendor/rtc-shared" }

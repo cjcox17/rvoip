@@ -79,10 +79,10 @@ chmod 644 "$certificate_dir"/*
 
 docker run --detach \
     --name "$container" \
-    --publish "$port_one:$port_one" \
-    --publish "$port_two:$port_two" \
-    --publish "$port_three:$port_three" \
-    --publish "$single_port:$single_port" \
+    --publish "127.0.0.1:$port_one:$port_one" \
+    --publish "127.0.0.1:$port_two:$port_two" \
+    --publish "127.0.0.1:$port_three:$port_three" \
+    --publish "127.0.0.1:$single_port:$single_port" \
     --volume "$certificate_dir:/tls:ro" \
     "$image" \
     sh -ec "

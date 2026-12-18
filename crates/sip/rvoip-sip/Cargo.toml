@@ -350,7 +350,7 @@ thiserror = "1.0"
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-serde_yaml = "0.9"
+serde_yaml = { package = "yaml_serde", version = "0.10.7" }
 futures = "0.3"
 roxmltree = "0.20"
 
@@ -384,7 +384,7 @@ arc-swap = "1.7"
 dashmap = "6"
 
 # Time handling
-chrono = { version = "0.4", features = ["serde"] }
+chrono.workspace = true
 
 # Audio handling (for API compatibility)
 hound = "3.5"

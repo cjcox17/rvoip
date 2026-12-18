@@ -178,8 +178,8 @@ impl WebRtcTlsClientTrust {
             return Err(WebRtcOriginateContextError::InvalidTlsTrust);
         }
 
-        let mut reader = std::io::BufReader::new(pem);
-        let certificates = rustls_pemfile::certs(&mut reader)
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        let certificates = CertificateDer::pem_slice_iter(pem)
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|_| WebRtcOriginateContextError::InvalidTlsTrust)?;
         if certificates.is_empty() || certificates.len() > MAX_WEBRTC_TLS_TRUST_CERTIFICATES {
