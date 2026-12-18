@@ -1,8 +1,8 @@
-//! Scenario 8 — long-duration soak (default 30 min, `#[ignore]`).
+//! Scenario 8 — long-duration soak (default 30 min, `#[ignore = "long-running release performance and resource retention qualification"]`).
 //!
 //! Maintains a cycling pool of active RTP calls carrying PCMU, with an
 //! optional immediate setup/teardown signalling churn stream. Run for
-//! `RVOIP_PERF_SOAK_DURATION_SECS` (default 30 min). Marked `#[ignore]`
+//! `RVOIP_PERF_SOAK_DURATION_SECS` (default 30 min). Marked `#[ignore = "long-running release performance and resource retention qualification"]`
 //! so it opts in via `-- --ignored`.
 //!
 //! The headline output is **latency drift** and **memory growth**:
@@ -314,7 +314,7 @@ fn retention_drain_wait() -> Duration {
     )
 }
 
-#[ignore]
+#[ignore = "long-running release performance and resource retention qualification"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn perf_soak_30min() {
     let duration_secs: u64 = std::env::var("RVOIP_PERF_SOAK_DURATION_SECS")
@@ -1066,7 +1066,7 @@ async fn perf_soak_30min() {
     );
 }
 
-#[ignore]
+#[ignore = "long-running release performance and resource retention qualification"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn perf_session_churn_leak() {
     let churn_calls: u64 = std::env::var("RVOIP_PERF_LEAK_CHURN_CALLS")
@@ -1212,7 +1212,7 @@ async fn perf_session_churn_leak() {
 /// Deliberately releases every established call through one barrier. The
 /// steady soak uses a paced drain; this separate scenario retains coverage for
 /// the worst-case synchronized BYE burst without conflating the two workloads.
-#[ignore]
+#[ignore = "long-running release performance and resource retention qualification"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn perf_mass_teardown_stress() {
     let requested_calls = read_positive_usize_env("RVOIP_PERF_MASS_TEARDOWN_CALLS").unwrap_or(500);

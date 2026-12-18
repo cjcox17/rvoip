@@ -19,7 +19,7 @@ use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
 const PAIR: (u16, u16) = (18100, 18101);
 
 fn cfg(name: &str, port: u16) -> Config {
-    Config::local(name, port)
+    Config::local(name, port).with_signaling_only_media(9)
 }
 
 struct AutoAccept;
@@ -52,7 +52,7 @@ async fn inbound_provisional_fires_call_progress_detailed_with_response() {
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let target = format!("sip:bob@127.0.0.1:{bob_port}");
-    let _id = alice
+    let id = alice
         .invite(Some("sip:alice@127.0.0.1".to_string()), target)
         .send()
         .await
@@ -86,6 +86,15 @@ async fn inbound_provisional_fires_call_progress_detailed_with_response() {
         "IncomingResponse::is_provisional() must return true"
     );
 
+    alice
+        .session(&id)
+        .hangup_and_wait(Some(Duration::from_secs(5)))
+        .await
+        .expect("finish provisional call");
+    alice
+        .shutdown_gracefully(Some(Duration::from_secs(2)))
+        .await
+        .unwrap();
     bob_shutdown.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), bob_task).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -180,6 +189,33 @@ async fn the_answering_devices_contact_is_on_call_established_detailed() {
             .any(|param| param.trim().eq_ignore_ascii_case("video")),
         "the video feature tag is kept: {contacts:?}"
     );
-    let _ = alice.hangup(&call).await;
-    alice.shutdown();
+    // Complete the wire teardown while the simulated device is still
+    // receiving requests so the test cannot strand a live client timer.
+    let answer_bye = async {
+        use rvoip_sip_core::{Message, Method, StatusCode};
+        use rvoip_sip_dialog::transaction::utils::response_builders::create_response;
+        loop {
+            let (len, peer) = device.recv_from(&mut buffer).await.unwrap();
+            let Message::Request(request) =
+                rvoip_sip_core::parser::parse_message(&buffer[..len]).unwrap()
+            else {
+                continue;
+            };
+            if request.method() == Method::Bye {
+                let response = Message::Response(create_response(&request, StatusCode::Ok));
+                device.send_to(&response.to_bytes(), peer).await.unwrap();
+                break;
+            }
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(alice.hangup(&call), answer_bye)
+    })
+    .await
+    .expect("complete BYE exchange");
+    result.expect("confirmed BYE");
+    alice
+        .shutdown_gracefully(Some(Duration::from_secs(2)))
+        .await
+        .unwrap();
 }

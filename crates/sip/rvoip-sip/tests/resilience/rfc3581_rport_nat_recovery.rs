@@ -1,10 +1,5 @@
-//! RFC 3581 rport/NAT response routing and remaining binding-expiry coverage.
-
-#[path = "support.rs"]
-mod support;
-
+//! RFC 3581 response routing. Session expiry is exercised by session_timer_refresh_outcomes.
 use std::time::Duration;
-use support::{document_stub, ResilienceLayer::LowerLibraryHardening, ResilienceStub};
 
 #[tokio::test]
 async fn rport_response_routing_survives_source_port_rewrite() {
@@ -73,16 +68,4 @@ async fn rport_response_routing_survives_source_port_rewrite() {
         .shutdown_gracefully(Some(Duration::from_secs(1)))
         .await
         .expect("shutdown SIP server");
-}
-
-#[test]
-#[ignore = "stub: requires NAT pinhole expiration simulation"]
-fn nat_binding_refresh_or_failure_releases_dialog_cleanly() {
-    document_stub(ResilienceStub {
-        id: "RFC 3581 NAT binding resilience",
-        layer: LowerLibraryHardening,
-        existing_coverage: "No direct rvoip-sip NAT binding expiration test found.",
-        target: "Expire a simulated NAT mapping mid-dialog and assert retry/timeout behavior produces one terminal event and no retained media/RTP/session resources.",
-        next_hardening: "Add transport/proxy controls for source address changes and blackholing; rvoip-sip should only own terminal event and cleanup assertions.",
-    });
 }

@@ -2,6 +2,7 @@
 
 pub(crate) mod driver;
 pub(crate) mod ice_gatherer;
+mod relay;
 
 use log::error;
 use std::collections::{HashMap, HashSet};
@@ -483,8 +484,8 @@ where
         for addr in udp_addrs {
             let socket = std::net::UdpSocket::bind(addr)?;
             socket.set_nonblocking(true)?;
-            let local_addr = socket.local_addr()?;
-            let async_udp_socket = runtime.wrap_udp_socket(socket)?;
+            let async_udp_socket = relay::wrap(socket, &opts, &runtime).await?;
+            let local_addr = async_udp_socket.local_addr()?;
             if async_udp_sockets
                 .insert(local_addr, async_udp_socket)
                 .is_none()
@@ -508,8 +509,10 @@ where
             driver_handle: Mutex::new(None),
         };
 
-        let (host_candidate_addrs, advertised_to_socket) =
-            advertised_udp_addrs(&local_addrs, udp_options.advertised_ip)?;
+        let (host_candidate_addrs, advertised_to_socket) = advertised_udp_addrs(
+            &local_addrs,
+            udp_options.advertised_ip.filter(|_| !opts.relay_only()),
+        )?;
         let ice_gatherer = RTCIceGatherer::new(local_addrs, host_candidate_addrs, opts);
         let socket_count = async_udp_sockets.len();
         let mut driver = PeerConnectionDriver::new(
@@ -543,8 +546,8 @@ where
         udp_options: UdpSocketDriverOptions,
     ) -> Result<Self> {
         socket.set_nonblocking(true)?;
-        let local_addr = socket.local_addr()?;
-        let async_udp_socket = runtime.wrap_udp_socket(socket)?;
+        let async_udp_socket = relay::wrap(socket, &opts, &runtime).await?;
+        let local_addr = async_udp_socket.local_addr()?;
         let local_addrs = vec![local_addr];
         let async_udp_sockets = HashMap::from([(local_addr, async_udp_socket)]);
 
@@ -562,8 +565,10 @@ where
             }),
             driver_handle: Mutex::new(None),
         };
-        let (host_candidate_addrs, advertised_to_socket) =
-            advertised_udp_addrs(&local_addrs, udp_options.advertised_ip)?;
+        let (host_candidate_addrs, advertised_to_socket) = advertised_udp_addrs(
+            &local_addrs,
+            udp_options.advertised_ip.filter(|_| !opts.relay_only()),
+        )?;
         let ice_gatherer = RTCIceGatherer::new(local_addrs, host_candidate_addrs, opts);
         let socket_count = async_udp_sockets.len();
         let mut driver = PeerConnectionDriver::new(

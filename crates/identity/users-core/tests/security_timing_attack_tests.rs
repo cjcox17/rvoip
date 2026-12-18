@@ -18,6 +18,34 @@ async fn setup_test_auth_service() -> (AuthenticationService, TempDir) {
     (auth_service, temp_dir)
 }
 
+// Rotate the starting case so machine load and thermal drift affect all
+// scenarios across the same measurement window. Keep the original sample
+// counts and compare medians only after every round has completed.
+async fn sample_rounds(
+    service: &AuthenticationService,
+    cases: &[(&str, &str, bool)],
+    rounds: usize,
+) -> Vec<Vec<Duration>> {
+    let mut samples = vec![Vec::with_capacity(rounds); cases.len()];
+    for round in 0..rounds {
+        for offset in 0..cases.len() {
+            let i = (round + offset) % cases.len();
+            let (user, password, valid) = cases[i];
+            let start = Instant::now();
+            let outcome = service.authenticate_password(user, password).await;
+            samples[i].push(start.elapsed());
+            assert!(
+                matches!(
+                    (valid, outcome),
+                    (true, Ok(_)) | (false, Err(users_core::Error::InvalidCredentials))
+                ),
+                "unexpected authentication outcome in case {i}"
+            );
+        }
+    }
+    samples
+}
+
 #[tokio::test]
 #[ignore = "timing-sensitive: run serially in nightly and release qualification"]
 async fn test_constant_time_authentication() {
@@ -51,24 +79,14 @@ async fn test_constant_time_authentication() {
         let _ = auth_service.authenticate_password("warmup", "warmup").await;
     }
 
-    // Collect timing measurements
     let mut timings = Vec::new();
-
-    for (username, password, _should_succeed) in &scenarios {
-        let mut scenario_timings = Vec::new();
-
-        // Multiple runs per scenario for statistical significance
-        for _ in 0..10 {
-            let start = Instant::now();
-            let _ = auth_service.authenticate_password(username, password).await;
-            let duration = start.elapsed();
-            scenario_timings.push(duration);
-        }
-
-        // Use median to avoid outliers
-        scenario_timings.sort();
-        let median_timing = scenario_timings[scenario_timings.len() / 2];
-        timings.push((format!("{}/{}", username, password), median_timing));
+    for (index, mut samples) in sample_rounds(&auth_service, &scenarios, 10)
+        .await
+        .into_iter()
+        .enumerate()
+    {
+        samples.sort();
+        timings.push((index, samples[samples.len() / 2]));
     }
 
     // Calculate average duration
@@ -133,7 +151,7 @@ async fn test_password_length_timing_invariance() {
     // Test with different password lengths
     let long_pass_50 = "a".repeat(50);
     let long_pass_100 = "a".repeat(100);
-    let password_tests = vec![
+    let password_tests = [
         "a",                    // 1 char
         "Test123!",             // 8 chars
         "Test123Password!",     // 16 chars (correct)
@@ -141,23 +159,15 @@ async fn test_password_length_timing_invariance() {
         long_pass_100.as_str(), // 100 chars
     ];
 
+    let cases =
+        password_tests.map(|password| ("testuser", password, password == "Test123Password!"));
     let mut timings = Vec::new();
-
-    for password in &password_tests {
-        let mut pass_timings = Vec::new();
-
-        for _ in 0..10 {
-            let start = Instant::now();
-            let _ = auth_service
-                .authenticate_password("testuser", password)
-                .await;
-            let duration = start.elapsed();
-            pass_timings.push(duration);
-        }
-
-        pass_timings.sort();
-        let median = pass_timings[pass_timings.len() / 2];
-        timings.push((password.len(), median));
+    for (case, mut samples) in cases
+        .iter()
+        .zip(sample_rounds(&auth_service, &cases, 10).await)
+    {
+        samples.sort();
+        timings.push((case.1.len(), samples[samples.len() / 2]));
     }
 
     // Verify no correlation between password length and timing
@@ -205,25 +215,22 @@ async fn test_user_enumeration_prevention() {
     let mut existing_timings = Vec::new();
     let mut nonexisting_timings = Vec::new();
 
-    // Test existing users with wrong password
-    for i in 0..5 {
-        for _ in 0..5 {
-            let start = Instant::now();
-            let _ = auth_service
-                .authenticate_password(&format!("user{}", i), "WrongPass123!")
-                .await;
-            existing_timings.push(start.elapsed());
-        }
-    }
-
-    // Test non-existing users
-    for i in 100..105 {
-        for _ in 0..5 {
-            let start = Instant::now();
-            let _ = auth_service
-                .authenticate_password(&format!("user{}", i), "WrongPass123!")
-                .await;
-            nonexisting_timings.push(start.elapsed());
+    let names: Vec<_> = (0..5)
+        .flat_map(|i| [format!("user{i}"), format!("user{}", i + 100)])
+        .collect();
+    let cases: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), "WrongPass123!", false))
+        .collect();
+    for (i, samples) in sample_rounds(&auth_service, &cases, 5)
+        .await
+        .into_iter()
+        .enumerate()
+    {
+        if i % 2 == 0 {
+            existing_timings.extend(samples);
+        } else {
+            nonexisting_timings.extend(samples);
         }
     }
 

@@ -21,6 +21,9 @@
 // --features test-hooks`; every rvoip-sip CI lane enables it).
 #![cfg(feature = "test-hooks")]
 
+#[cfg(feature = "perf-tests")]
+mod support;
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
@@ -614,6 +617,16 @@ async fn refresh_answer_ends_the_call(reply: Reply, media_base: u16) {
         })
         .await
         .is_some());
+    #[cfg(feature = "perf-tests")]
+    support::invariants::assert_peer_released(&mut h.peer, "failed refresh").await;
+    assert_eq!(h.mock.byes().len(), 1);
+    assert!(h
+        .event(Duration::from_millis(150), |event| matches!(
+            event,
+            Event::SessionRefreshFailed { .. }
+        ))
+        .await
+        .is_none());
     h.shutdown().await;
 }
 
@@ -805,5 +818,71 @@ async fn peer_with_update_in_allow_is_refreshed_with_update() {
         "{:#?}",
         h.mock.seen()
     );
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overload_does_not_retry_before_retry_after_or_extend_the_session() {
+    for (allow, port) in [(None, 48200), (Some(ALLOW_NO_UPDATE), 48400)] {
+        let h = start_call(
+            12,
+            allow,
+            vec![Reply::Status(
+                503,
+                vec![(HeaderName::RetryAfter, "60".into())],
+            )],
+            default_ok(12),
+            port,
+        )
+        .await;
+        h.wait_until(Duration::from_secs(12), "expiry after overload", |m| {
+            !m.byes().is_empty()
+        })
+        .await;
+        assert_eq!(
+            h.mock.refreshes().len(),
+            1,
+            "premature retry or method fallback: {:?}",
+            h.mock.seen()
+        );
+        assert_eq!(h.mock.byes().len(), 1);
+        h.shutdown().await;
+    }
+}
+
+#[cfg(feature = "perf-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_nat_binding_after_successful_updates_drains_dialog_and_media() {
+    // Drop responses for the rest of the call once two refreshes have
+    // succeeded. Retransmissions use the same lost mapping.
+    let mut h = start_call(
+        4,
+        None,
+        vec![default_ok(4), default_ok(4)],
+        Reply::Drop,
+        48600,
+    )
+    .await;
+    for n in 1..=2 {
+        assert!(h
+            .event(Duration::from_secs(6), |e| matches!(
+                e,
+                Event::SessionRefreshed { .. }
+            ))
+            .await
+            .is_some());
+        let snapshot = h.peer.coordinator().perf_diagnostic_snapshot().await;
+        assert_eq!(snapshot["session_store"]["total"], 1, "after refresh {n}");
+    }
+    assert!(h
+        .event(Duration::from_secs(10), |e| matches!(
+            e,
+            Event::SessionRefreshFailed { .. }
+        ))
+        .await
+        .is_some());
+    support::invariants::assert_peer_released(&mut h.peer, "expired mapping").await;
+    assert_eq!(h.mock.byes().len(), 1);
+    assert_eq!(h.mock.refreshes().len(), 3);
     h.shutdown().await;
 }

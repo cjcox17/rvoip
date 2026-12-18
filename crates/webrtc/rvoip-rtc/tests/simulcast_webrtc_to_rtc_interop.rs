@@ -1,19 +1,4 @@
-/// Integration test for webrtc-to-rtc interop (RTP packet reception)
-///
-/// This test verifies that the rtc library (sans-I/O) can receive RTP packets
-/// from webrtc v0.14.0 and properly handle them through the event loop pattern.
-///
-/// Test flow:
-/// 1. webrtc peer creates offer with video track
-/// 2. rtc peer creates answer and adds local ICE candidate
-/// 3. Both peers exchange SDP and establish ICE/DTLS connection
-/// 4. After 3-second stabilization delay, webrtc sends 50 RTP packets
-/// 5. rtc receives all packets via poll_read() and tracks them by SSRC
-/// 6. Test verifies at least 10 packets received (expects 50)
-///
-/// This demonstrates the core interop capability but does not test true
-/// simulcast with multiple RID-based encodings, which requires additional
-/// SDP manipulation and RTP header extension configuration in webrtc v0.14.0.
+//! Verify three RTP stream identifiers on a single negotiated VP8 video section.
 use anyhow::Result;
 use bytes::BytesMut;
 use sansio::Protocol;
@@ -33,7 +18,6 @@ use rtc::peer_connection::event::{RTCPeerConnectionEvent, RTCTrackEvent};
 use rtc::peer_connection::message::RTCMessage;
 use rtc::peer_connection::state::{RTCIceConnectionState, RTCPeerConnectionState};
 use rtc::peer_connection::transport::RTCDtlsRole;
-use rtc::peer_connection::transport::RTCIceServer;
 use rtc::peer_connection::transport::{CandidateConfig, CandidateHostConfig, RTCIceCandidate};
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability, RtpCodecKind,
@@ -43,7 +27,6 @@ use rtc::shared::error::Error;
 use webrtc::api::APIBuilder;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::MediaEngine as WebrtcMediaEngine;
-use webrtc::ice_transport::ice_server::RTCIceServer as WebrtcIceServer;
 use webrtc::interceptor::registry::Registry;
 use webrtc::media::Sample;
 use webrtc::peer_connection::RTCPeerConnection as WebrtcPeerConnection;
@@ -58,39 +41,7 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 
 const DEFAULT_TIMEOUT_DURATION: Duration = Duration::from_secs(30);
 
-/// Integration test for multi-track video streaming (webrtc → rtc)
-///
-/// This test demonstrates rtc (sans-I/O) receiving RTP packets from multiple
-/// concurrent webrtc v0.14.0 video tracks, which simulates simulcast infrastructure.
-///
-/// **What this test demonstrates:**
-/// - ✅ 3 concurrent video tracks with unique SSRCs
-/// - ✅ rtc receiving and demultiplexing multiple RTP streams simultaneously
-/// - ✅ RTP header extension negotiation infrastructure
-/// - ✅ Each track tracked independently by SSRC
-///
-/// **Note on TRUE simulcast with RID:**
-/// This test creates 3 SEPARATE tracks (3 m-lines in SDP), not true simulcast  
-/// (1 m-line with `a=simulcast` and `a=rid` attributes). webrtc v0.14.0's  
-/// `add_track()` API doesn't support creating true simulcast SDP. True RID-based
-/// simulcast requires either:
-/// - Manual SDP manipulation to add `a=simulcast:send low;mid;high` and `a=rid` lines
-/// - Using a real browser as sender (browsers handle simulcast SDP correctly)
-/// - The `/examples/simulcast/` example shows rtc receiving from browser with RIDs
-///
-/// This test validates the **infrastructure** needed for simulcast (multiple streams,
-/// header extensions, concurrent reception) even though RIDs aren't signaled in SDP.
-///
-/// Test flow:
-/// 1. webrtc creates 3 TrackLocalStaticSample with RID metadata ("low"/"mid"/"high")
-/// 2. Each track added separately, creating 3 m-lines in SDP (not true simulcast)
-/// 3. Each track sends 30 media samples with unique SSRC
-/// 4. rtc receives all 90 packets and tracks by SSRC (no RID in SDP)
-/// 5. Test verifies 3 distinct SSRCs received with expected packet counts
-
-//TODO: make it TRUE simulcast with RID
 #[tokio::test]
-#[ignore]
 async fn test_simulcast_webrtc_to_rtc() -> Result<()> {
     env_logger::builder()
         .filter_level(log::LevelFilter::Info)
@@ -117,7 +68,7 @@ async fn test_simulcast_webrtc_to_rtc() -> Result<()> {
             sdp_fmtp_line: "".to_owned(),
             rtcp_feedback: vec![],
         },
-        "video_low".to_owned(),
+        "video".to_owned(),
         "low".to_owned(),
         "webrtc_stream".to_owned(),
     ));
@@ -130,7 +81,7 @@ async fn test_simulcast_webrtc_to_rtc() -> Result<()> {
             sdp_fmtp_line: "".to_owned(),
             rtcp_feedback: vec![],
         },
-        "video_mid".to_owned(),
+        "video".to_owned(),
         "mid".to_owned(),
         "webrtc_stream".to_owned(),
     ));
@@ -143,33 +94,27 @@ async fn test_simulcast_webrtc_to_rtc() -> Result<()> {
             sdp_fmtp_line: "".to_owned(),
             rtcp_feedback: vec![],
         },
-        "video_high".to_owned(),
+        "video".to_owned(),
         "high".to_owned(),
         "webrtc_stream".to_owned(),
     ));
 
-    // Add all 3 tracks to webrtc peer for simulcast
-    let _rtp_sender_low = webrtc_pc
+    let sender = webrtc_pc
         .add_track(track_low.clone() as Arc<dyn TrackLocal + Send + Sync>)
         .await?;
-    log::info!("Added track with RID: low");
-
-    let _rtp_sender_mid = webrtc_pc
-        .add_track(track_mid.clone() as Arc<dyn TrackLocal + Send + Sync>)
-        .await?;
-    log::info!("Added track with RID: mid");
-
-    let _rtp_sender_high = webrtc_pc
-        .add_track(track_high.clone() as Arc<dyn TrackLocal + Send + Sync>)
-        .await?;
-    log::info!("Added track with RID: high");
-
-    // Note: webrtc will automatically add RID header extensions to packets
-    log::info!("Configured webrtc sender with 3 simulcast layers (low/mid/high)");
+    sender.add_encoding(track_mid.clone()).await?;
+    sender.add_encoding(track_high.clone()).await?;
 
     // Create offer from webrtc side
     let offer = webrtc_pc.create_offer(None).await?;
-    log::info!("WebRTC created offer with simulcast");
+    assert_eq!(offer.sdp.matches("m=video ").count(), 1);
+    assert!(
+        offer.sdp.contains("a=simulcast:send low;mid;high"),
+        "missing RID group"
+    );
+    for rid in ["low", "mid", "high"] {
+        assert!(offer.sdp.contains(&format!("a=rid:{rid} send")));
+    }
 
     // Set local description on webrtc
     webrtc_pc.set_local_description(offer.clone()).await?;
@@ -239,13 +184,7 @@ async fn test_simulcast_webrtc_to_rtc() -> Result<()> {
             &mut media_engine,
         )?;
 
-    let config = RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-            ..Default::default()
-        }])
-        .build();
-
+    let config = RTCConfigurationBuilder::new().build();
     let mut rtc_pc = RTCPeerConnectionBuilder::new()
         .with_configuration(config)
         .with_setting_engine(setting_engine)
@@ -567,24 +506,13 @@ async fn test_simulcast_webrtc_to_rtc() -> Result<()> {
         log::info!("  {}: {} packets", ssrc_key, count);
     }
 
-    // Verify we received packets from 3 different SSRCs (3 separate tracks)
-    assert_eq!(
-        final_counts.len(),
-        3,
-        "Should have received packets from 3 different SSRCs (3 tracks), got {}",
-        final_counts.len()
-    );
-
-    // Verify each track sent approximately the expected number of packets
-    for (ssrc_key, count) in final_counts.iter() {
+    assert_eq!(final_counts.len(), 3);
+    for rid in ["low", "mid", "high"] {
         assert!(
-            *count >= 25,
-            "Each track should send ~30 packets, {} sent {}",
-            ssrc_key,
-            count
+            final_counts.get(rid).copied().unwrap_or_default() >= 25,
+            "missing RID {rid}: {final_counts:?}"
         );
     }
-
     // Verify total packets
     let total_packets: u32 = final_counts.values().sum();
     assert!(
@@ -645,18 +573,16 @@ async fn create_webrtc_peer_with_simulcast() -> Result<Arc<WebrtcPeerConnection>
     let mut registry = Registry::new();
     registry = register_default_interceptors(registry, &mut media_engine)?;
 
+    let mut settings = webrtc::api::setting_engine::SettingEngine::default();
+    settings.set_include_loopback_candidate(true);
+    settings.set_ip_filter(Box::new(|ip| ip.is_loopback()));
     let api = APIBuilder::new()
+        .with_setting_engine(settings)
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
         .build();
-
-    let config = WebrtcRTCConfiguration {
-        ice_servers: vec![WebrtcIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-
-    Ok(Arc::new(api.new_peer_connection(config).await?))
+    Ok(Arc::new(
+        api.new_peer_connection(WebrtcRTCConfiguration::default())
+            .await?,
+    ))
 }

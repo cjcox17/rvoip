@@ -10,12 +10,13 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use dashmap::DashMap;
 use tokio::sync::{oneshot, watch};
 use tokio::task::AbortHandle;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::dialog::DialogId;
 use crate::transaction::{TransactionKey, TransactionManager};
@@ -431,6 +432,40 @@ pub(crate) fn prepare_reliable_provisional_retransmit<F>(
 where
     F: FnOnce() -> bool,
 {
+    prepare_retransmits(
+        dialog_id,
+        rseq,
+        transaction_id.clone(),
+        registry,
+        dialog_is_live,
+        move || {
+            let manager = transaction_manager.clone();
+            let response = response.clone();
+            let id = transaction_id.clone();
+            async move {
+                if let Err(error) = manager.send_response(&id, response).await {
+                    warn!(rseq, error=%crate::transaction::safe_diagnostics::SafeOpaqueError::new(&error), "Reliable provisional retransmit failed");
+                    return false;
+                }
+                true
+            }
+        },
+    )
+}
+
+fn prepare_retransmits<F, SendResponse, Fut>(
+    dialog_id: DialogId,
+    rseq: u32,
+    transaction_id: TransactionKey,
+    registry: Arc<ReliableProvisionalRegistry>,
+    dialog_is_live: F,
+    send: SendResponse,
+) -> Result<PreparedReliableProvisional, ReliableProvisionalError>
+where
+    F: FnOnce() -> bool,
+    SendResponse: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = bool> + Send,
+{
     let key = ReliableProvisionalKey {
         dialog_id,
         transaction_id,
@@ -470,40 +505,16 @@ where
             return;
         }
 
-        let start = Instant::now();
+        let deadline = Instant::now() + ABANDON_WINDOW;
         let mut interval = T1;
         loop {
-            tokio::time::sleep(interval).await;
-            if start.elapsed() >= ABANDON_WINDOW {
-                warn!(
-                    dialog=%task_key.dialog_id,
-                    rseq=task_key.rseq,
-                    "Reliable 18x unacknowledged after 64·T1; abandoning retransmits"
-                );
+            tokio::time::sleep_until((Instant::now() + interval).min(deadline)).await;
+            if Instant::now() >= deadline {
+                warn!(dialog=%task_key.dialog_id, rseq=task_key.rseq, "Reliable 18x unacknowledged after 64·T1");
                 break;
             }
-
-            match transaction_manager
-                .send_response(&task_key.transaction_id, response.clone())
-                .await
-            {
-                Ok(_) => {
-                    debug!(
-                        dialog=%task_key.dialog_id,
-                        rseq=task_key.rseq,
-                        ?interval,
-                        "Retransmitted reliable 18x"
-                    );
-                }
-                Err(error) => {
-                    warn!(
-                        dialog=%task_key.dialog_id,
-                        rseq=task_key.rseq,
-                        error=%crate::transaction::safe_diagnostics::SafeOpaqueError::new(&error),
-                        "Retransmit of reliable 18x failed; stopping"
-                    );
-                    break;
-                }
+            if !send().await {
+                break;
             }
             interval = (interval * 2).min(T2);
         }
@@ -599,6 +610,39 @@ mod tests {
             start: Some(start_tx),
             settled: false,
         })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_prack_releases_the_exact_generation_at_64_t1() {
+        let registry = ReliableProvisionalRegistry::with_capacity(2);
+        let id = DialogId::new();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent = count.clone();
+        let pending = prepare_retransmits(
+            id.clone(),
+            42,
+            transaction("missing"),
+            registry.clone(),
+            || true,
+            move || {
+                sent.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(true)
+            },
+        )
+        .unwrap();
+        pending.activate().await.unwrap();
+        tokio::task::yield_now().await;
+        for _ in 0..63 {
+            tokio::time::advance(T1).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(registry.has_tasks_for_dialog(&id));
+        assert_eq!(count.load(Ordering::SeqCst), 10);
+        tokio::time::advance(T1).await;
+        tokio::task::yield_now().await;
+        assert_eq!(registry.len(), 0);
+        assert!(!registry.has_tasks_for_dialog(&id));
+        assert_eq!(count.load(Ordering::SeqCst), 10);
     }
 
     #[tokio::test]

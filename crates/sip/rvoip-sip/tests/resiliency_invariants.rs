@@ -109,6 +109,40 @@ async fn pre_answer_cancel_releases_all_runtime_owners_without_watchdog_fallback
     ringing_uas.shutdown();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_invite_final_after_cancel_releases_media_with_ack_watchdog_disabled() {
+    let ringing =
+        support::ringing_uas::boot_ringing_with_final(16850, Duration::from_millis(80), false)
+            .await;
+    let mut config = receiver_config("lost-final", 16840).with_setup_teardown_timeout_secs(0);
+    config.cancellation_timeout_secs = Some(2);
+    let alice = boot_unified_caller_with_config(config).await;
+    let call_id = alice
+        .invite(
+            Some("sip:alice@127.0.0.1:16840".into()),
+            "sip:bob@127.0.0.1:16850".to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    let handle = alice.session(&call_id);
+    wait_for_state(&handle, CallState::Ringing, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let result = handle
+        .hangup_and_wait(Some(Duration::from_secs(6)))
+        .await
+        .unwrap();
+    assert_eq!(result, "Cancelled");
+    ringing
+        .wait_for(|r| r.method == "CANCEL", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_single_endpoint_released("lost final response", &alice, Duration::from_secs(40)).await;
+    alice.shutdown();
+    ringing.shutdown();
+}
+
 async fn wait_for_terminal_for_call(
     events: &mut EventReceiver,
     call_id: &CallId,

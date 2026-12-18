@@ -225,55 +225,6 @@ async fn test_send_register_unregister() {
 }
 
 #[tokio::test]
-#[ignore] // Requires actual registrar server running
-async fn test_register_with_real_server() {
-    // This test requires the registrar server to be running
-    // Run: cargo run --example registrar_server (in registrar-core)
-
-    let _ = tracing_subscriber::fmt()
-        .with_test_writer()
-        .with_max_level(tracing::Level::INFO)
-        .try_init();
-
-    let dialog_api = create_test_dialog_api(6005).await;
-
-    let registrar_uri = "sip:127.0.0.1:5060";
-    let from_uri = "sip:alice@127.0.0.1";
-    let contact_uri = "sip:alice@127.0.0.1:6005";
-    let expires = 60;
-
-    tracing::info!("Sending initial REGISTER (no auth)");
-
-    // Send initial REGISTER (should get 401)
-    let response = dialog_api
-        .send_register(registrar_uri, from_uri, contact_uri, expires, None)
-        .await
-        .expect("Failed to send REGISTER");
-
-    tracing::info!("Received response: {}", response.status_code());
-
-    // Should get 401 Unauthorized
-    assert_eq!(response.status_code(), 401, "Should receive 401 challenge");
-
-    // Extract WWW-Authenticate header
-    use rvoip_sip_core::types::headers::HeaderAccess;
-    let www_auth = response
-        .raw_header_value(&rvoip_sip_core::types::header::HeaderName::WwwAuthenticate)
-        .expect("Should have WWW-Authenticate header");
-
-    tracing::info!("Received challenge: {}", www_auth);
-    assert!(www_auth.contains("Digest"));
-    assert!(www_auth.contains("realm="));
-    assert!(www_auth.contains("nonce="));
-
-    // Now send with proper authentication
-    // For this test, we'd need to compute the digest response
-    // (This is done in session-core, so we'll skip the actual auth computation here)
-
-    tracing::info!("✅ REGISTER flow test passed (401 challenge received)");
-}
-
-#[tokio::test]
 async fn test_send_register_validates_uri() {
     let _ = tracing_subscriber::fmt()
         .with_test_writer()

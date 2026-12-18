@@ -278,3 +278,21 @@ fn metric(snapshot: &Value, pointer: &str) -> u64 {
         .and_then(Value::as_u64)
         .unwrap_or(0)
 }
+
+pub async fn assert_peer_released(peer: &mut rvoip_sip::StreamPeer, label: &str) {
+    let coordinator = Arc::clone(peer.coordinator());
+    let release = assert_single_endpoint_released(label, &coordinator, Duration::from_secs(40));
+    tokio::pin!(release);
+    // Keep consuming terminal notifications. Our own unread subscriber
+    // queue is one of the resources counted by the drain invariant.
+    loop {
+        tokio::select! {
+            _ = &mut release => break,
+            event = peer.next_event() => match event {
+                Some(rvoip_sip::Event::SessionRefreshFailed { .. }) => panic!("duplicate refresh failure"),
+                Some(_) => {},
+                None => { release.await; break; }
+            },
+        }
+    }
+}

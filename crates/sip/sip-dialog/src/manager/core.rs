@@ -4640,12 +4640,18 @@ async fn run_outbound_flow_loop(
     loop {
         tokio::select! {
             _ = ticker.tick() => {
+                // The timeout is longer than the interval. Resetting it for
+                // every tick would keep a silent peer alive indefinitely.
+                // Arm before the write so a fast pong cannot be lost.
+                if !flow.record_ping_sent().await {
+                    if flow.state().await == super::outbound_flow::FlowState::Failed { break; }
+                    continue;
+                }
                 match transport
                     .send_raw_via(flow.route.clone(), Bytes::from_static(b"\r\n\r\n"))
                     .await
                 {
                     Ok(()) => {
-                        flow.record_ping_sent().await;
                         tracing::trace!(
                             dest = %flow.destination,
                             "RFC 5626 keep-alive ping sent"
@@ -4672,17 +4678,13 @@ async fn run_outbound_flow_loop(
                 // Pong deadline fired. Re-check state under the flow's
                 // internal locks — if a pong arrived during the wait
                 // it already reset state to `Idle` and we just disarm.
-                if flow.is_pong_overdue().await {
+                if flow.expire_pending_ping().await {
                     tracing::info!(
                         dest = %flow.destination,
                         pong_timeout_ms = flow.pong_timeout.as_millis() as u64,
                         "RFC 5626 pong timeout — marking flow failed"
                     );
-                    if flow.mark_failed().await {
-                        manager
-                            .emit_outbound_flow_failed(&flow, FlowFailureReason::PongTimeout)
-                            .await;
-                    }
+                    manager.emit_outbound_flow_failed(&flow, FlowFailureReason::PongTimeout).await;
                     break;
                 }
                 sleep.as_mut().reset(far_future());
@@ -5128,6 +5130,13 @@ mod outbound_flow_handler_tests {
 
     #[async_trait::async_trait]
     impl Transport for NoopTransport {
+        async fn send_raw_via(
+            &self,
+            _: rvoip_sip_transport::TransportRoute,
+            _: bytes::Bytes,
+        ) -> TransportResult<()> {
+            Ok(())
+        }
         fn local_addr(&self) -> TransportResult<SocketAddr> {
             Ok(self.addr)
         }
@@ -9192,6 +9201,38 @@ mod outbound_flow_handler_tests {
         manager.on_pong_received(dest_addr(9999)).await;
 
         assert_eq!(flow.state().await, FlowState::AwaitingPong);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_flow_expires_once_even_when_interval_is_shorter_than_deadline() {
+        let (manager, mut rx) = make_manager().await;
+        let key = test_key(3);
+        let dest = dest_addr(5083);
+        let flow = install_flow(&manager, key.clone(), dest);
+        let unaffected = install_flow(&manager, test_key(4), dest_addr(5084));
+        let task = tokio::spawn(super::run_outbound_flow_loop(
+            manager.clone(),
+            flow.clone(),
+            NoopTransport::new(),
+        ));
+        tokio::time::timeout(
+            flow.interval + flow.pong_timeout + Duration::from_secs(1),
+            task,
+        )
+        .await
+        .expect("unanswered ping must time out")
+        .unwrap();
+        assert_eq!(flow.state().await, FlowState::Failed);
+        assert_eq!(unaffected.state().await, FlowState::Idle);
+        assert!(!manager.outbound_flows.contains_key(&key));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SessionCoordinationEvent::OutboundFlowFailed {
+                reason: FlowFailureReason::PongTimeout,
+                ..
+            })
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

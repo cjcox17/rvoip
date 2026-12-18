@@ -550,6 +550,7 @@ pub(crate) enum SessionRefreshStateInput {
     /// Any other non-2xx final response to a refresh (491, 422, 488, 403,
     /// 500…). The session is not torn down for it.
     Rejected {
+        retry_after_secs: Option<u32>,
         method: SessionRefreshMethod,
         status_code: u16,
     },
@@ -578,6 +579,13 @@ pub(crate) fn classify_session_refresh_outcome(
         OutboundRequestOutcome::FinalResponse { status_code } => {
             classify_session_refresh_status(method, status_code)
         }
+        OutboundRequestOutcome::ServiceUnavailable { retry_after_secs } => {
+            SessionRefreshStateInput::Rejected {
+                method,
+                status_code: 503,
+                retry_after_secs: Some(retry_after_secs),
+            }
+        }
         OutboundRequestOutcome::Timeout | OutboundRequestOutcome::TransportFailure => {
             SessionRefreshStateInput::TimedOut {
                 method,
@@ -603,11 +611,13 @@ pub(crate) fn classify_session_refresh_status(
         // method rather than switching to re-INVITE.
         (_, 491 | 422) => SessionRefreshStateInput::Rejected {
             method,
+            retry_after_secs: None,
             status_code,
         },
         (SessionRefreshMethod::Update, _) => SessionRefreshStateInput::UpdateFailed,
         (SessionRefreshMethod::Reinvite, _) => SessionRefreshStateInput::Rejected {
             method,
+            retry_after_secs: None,
             status_code,
         },
     }
@@ -695,12 +705,14 @@ impl SessionRefreshStateInput {
                 session.session_refresh_phase = SessionRefreshPhase::Idle;
             }
             Self::Rejected {
+                retry_after_secs,
                 method,
                 status_code,
             } => {
                 session.session_refresh_phase = SessionRefreshPhase::Idle;
                 session.session_refresh_rejection =
                     Some(crate::session_store::state::SessionRefreshRejection {
+                        retry_after_secs,
                         method,
                         status_code,
                     });
@@ -6572,6 +6584,30 @@ a=recvonly\r\n";
             .store
             .lifecycle_handle(&session_id)
             .expect("capture exact UPDATE lifetime");
+        // A competing offer must get its own 491 without taking ownership
+        // of the pending negotiation or corrupting its rollback snapshot.
+        {
+            use actions::exact_response_dispatch_test_hook::{self, Step};
+            let script =
+                exact_response_dispatch_test_hook::install(&session_id, vec![Step::Written]);
+            let (input, transaction) = inbound_response_input("INVITE", "z9hG4bK-cross-glare");
+            let result = machine
+                .process_inbound_response_event_exact(
+                    &handle,
+                    EventType::ReinviteReceived {
+                        sdp: Some(STABLE_REMOTE.replace("sendrecv", "inactive")),
+                    },
+                    input,
+                )
+                .await
+                .expect("reject competing offer");
+            assert!(result.transition.is_none());
+            assert_eq!(script.dispatches(), vec![(transaction, 491)]);
+            exact_response_dispatch_test_hook::remove(&session_id);
+            let pending = machine.store.get_session_snapshot_exact(&handle).unwrap();
+            assert!(pending.pending_offer_answer.is_some());
+            assert_eq!(pending.remote_sdp.as_deref(), Some(STABLE_REMOTE));
+        }
 
         machine
             .process_event_with_remote_sdp_exact(
@@ -6706,6 +6742,30 @@ a=recvonly\r\n";
             .store
             .lifecycle_handle(&session_id)
             .expect("capture exact re-INVITE lifetime");
+        // A competing offer must get its own 491 without taking ownership
+        // of the pending negotiation or corrupting its rollback snapshot.
+        {
+            use actions::exact_response_dispatch_test_hook::{self, Step};
+            let script =
+                exact_response_dispatch_test_hook::install(&session_id, vec![Step::Written]);
+            let (input, transaction) = inbound_response_input("UPDATE", "z9hG4bK-cross-glare");
+            let result = machine
+                .process_inbound_response_event_exact(
+                    &handle,
+                    EventType::UpdateReceived {
+                        sdp: Some(STABLE_REMOTE.replace("sendrecv", "inactive")),
+                    },
+                    input,
+                )
+                .await
+                .expect("reject competing offer");
+            assert!(result.transition.is_none());
+            assert_eq!(script.dispatches(), vec![(transaction, 491)]);
+            exact_response_dispatch_test_hook::remove(&session_id);
+            let pending = machine.store.get_session_snapshot_exact(&handle).unwrap();
+            assert!(pending.pending_offer_answer.is_some());
+            assert_eq!(pending.remote_sdp.as_deref(), Some(STABLE_REMOTE));
+        }
         machine
             .media_adapter
             .fail_next_staged_media_commit_for_test();

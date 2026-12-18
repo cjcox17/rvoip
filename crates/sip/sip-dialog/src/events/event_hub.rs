@@ -822,9 +822,10 @@ impl DialogEventHub {
                                     session_id,
                                     transaction_id: transaction_id.to_string(),
                                     method: transaction_id.method().to_string(),
-                                    outcome: OutboundRequestOutcome::FinalResponse {
-                                        status_code: code,
-                                    },
+                                    outcome:
+                                        crate::manager::transaction_integration::outbound_final(
+                                            &response,
+                                        ),
                                     response_sdp: response_sdp.clone(),
                                 },
                             ))

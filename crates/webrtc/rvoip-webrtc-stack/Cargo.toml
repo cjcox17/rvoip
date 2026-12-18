@@ -205,6 +205,14 @@ workspace = true
 [dependencies.rtc]
 workspace = true
 
+[dependencies.turn]
+version = "0.17.4"
+
+[dependencies.webrtc-util]
+version = "0.17.4"
+default-features = false
+features = ["conn"]
+
 [dependencies.tokio]
 version = "1.49.0"
 features = [

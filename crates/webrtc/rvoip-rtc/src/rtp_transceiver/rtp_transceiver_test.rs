@@ -1,8 +1,8 @@
 use portable_atomic::AtomicUsize;
 
 use super::*;
-use crate::api::media_engine::{MIME_TYPE_OPUS, MIME_TYPE_VP8, MIME_TYPE_VP9};
 use crate::api::APIBuilder;
+use crate::api::media_engine::{MIME_TYPE_OPUS, MIME_TYPE_VP8, MIME_TYPE_VP9};
 use crate::dtls_transport::RTCDtlsTransport;
 use crate::peer_connection::configuration::RTCConfiguration;
 use crate::peer_connection::peer_connection_test::{close_pair_now, create_vnet_pair};
@@ -311,7 +311,7 @@ async fn test_rtp_transceiver_set_direction_causing_negotiation() -> Result<()> 
     Ok(())
 }
 
-#[ignore]
+#[ignore = "requires the virtual network peer fixture and transceiver stop negotiation"]
 #[tokio::test]
 async fn test_rtp_transceiver_stopping() -> Result<()> {
     let (offer_pc, answer_pc, _) = create_vnet_pair().await?;

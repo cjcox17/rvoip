@@ -937,6 +937,8 @@ pub enum IdentityVerificationStatus {
 pub enum OutboundRequestOutcome {
     /// The peer returned a final SIP response for the exact request attempt.
     FinalResponse { status_code: u16 },
+    /// A 503 with an explicit cooldown for this peer.
+    ServiceUnavailable { retry_after_secs: u32 },
     /// The client transaction response timer expired without a final response.
     Timeout,
     /// The selected transport failed before a final response was received.

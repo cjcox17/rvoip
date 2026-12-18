@@ -554,6 +554,18 @@ struct SetupTeardownDeadline {
     kind: SetupTeardownWatchdogKind,
 }
 
+impl SetupTeardownDeadline {
+    // Lookups already require the exact session generation. CancelPending
+    // can advance to Cancelling on a provisional response without rearming.
+    fn still_watches(&self, state: CallState, entered: Instant) -> bool {
+        self.kind.watched_states().contains(&state)
+            && (entered == self.entered_state_at
+                || (self.kind == SetupTeardownWatchdogKind::Cancellation
+                    && state == CallState::Cancelling
+                    && entered > self.entered_state_at))
+    }
+}
+
 impl PartialEq for SetupTeardownDeadline {
     fn eq(&self, other: &Self) -> bool {
         self.deadline == other.deadline && self.sequence == other.sequence
@@ -2030,6 +2042,10 @@ pub struct Config {
     /// `AnsweringHangupPending`). `0` disables the watchdog. Default: `120`.
     pub setup_teardown_timeout_secs: u64,
 
+    /// Optional timeout for locally cancelled outbound calls only. None
+    /// inherits setup_teardown_timeout_secs. Some(0) disables this deadline.
+    pub cancellation_timeout_secs: Option<u64>,
+
     /// Maximum seconds an inbound answered call may remain active without
     /// receiving any RTP packets after answer before rvoip-sip sends local BYE
     /// cleanup and releases the session.
@@ -3287,6 +3303,7 @@ impl std::fmt::Debug for Config {
                 &self.fast_auto_accept_incoming_calls,
             )
             .field("public_info_responses", &self.public_info_responses)
+            .field("cancellation_timeout_secs", &self.cancellation_timeout_secs)
             .field(
                 "setup_teardown_timeout_secs",
                 &self.setup_teardown_timeout_secs,
@@ -3501,6 +3518,7 @@ impl Config {
             fast_auto_accept_incoming_calls: false,
             public_info_responses: false,
             setup_teardown_timeout_secs: Self::DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS,
+            cancellation_timeout_secs: None,
             active_call_no_media_timeout_secs: 0,
             active_call_media_idle_timeout_secs: 0,
             active_call_rtcp_counts_as_media: false,
@@ -3643,6 +3661,7 @@ impl Config {
             fast_auto_accept_incoming_calls: false,
             public_info_responses: false,
             setup_teardown_timeout_secs: Self::DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS,
+            cancellation_timeout_secs: None,
             active_call_no_media_timeout_secs: 0,
             active_call_media_idle_timeout_secs: 0,
             active_call_rtcp_counts_as_media: false,
@@ -11508,12 +11527,21 @@ impl UnifiedCoordinator {
         self.config.playout
     }
 
+    fn setup_watchdog_timeout(&self, kind: SetupTeardownWatchdogKind) -> Duration {
+        if kind == SetupTeardownWatchdogKind::Cancellation {
+            if let Some(seconds) = self.config.cancellation_timeout_secs {
+                return Duration::from_secs(seconds);
+            }
+        }
+        self.setup_teardown_timeout_duration()
+    }
+
     async fn schedule_setup_teardown_timeout_if_current(
         &self,
         session_id: &SessionId,
         kind: SetupTeardownWatchdogKind,
     ) {
-        let timeout = Duration::from_secs(self.config.setup_teardown_timeout_secs);
+        let timeout = self.setup_watchdog_timeout(kind);
         if timeout.is_zero() {
             return;
         }
@@ -11540,7 +11568,7 @@ impl UnifiedCoordinator {
         };
         let Some(deadline) = Instant::now().checked_add(timeout) else {
             tracing::error!(
-                timeout_secs = self.config.setup_teardown_timeout_secs,
+                timeout_secs = timeout.as_secs(),
                 "setup teardown watchdog deadline overflow"
             );
             return;
@@ -11556,7 +11584,7 @@ impl UnifiedCoordinator {
         handle: &SessionRegistryHandle,
         kind: SetupTeardownWatchdogKind,
     ) {
-        let timeout = Duration::from_secs(self.config.setup_teardown_timeout_secs);
+        let timeout = self.setup_watchdog_timeout(kind);
         if timeout.is_zero() {
             return;
         }
@@ -11574,7 +11602,7 @@ impl UnifiedCoordinator {
         }
         let Some(deadline) = Instant::now().checked_add(timeout) else {
             tracing::error!(
-                timeout_secs = self.config.setup_teardown_timeout_secs,
+                timeout_secs = timeout.as_secs(),
                 "setup teardown watchdog deadline overflow"
             );
             return;
@@ -11594,11 +11622,7 @@ impl UnifiedCoordinator {
             .store
             .get_session_snapshot_exact(&deadline.handle)
             .is_ok_and(|current| {
-                deadline
-                    .kind
-                    .watched_states()
-                    .contains(&current.state().call_state)
-                    && current.state().entered_state_at == deadline.entered_state_at
+                deadline.still_watches(current.state().call_state, current.state().entered_state_at)
             })
     }
 
@@ -11628,9 +11652,7 @@ impl UnifiedCoordinator {
             return;
         };
         let current_state = current.state().call_state;
-        if !deadline.kind.watched_states().contains(&current_state)
-            || current.state().entered_state_at != deadline.entered_state_at
-        {
+        if !deadline.still_watches(current_state, current.state().entered_state_at) {
             crate::cleanup_diag::record_setup_teardown_watchdog_disarmed();
             return;
         }

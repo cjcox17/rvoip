@@ -22,7 +22,7 @@ use support::soak::{
 };
 use support::{LoadProfile, ScenarioReport};
 
-#[ignore]
+#[ignore = "long-running release performance and resource retention qualification"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn perf_media_churn() {
     let settings = SoakLoadSettings::from_env();

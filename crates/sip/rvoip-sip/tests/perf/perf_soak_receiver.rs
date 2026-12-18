@@ -30,7 +30,7 @@ use support::soak::{
 };
 use support::{LoadProfile, ResourceSampler, ResourceSummary, ScenarioReport};
 
-#[ignore]
+#[ignore = "requires a paired caller and receiver in the isolated performance harness"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn perf_soak_receiver() {
     let dhat_profile = DhatProfile::start("receiver");

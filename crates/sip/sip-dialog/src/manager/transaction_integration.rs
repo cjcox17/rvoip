@@ -1688,6 +1688,21 @@ fn append_validated_initial_invite_headers(
     })
 }
 
+pub(crate) fn outbound_final(response: &rvoip_sip_core::Response) -> OutboundRequestOutcome {
+    let status_code = response.status_code();
+    if status_code == 503 {
+        if let Some(delay) = response.headers.iter().find_map(|h| match h {
+            rvoip_sip_core::types::TypedHeader::RetryAfter(value) => Some(value.delay),
+            _ => None,
+        }) {
+            return OutboundRequestOutcome::ServiceUnavailable {
+                retry_after_secs: delay,
+            };
+        }
+    }
+    OutboundRequestOutcome::FinalResponse { status_code }
+}
+
 /// Detect a reliable provisional response per RFC 3262.
 ///
 /// Returns `Some(rseq)` when the response carries both `Require: 100rel`
@@ -7309,9 +7324,7 @@ impl DialogManager {
             self.emit_outbound_request_completed(
                 dialog_id,
                 transaction_id,
-                OutboundRequestOutcome::FinalResponse {
-                    status_code: response.status_code(),
-                },
+                outbound_final(&response),
             )
             .await;
         }
@@ -7446,9 +7459,7 @@ impl DialogManager {
             self.emit_outbound_request_completed(
                 dialog_id,
                 transaction_id,
-                OutboundRequestOutcome::FinalResponse {
-                    status_code: response.status_code(),
-                },
+                outbound_final(&response),
             )
             .await;
         }
@@ -7528,32 +7539,24 @@ impl DialogManager {
         let status = response.status_code();
         if (101..200).contains(&status) {
             if let Some(rseq_value) = detect_reliable_provisional(&response) {
-                let should_send = {
+                let previous = {
                     let mut dialog = self.get_dialog_mut(dialog_id)?;
-                    match dialog.last_rseq_acked {
-                        Some(prev) if rseq_value <= prev => {
-                            debug!(
-                                "Ignoring duplicate/out-of-order reliable {}: dialog {} already acked RSeq {} (got {})",
-                                status, dialog_id, prev, rseq_value
-                            );
-                            false
-                        }
-                        _ => {
-                            dialog.last_rseq_acked = Some(rseq_value);
-                            true
-                        }
+                    // Reserve the sequence before awaiting the send. Replays
+                    // must not dispatch another ringing or progress event.
+                    if dialog
+                        .last_rseq_acked
+                        .is_some_and(|prev| rseq_value <= prev)
+                    {
+                        return Ok(());
                     }
+                    dialog.last_rseq_acked.replace(rseq_value)
                 };
-
-                if should_send {
-                    if let Err(e) = self.send_prack(dialog_id, rseq_value).await {
-                        warn!(dialog=%dialog_id, rseq=rseq_value, error=%crate::transaction::safe_diagnostics::SafeOpaqueError::new(&e), "Auto-PRACK failed");
-                        // Roll back the ack record so a retransmit can re-trigger.
-                        if let Ok(mut dialog) = self.get_dialog_mut(dialog_id) {
-                            // Only roll back if we're still the most recent acker.
-                            if dialog.last_rseq_acked == Some(rseq_value) {
-                                dialog.last_rseq_acked = None;
-                            }
+                if let Err(e) = self.send_prack(dialog_id, rseq_value).await {
+                    warn!(dialog=%dialog_id, rseq=rseq_value, error=%crate::transaction::safe_diagnostics::SafeOpaqueError::new(&e), "Auto-PRACK failed");
+                    // Restore the last success unless a later response won.
+                    if let Ok(mut dialog) = self.get_dialog_mut(dialog_id) {
+                        if dialog.last_rseq_acked == Some(rseq_value) {
+                            dialog.last_rseq_acked = previous;
                         }
                     }
                 }

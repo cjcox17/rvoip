@@ -86,6 +86,14 @@ impl RingingUas {
 ///   completes cleanly.
 /// - Every captured request is appended to `captured` for assertions.
 pub async fn boot_ringing_uas(port: u16, ring_delay: Duration) -> RingingUas {
+    boot_ringing_with_final(port, ring_delay, true).await
+}
+
+pub async fn boot_ringing_with_final(
+    port: u16,
+    ring_delay: Duration,
+    send_final: bool,
+) -> RingingUas {
     let addr = format!("127.0.0.1:{port}");
     let sock = Arc::new(UdpSocket::bind(&addr).await.expect("ringing UAS bind"));
     let captured = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
@@ -153,6 +161,9 @@ pub async fn boot_ringing_uas(port: u16, ring_delay: Duration) -> RingingUas {
                     let ok =
                         Message::Response(create_response(&request, StatusCode::Ok)).to_bytes();
                     let _ = sock_task.send_to(&ok, from).await;
+                    if !send_final {
+                        continue;
+                    }
                     // 487 Request Terminated to the originating INVITE so
                     // the UAC's INVITE transaction terminates per RFC 3261.
                     if let Some((invite, invite_from)) = last_invite_task.lock().await.clone() {

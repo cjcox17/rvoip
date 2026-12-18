@@ -1,16 +1,4 @@
-//! H6 deferred (#45): TURN-relay-only ICE transport policy.
-//!
-//! A full end-to-end relay-path test requires a TURN server (e.g. `coturn`)
-//! reachable from both peers — out of scope for this in-repo test. What this
-//! verifies is that the `IceTransportPolicy::Relay` knob propagates correctly:
-//!
-//! - The config field is wired into `RTCConfigurationBuilder::with_ice_transport_policy`.
-//! - With `Relay` policy and no TURN server configured, ICE gathering yields
-//!   zero candidates (host candidates are suppressed).
-//! - With `Relay` policy and a TURN URL configured, gathering attempts to use
-//!   the TURN server (failure to reach an unreachable URL is acceptable; what
-//!   matters is the policy reached webrtc-rs).
-
+//! Check fail-closed relay policy separately from the live UDP relay tests.
 use std::time::Duration;
 
 use rvoip_webrtc::config::IceTransportPolicy;
@@ -18,35 +6,30 @@ use rvoip_webrtc::peer::{PeerRole, RvoipPeerConnection};
 use rvoip_webrtc::{IceServerConfig, WebRtcConfig};
 
 #[tokio::test]
-async fn relay_policy_config_is_accepted_and_peer_still_builds() {
-    // webrtc-rs 0.20-alpha currently still emits host candidates even with
-    // `RTCIceTransportPolicy::Relay` set — relay-only filtering happens at
-    // candidate-pair selection time (during connectivity checks), not at
-    // gather time. The end-user-visible effect on real network paths is the
-    // same (only relay pairs get nominated), but our gather-time SDP still
-    // contains host candidates.
-    //
-    // What we CAN verify here: the config knob propagates without error and
-    // the peer connection still builds + offers. The full e2e relay path test
-    // belongs in an external-TURN integration suite (coturn + iptables).
+async fn relay_policy_requires_a_working_udp_allocation() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let mut config = WebRtcConfig::loopback();
-    config.ice_transport_policy = IceTransportPolicy::Relay;
-
-    let peer = std::sync::Arc::new(
-        RvoipPeerConnection::new(&config, PeerRole::Offerer)
-            .await
-            .expect("offerer with Relay policy"),
-    );
-    peer.add_local_audio_track().await.expect("audio");
-
-    // Offer creation should succeed.
-    let sdp = tokio::time::timeout(Duration::from_secs(10), peer.create_offer_and_gather())
+    for servers in [
+        vec![],
+        vec![IceServerConfig::turn(
+            "turn:127.0.0.1:3478?transport=tcp",
+            "unused",
+            "unused",
+        )],
+    ] {
+        let mut config = WebRtcConfig::loopback();
+        config.ice_transport_policy = IceTransportPolicy::Relay;
+        config.ice_servers = servers;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            RvoipPeerConnection::new(&config, PeerRole::Offerer),
+        )
         .await
-        .expect("gather timeout")
-        .expect("offer");
-    assert!(sdp.contains("m=audio"));
+        .unwrap();
+        assert!(
+            result.is_err(),
+            "a missing or unsupported TURN server must never select host ICE"
+        );
+    }
 }
 
 #[tokio::test]

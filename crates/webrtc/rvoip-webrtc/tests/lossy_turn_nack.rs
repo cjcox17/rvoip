@@ -31,7 +31,6 @@ use support::lossy_turn_fixture::LossyTurnFixture;
 use tokio::sync::Notify;
 
 #[tokio::test]
-#[ignore = "requires the owner-reviewed UDP TURN/NACK alpha-fork candidate"]
 async fn nack_round_trip_through_lossy_turn() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let fixture = LossyTurnFixture::start(0.05, 0xCAFE)
@@ -96,13 +95,22 @@ async fn nack_round_trip_through_lossy_turn() {
     answerer_stream.attach_remote(remote);
 
     let mut inbound = answerer_stream.try_frames_in().unwrap();
+    // Separate the priming packet(s) from the measured RTP sequence.
+    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(150), inbound.recv()).await {
+    }
     let loss_before_media = fixture.snapshot();
-    fixture.enable_loss();
 
     // Pump 200 frames over ~4 s. At 5 % loss → ~10 lost on each direction.
     let pump_offerer = offerer_stream.clone();
-    let pump = tokio::spawn(async move {
+    let pump = async {
         for seq in 1..=200u16 {
+            // Gap detection needs a packet on both sides. A dropped
+            // final datagram with no successor cannot trigger a NACK.
+            if seq == 6 {
+                fixture.enable_loss();
+            } else if seq == 196 {
+                fixture.disable_loss();
+            }
             let payload = silent_opus_payload();
             if pump_offerer
                 .frames_out()
@@ -121,7 +129,7 @@ async fn nack_round_trip_through_lossy_turn() {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    });
+    };
 
     // Drain inbound concurrently so SCTP/RTP back-pressure doesn't stall.
     let drain = tokio::spawn(async move {
@@ -137,7 +145,7 @@ async fn nack_round_trip_through_lossy_turn() {
         received_timestamps
     });
 
-    let _ = pump.await;
+    pump.await;
     let received_timestamps = drain.await.expect("inbound drain task");
     let timestamp_gaps = received_timestamps
         .windows(2)
@@ -179,7 +187,19 @@ async fn nack_round_trip_through_lossy_turn() {
     assert_eq!(
         received_timestamps.len(),
         200,
-        "NACK retransmission should recover every deterministically dropped media frame"
+        "NACK retransmission must recover every frame once: {received_timestamps:?}"
+    );
+    let mut delivered = received_timestamps;
+    delivered.sort_unstable();
+    assert!(
+        delivered
+            .windows(2)
+            .all(|pair| pair[1].wrapping_sub(pair[0]) == 960),
+        "one copy of each original frame: {delivered:?}"
+    );
+    assert!(
+        inbound_stats.jitter_ms < 1000.0,
+        "jitter must use the negotiated RTP clock"
     );
     assert!(
         outbound_stats.outbound.nack_count > 0,

@@ -117,13 +117,25 @@ impl OutboundFlow {
 
     /// Record that a ping just went on the wire. No-op if already
     /// `Failed` so we never revive a terminated flow.
-    pub(crate) async fn record_ping_sent(&self) {
+    pub(crate) async fn record_ping_sent(&self) -> bool {
         let mut state = self.state.write().await;
-        if *state == FlowState::Failed {
-            return;
+        if *state != FlowState::Idle {
+            return false;
         }
         *state = FlowState::AwaitingPong;
         *self.last_ping_at.write().await = Some(Instant::now());
+        true
+    }
+
+    /// The deadline belongs to the outstanding ping. A concurrent pong
+    /// that already restored Idle must win over timeout processing.
+    pub(crate) async fn expire_pending_ping(&self) -> bool {
+        let mut state = self.state.write().await;
+        if *state != FlowState::AwaitingPong {
+            return false;
+        }
+        *state = FlowState::Failed;
+        true
     }
 
     /// Handle a `KeepAlivePongReceived` event: advance `last_pong_at`
@@ -159,6 +171,7 @@ impl OutboundFlow {
     /// The pong-arrives-during-timeout race is resolved by taking the
     /// ping + pong reads under the same `state` guard and requiring
     /// `last_pong >= last_ping` to be satisfied for "pong on time".
+    #[cfg(test)]
     pub(crate) async fn is_pong_overdue(&self) -> bool {
         let state = self.state.read().await;
         if *state != FlowState::AwaitingPong {

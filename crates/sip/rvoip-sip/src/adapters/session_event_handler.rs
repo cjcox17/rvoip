@@ -905,7 +905,8 @@ fn safe_auth_method_label(method: &str) -> &'static str {
 
 fn outbound_request_outcome_label(outcome: OutboundRequestOutcome) -> &'static str {
     match outcome {
-        OutboundRequestOutcome::FinalResponse { .. } => "final-response",
+        OutboundRequestOutcome::FinalResponse { .. }
+        | OutboundRequestOutcome::ServiceUnavailable { .. } => "final-response",
         OutboundRequestOutcome::Timeout => "timeout",
         OutboundRequestOutcome::TransportFailure => "transport-failure",
     }
@@ -931,6 +932,10 @@ fn reinvite_completion_failure(
         OutboundRequestOutcome::FinalResponse { status_code } => Some((
             EventType::Dialog6xxFailure(status_code),
             "re-INVITE failed globally",
+        )),
+        OutboundRequestOutcome::ServiceUnavailable { .. } => Some((
+            EventType::Dialog5xxFailure(503),
+            "re-INVITE service unavailable",
         )),
         OutboundRequestOutcome::Timeout => {
             Some((EventType::DialogTimeout, "re-INVITE transaction timed out"))
@@ -961,6 +966,10 @@ fn update_completion_transition(
         OutboundRequestOutcome::FinalResponse { status_code } => (
             EventType::Dialog6xxFailure(status_code),
             Some("UPDATE failed globally"),
+        ),
+        OutboundRequestOutcome::ServiceUnavailable { .. } => (
+            EventType::Dialog5xxFailure(503),
+            Some("UPDATE service unavailable"),
         ),
         OutboundRequestOutcome::Timeout => (
             EventType::DialogTimeout,
@@ -1098,6 +1107,54 @@ impl CallFailureDiagnostics {
 /// same AoR collapse to a single re-REGISTER. Matches the guidance in
 /// RFC 5626 §4.4.1 (flow recovery should not storm the registrar).
 const OUTBOUND_FLOW_REFRESH_DEBOUNCE: Duration = Duration::from_secs(1);
+// Reserve a refresh under one shard lock. Never hold the guard over an await.
+fn claim_flow_refresh(recent: &DashMap<String, Instant>, aor: String, now: Instant) -> bool {
+    use dashmap::mapref::entry::Entry;
+    match recent.entry(aor) {
+        Entry::Occupied(mut last) => {
+            if now.saturating_duration_since(*last.get()) < OUTBOUND_FLOW_REFRESH_DEBOUNCE {
+                return false;
+            }
+            last.insert(now);
+        }
+        Entry::Vacant(slot) => {
+            slot.insert(now);
+        }
+    }
+    true
+}
+
+#[test]
+fn concurrent_flow_failures_reserve_one_refresh_per_registration() {
+    let recent = DashMap::new();
+    let now = Instant::now();
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    claim_flow_refresh(&recent, "alice".into(), now)
+                })
+            })
+            .collect();
+        assert_eq!(
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .filter(|ok| *ok)
+                .count(),
+            1
+        );
+    });
+    assert!(claim_flow_refresh(&recent, "bob".into(), now));
+    assert!(claim_flow_refresh(
+        &recent,
+        "alice".into(),
+        now + OUTBOUND_FLOW_REFRESH_DEBOUNCE
+    ));
+    assert!(!claim_flow_refresh(&recent, "alice".into(), now));
+}
 
 fn transaction_id_diagnostics(value: &str) -> (&'static str, usize) {
     let class = if value
@@ -5168,6 +5225,7 @@ impl SessionCrossCrateEventHandler {
                     ) {
                         let status_code = match outcome {
                             OutboundRequestOutcome::FinalResponse { status_code } => status_code,
+                            OutboundRequestOutcome::ServiceUnavailable { .. } => 503,
                             OutboundRequestOutcome::Timeout
                             | OutboundRequestOutcome::TransportFailure => 200,
                         };
@@ -5393,7 +5451,23 @@ impl SessionCrossCrateEventHandler {
         {
             // RFC 4028 §10: 408/481 end the session; any other rejection
             // of the refresh re-INVITE (488, 403, 5xx, ...) does not.
-            let input = classify_session_refresh_status(SessionRefreshMethod::Reinvite, status);
+            let input = match response_from_bytes(raw_response.as_ref()).and_then(|response| {
+                response
+                    .headers
+                    .into_iter()
+                    .find_map(|header| match header {
+                        rvoip_sip_core::types::TypedHeader::RetryAfter(value) if status == 503 => {
+                            Some(value.delay)
+                        }
+                        _ => None,
+                    })
+            }) {
+                Some(retry_after_secs) => classify_session_refresh_outcome(
+                    SessionRefreshMethod::Reinvite,
+                    OutboundRequestOutcome::ServiceUnavailable { retry_after_secs },
+                ),
+                None => classify_session_refresh_status(SessionRefreshMethod::Reinvite, status),
+            };
             if let Err(error) = self
                 .state_machine
                 .process_session_refresh_exact(handle, input)
@@ -5701,6 +5775,7 @@ impl SessionCrossCrateEventHandler {
                 .process_session_refresh_exact(
                     handle,
                     SessionRefreshStateInput::Rejected {
+                        retry_after_secs: None,
                         method: SessionRefreshMethod::Reinvite,
                         status_code: 491,
                     },
@@ -5720,6 +5795,7 @@ impl SessionCrossCrateEventHandler {
         if snapshot.pending_reinvite.is_none()
             && snapshot.session_refresh_rejection
                 == Some(crate::session_store::state::SessionRefreshRejection {
+                    retry_after_secs: None,
                     method: SessionRefreshMethod::Reinvite,
                     status_code: 491,
                 })
@@ -5766,31 +5842,15 @@ impl SessionCrossCrateEventHandler {
         Ok(())
     }
 
-    async fn handle_outbound_flow_failed_parts(&self, aor: String, reason: String) -> Result<()> {
-        let now = Instant::now();
-        if let Some(prev) = self
-            .outbound_flow_last_refresh
-            .get(&aor)
-            .map(|e| *e.value())
-        {
-            if now.duration_since(prev) < OUTBOUND_FLOW_REFRESH_DEBOUNCE {
-                debug!(
-                    aor_present = !aor.is_empty(),
-                    aor_bytes = aor.len(),
-                    reason_present = !reason.is_empty(),
-                    reason_bytes = reason.len(),
-                    elapsed_ms = now.duration_since(prev).as_millis(),
-                    "OutboundFlowFailed debounced"
-                );
-                return Ok(());
-            }
-        }
-        self.outbound_flow_last_refresh.insert(aor.clone(), now);
-
+    async fn handle_outbound_flow_failed_parts(&self, aor: String, _reason: String) -> Result<()> {
         let matching_handle = self.state_machine.store.sessions.iter().find_map(|entry| {
             let state = entry.value().snapshot();
             match state.local_uri.as_deref() {
-                Some(uri) if uri == aor.as_str() => state.lifecycle_handle.clone(),
+                Some(uri)
+                    if uri == aor.as_str() && state.call_state == crate::CallState::Registered =>
+                {
+                    state.lifecycle_handle.clone()
+                }
                 _ => None,
             }
         });
@@ -5803,6 +5863,9 @@ impl SessionCrossCrateEventHandler {
             );
             return Ok(());
         };
+        if !claim_flow_refresh(&self.outbound_flow_last_refresh, aor, Instant::now()) {
+            return Ok(());
+        }
         let session_id = handle.session_id().clone();
 
         if let Err(e) = self

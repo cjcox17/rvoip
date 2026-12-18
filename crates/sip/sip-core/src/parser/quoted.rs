@@ -432,35 +432,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn test_rfc_compliance_roadmap() {
-        // This test documents the RFC compliance status
-        // It's marked as ignored because it's meant as documentation, not an actual test
-
-        // Current Status of RFC Compliance:
-        // [✓] Basic quoted-string parsing
-        // [✓] Basic quoted-pair escaping
-        // [✓] UTF-8 support for international characters
-        // [✓] Function to unescape quoted string content (unescape_quoted_string)
-        // [✓] High-level parsers that handle unescaping (parse_quoted_string, parse_comment)
-        // [✓] Support for line folding via improved lws function
-        // [✓] Direct handling of CRLF+WSP in qdtext and ctext
-        // [✓] Proper implementation of LPAREN and RPAREN
-
-        // Implementation Improvements Made:
-        // [✓] The lws function in whitespace.rs now properly implements RFC 3261's
-        //     definition: LWS = [*WSP CRLF] 1*WSP
-        //
-        // [✓] Added direct folded_line parser in quoted.rs to ensure quoted strings
-        //     can contain CRLF+WSP sequences as required by RFC
-        //
-        // [✓] Updated the lparen and rparen functions in separators.rs to match
-        //     the RFC definitions: LPAREN = SWS "(" and RPAREN = ")" SWS
-
-        // The current implementation now provides full RFC compliance as evidenced
-        // by the passing tests for:
-        // - Parsing quoted strings with CRLF+WSP sequences
-        // - Parsing comments with CRLF+WSP sequences
-        // - Properly unescaping and normalizing content in the high-level API
+    fn quoted_pairs_and_folded_whitespace_preserve_the_remainder() {
+        let (rest, _) = parse_quoted_string(b"\"hello\r\n world\\\"!\";next").unwrap();
+        assert_eq!(rest, b";next");
     }
 }

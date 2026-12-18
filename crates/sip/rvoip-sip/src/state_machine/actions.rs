@@ -283,8 +283,12 @@ fn handle_session_refresh_rejection(
     // One more attempt per interval, halfway to the BYE deadline, so a
     // transient rejection (a 500 from a busy SBC) does not cost the call.
     // A rejection of that attempt too leaves the session to expire.
-    let retry_delay = delay / 2;
-    if retry_allowed
+    // Honor the peer's cooldown without extending the negotiated lifetime.
+    let retry_delay = (delay / 2).max(std::time::Duration::from_secs(u64::from(
+        rejection.retry_after_secs.unwrap_or_default(),
+    )));
+    if retry_delay < delay
+        && retry_allowed
         && !session.session_refresh_extra_attempt_used
         && retry_delay >= MIN_SESSION_REFRESH_EXTRA_ATTEMPT_DELAY
     {
@@ -6995,6 +6999,7 @@ mod rfc4028_session_timer_tests {
                 assert_eq!(
                     classify_session_refresh_status(method, status),
                     Input::Rejected {
+                        retry_after_secs: None,
                         method,
                         status_code: status
                     }
@@ -7019,6 +7024,7 @@ mod rfc4028_session_timer_tests {
             assert_eq!(
                 classify_session_refresh_status(Reinvite, status),
                 Input::Rejected {
+                    retry_after_secs: None,
                     method: Reinvite,
                     status_code: status
                 }

@@ -366,12 +366,15 @@ fn test_ice_transport_policy() {
             .with_handler(handler_relay)
             .with_udp_addrs(vec!["127.0.0.1:0"])
             .build()
-            .await
-            .unwrap();
+            .await;
 
-        // Both should succeed
         assert!(pc_all.create_offer(None).await.is_ok());
-        assert!(pc_relay.create_offer(None).await.is_ok());
+        // Without a TURN server relay-only ICE must never expose a host candidate.
+        assert!(matches!(
+            pc_relay,
+            Err(rtc::shared::error::Error::OtherPeerConnectionErr(reason))
+                if reason.contains("UDP TURN allocation")
+        ));
     });
 }
 

@@ -89,16 +89,22 @@ fn standard_video_rtcp_feedback() -> Vec<RTCPFeedback> {
     ]
 }
 
-/// Standard audio RTCP feedback: transport-wide congestion control only.
+/// Negotiate generic NACK for Opus in addition to congestion feedback.
 fn standard_audio_rtcp_feedback() -> Vec<RTCPFeedback> {
-    vec![RTCPFeedback {
-        typ: TYPE_RTCP_FB_TRANSPORT_CC.to_owned(),
-        parameter: String::new(),
-    }]
+    vec![
+        RTCPFeedback {
+            typ: TYPE_RTCP_FB_NACK.to_owned(),
+            parameter: String::new(),
+        },
+        RTCPFeedback {
+            typ: TYPE_RTCP_FB_TRANSPORT_CC.to_owned(),
+            parameter: String::new(),
+        },
+    ]
 }
 
 /// Build a configured `MediaEngine` with:
-/// - Audio: Opus (TWCC), G.711 µ/a-law (SIP interop), telephone-event (DTMF).
+/// - Audio: Opus (TWCC and NACK), G.711 µ/a-law (SIP interop), telephone-event (DTMF).
 /// - Video: VP8, VP9, H.264 (constrained-baseline + level 3.1 profile-level-id
 ///   `42e01f`, the modern web/Safari-compatible profile) — all with the
 ///   standard receiver feedback set (NACK, NACK+PLI, CCM+FIR, REMB, TWCC).

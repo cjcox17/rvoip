@@ -1875,3 +1875,194 @@ async fn initial_invite_retries_keep_the_registered_flow() {
         );
     }
 }
+
+// Deliberately withhold the first response. The programmable transport is
+// entirely in memory, including the addresses below.
+#[tokio::test]
+async fn lost_invite_then_duplicate_success_and_late_ringing_keep_one_dialog() {
+    use rvoip_sip_core::StatusCode;
+    let (manager, transport, tx) = build_event_manager_with_transport().await;
+    let dest = "10.0.2.11:5060".parse().unwrap();
+    let (id, _) = send_test_initial_invite(
+        &manager,
+        vec![ResolvedTarget::immediate(dest, TransportType::Udp)],
+        "loss-reorder",
+    )
+    .await;
+    let copies = wait_for_request_count(&transport, Method::Invite, 2).await;
+    let invite = &copies[0].0;
+    assert_eq!(
+        client_transaction_key_for_request(invite),
+        client_transaction_key_for_request(&copies[1].0)
+    );
+    let answer = |code| response_for_invite(invite, code, "winner", Some("sip:bob@10.0.2.11:5060"));
+    inject_response(&tx, answer(StatusCode::Ok), dest).await;
+    wait_for_request_count(&transport, Method::Ack, 1).await;
+    inject_response(&tx, answer(StatusCode::Ringing), dest).await;
+    inject_response(&tx, answer(StatusCode::Ok), dest).await;
+    wait_for_request_count(&transport, Method::Ack, 2).await;
+    assert_eq!(
+        manager.get_dialog(&id).unwrap().remote_tag.as_deref(),
+        Some("winner")
+    );
+    assert!(requests_sent_as(&transport, Method::Bye).is_empty());
+    assert_eq!(unique_requests_sent_as(&transport, Method::Invite).len(), 1);
+}
+
+#[tokio::test]
+async fn repeated_183_and_older_rseq_do_not_create_more_prack_transactions() {
+    use rvoip_sip_core::{
+        types::{RSeq, Require, TypedHeader},
+        StatusCode,
+    };
+    let (manager, transport, tx) = build_event_manager_with_transport().await;
+    let dest = "10.0.2.12:5060".parse().unwrap();
+    let (id, _) = send_test_initial_invite(
+        &manager,
+        vec![ResolvedTarget::immediate(dest, TransportType::Udp)],
+        "repeated-progress",
+    )
+    .await;
+    let invite = &wait_for_request_count(&transport, Method::Invite, 1).await[0].0;
+    // This low-level fixture constructs the INVITE directly, bypassing
+    // the UAC builder that records its CSeq for subsequent RAck headers.
+    {
+        let mut dialog = manager.get_dialog_mut(&id).unwrap();
+        dialog.invite_cseq = Some(1);
+        dialog.local_cseq = 1;
+    }
+    let progress = |n| {
+        let mut msg = response_for_invite(
+            invite,
+            StatusCode::SessionProgress,
+            "early",
+            Some("sip:bob@10.0.2.12:5060"),
+        );
+        msg.headers
+            .push(TypedHeader::Require(Require::with_tag("100rel")));
+        msg.headers.push(TypedHeader::RSeq(RSeq::new(n)));
+        msg
+    };
+    inject_response(&tx, progress(10), dest).await;
+    let first = wait_for_request_count(&transport, Method::Prack, 1).await;
+    inject_response(&tx, response_for_request(&first[0].0, StatusCode::Ok), dest).await;
+    for seq in [10, 9, 11] {
+        inject_response(&tx, progress(seq), dest).await;
+    }
+    let requests = wait_for_unique_request_count(&transport, Method::Prack, 2).await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(manager.get_dialog(&id).unwrap().last_rseq_acked, Some(11));
+    for (req, expected) in requests.iter().zip([10, 11]) {
+        assert!(req.0.headers.iter().any(
+            |h| matches!(h, TypedHeader::RAck(r) if r.rseq==expected && r.method==Method::Invite)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn failed_udp_proxy_retries_on_tcp_with_same_request_identity() {
+    let (manager, transport) = build_manager_with_transport().await;
+    let first = "10.0.2.13:5060".parse().unwrap();
+    let second = "10.0.2.14:5060".parse().unwrap();
+    transport.program(
+        first,
+        Outcome::DelayedRecoverableFail(
+            std::time::Duration::from_millis(5),
+            "Transaction terminated after timeout".into(),
+        ),
+    );
+    let request = rvoip_sip_core::builder::SimpleRequestBuilder::new(
+        Method::Invite,
+        "sip:service@example.com",
+    )
+    .unwrap()
+    .from("alice", "sip:alice@example.com", Some("tag"))
+    .to("service", "sip:service@example.com", None)
+    .contact("sip:alice@127.0.0.1:5060", None)
+    .call_id("transaction-candidate-slow-fail")
+    .cseq(1)
+    .max_forwards(70)
+    .via("127.0.0.1:5060", "UDP", Some("z9hG4bK-original-candidate"))
+    .build();
+
+    let (_, selected) = manager
+        .send_request_with_candidate_wire_plan(
+            request,
+            vec![
+                ResolvedTarget::immediate(first, TransportType::Udp),
+                ResolvedTarget::immediate(second, TransportType::Tcp),
+            ],
+            None,
+            CandidateWirePlan::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(selected, second);
+    assert_eq!(
+        transport.via_transports(),
+        vec![Some("UDP".into()), Some("TCP".into())]
+    );
+    let requests = requests_sent_as(&transport, Method::Invite);
+    assert_eq!(requests.len(), 2);
+    let (a, b) = (&requests[0].0, &requests[1].0);
+    assert_eq!(a.call_id().unwrap(), b.call_id().unwrap());
+    assert_eq!(a.from().unwrap(), b.from().unwrap());
+    assert_eq!(a.cseq().unwrap(), b.cseq().unwrap());
+    assert_ne!(
+        client_transaction_key_for_request(a),
+        client_transaction_key_for_request(b)
+    );
+}
+
+#[tokio::test]
+async fn options_retransmits_on_loss_then_absorbs_duplicate_response_and_drains() {
+    use std::time::Duration;
+    let settings = TimerSettings {
+        t1: Duration::from_millis(30),
+        wait_time_k: Duration::from_millis(100),
+        ..TimerSettings::default()
+    };
+    let (manager, transport, tx) =
+        build_event_manager_with_transport_and_timers(Some(settings)).await;
+    let dest = "10.0.2.15:5060".parse().unwrap();
+    let request = rvoip_sip_core::builder::SimpleRequestBuilder::new(
+        Method::Options,
+        "sip:service@example.com",
+    )
+    .unwrap()
+    .from("alice", "sip:alice@example.com", Some("tag"))
+    .to("service", "sip:service@example.com", None)
+    .contact("sip:alice@127.0.0.1:5060", None)
+    .call_id("options-duplicate")
+    .cseq(1)
+    .max_forwards(70)
+    .via("127.0.0.1:5060", "UDP", Some("z9hG4bK-original-candidate"))
+    .build();
+
+    let (_, _) = manager
+        .send_request_with_candidate_wire_plan(
+            request,
+            vec![ResolvedTarget::immediate(dest, TransportType::Udp)],
+            None,
+            CandidateWirePlan::default(),
+        )
+        .await
+        .unwrap();
+    let copies = wait_for_request_count(&transport, Method::Options, 2).await;
+    let reply = response_for_request(&copies[0].0, rvoip_sip_core::StatusCode::Ok);
+    inject_response(&tx, reply.clone(), dest).await;
+    inject_response(&tx, reply, dest).await;
+    let tm = manager.transaction_manager();
+    tokio::time::timeout(Duration::from_secs(7), async {
+        while tm.transaction_count().await != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Timer K must drain the transaction");
+    assert_eq!(
+        unique_requests_sent_as(&transport, Method::Options).len(),
+        1
+    );
+    assert_eq!(tm.orphaned_transaction_destination_count(), 0);
+}

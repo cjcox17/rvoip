@@ -47,6 +47,8 @@ pub struct OutboundRtpStreamAccumulator {
     /// Timestamp of the last RTP packet sent.
     pub last_packet_sent_timestamp: Option<Instant>,
 
+    // Match the NACK responder's 1024-packet history without retaining payloads.
+    pub(crate) recent_packets: Vec<Option<(u16, u32)>>,
     // Retransmission
     /// Retransmitted packets sent (RTX).
     pub retransmitted_packets_sent: u64,
@@ -107,6 +109,22 @@ pub struct OutboundRtpStreamAccumulator {
 }
 
 impl OutboundRtpStreamAccumulator {
+    // When no separate RTX stream is negotiated the NACK responder
+    // resends the original sequence number and timestamp on this SSRC.
+    pub(crate) fn observe_outgoing_packet(&mut self, seq: u16, timestamp: u32, bytes: usize) {
+        if self.rtx_ssrc.is_some() {
+            return;
+        }
+        const HISTORY: usize = 1024;
+        if self.recent_packets.is_empty() {
+            self.recent_packets.resize(HISTORY, None);
+        }
+        let key = (seq, timestamp);
+        if self.recent_packets[usize::from(seq) % HISTORY].replace(key) == Some(key) {
+            self.on_rtx_sent(bytes);
+        }
+    }
+
     /// Called when an RTP packet is sent.
     pub fn on_rtp_sent(&mut self, header_bytes: usize, payload_bytes: usize, now: Instant) {
         self.packets_sent += 1;
@@ -336,6 +354,16 @@ mod tests {
         acc.on_pli_received();
         acc.on_pli_received();
         assert_eq!(acc.pli_count, 3);
+    }
+
+    #[test]
+    fn same_ssrc_retransmits_survive_sequence_wrap_and_reordering() {
+        let mut acc = OutboundRtpStreamAccumulator::default();
+        for (seq, time) in [(65535, 1), (1, 3), (0, 2), (65535, 1), (1, 4)] {
+            acc.observe_outgoing_packet(seq, time, 100);
+        }
+        assert_eq!(acc.retransmitted_packets_sent, 1);
+        assert_eq!(acc.retransmitted_bytes_sent, 100);
     }
 
     #[test]

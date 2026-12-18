@@ -550,40 +550,12 @@ path = "tests/resiliency_invariants.rs"
 required-features = ["perf-tests"]
 
 [[test]]
-name = "resilience_dialog_error_recovery"
-path = "tests/resilience/dialog_error_recovery.rs"
-
-[[test]]
 name = "resilience_pbx_proxy_interop_recovery"
 path = "tests/resilience/pbx_proxy_interop_recovery.rs"
 
 [[test]]
-name = "resilience_rfc3261_transaction_recovery"
-path = "tests/resilience/rfc3261_transaction_recovery.rs"
-
-[[test]]
-name = "resilience_rfc3262_reliable_provisional_recovery"
-path = "tests/resilience/rfc3262_reliable_provisional_recovery.rs"
-
-[[test]]
-name = "resilience_rfc3263_dns_failover_recovery"
-path = "tests/resilience/rfc3263_dns_failover_recovery.rs"
-
-[[test]]
-name = "resilience_rfc3311_update_reinvite_recovery"
-path = "tests/resilience/rfc3311_update_reinvite_recovery.rs"
-
-[[test]]
 name = "resilience_rfc3581_rport_nat_recovery"
 path = "tests/resilience/rfc3581_rport_nat_recovery.rs"
-
-[[test]]
-name = "resilience_rfc4028_session_timer_recovery"
-path = "tests/resilience/rfc4028_session_timer_recovery.rs"
-
-[[test]]
-name = "resilience_rfc5626_outbound_flow_recovery"
-path = "tests/resilience/rfc5626_outbound_flow_recovery.rs"
 
 # Publically-reportable concurrency benchmark suite. Each scenario is a
 # real integration test that writes a JSON result file to

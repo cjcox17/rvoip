@@ -366,8 +366,13 @@ async fn invite_422_retry_cap_surfaces_call_failed() {
         other => panic!("expected CallFailed after cap exhaustion, got {:?}", other),
     }
 
+    #[cfg(feature = "perf-tests")]
+    support::invariants::assert_peer_released(&mut peer, "422 cap").await;
     uas_handle.abort();
 }
+
+#[cfg(feature = "perf-tests")]
+mod support;
 
 // --- 422 interleaved with 401/407 authentication ----------------------------
 

@@ -16,6 +16,14 @@ use shared::marshal::MarshalSize;
 use std::collections::VecDeque;
 use std::time::Instant;
 
+// RTCP reports use RTP timestamp units, while WebRTC exposes seconds.
+fn jitter_seconds(ticks: u32, clock: Option<u32>) -> f64 {
+    match clock {
+        Some(rate) if rate > 0 => f64::from(ticks) / f64::from(rate),
+        _ => 0.0,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct InterceptorHandlerContext {
     is_dtls_handshake_complete: bool,
@@ -89,7 +97,13 @@ where
                         stream.on_rtcp_rr_received(
                             report.last_sequence_number as u64,
                             report.total_lost as u64,
-                            report.jitter as f64,
+                            jitter_seconds(
+                                report.jitter,
+                                self.stats
+                                    .codecs
+                                    .get(&stream.codec_id)
+                                    .map(|c| c.clock_rate),
+                            ),
                             fraction_lost,
                             0.0, // RTT calculation would require additional tracking
                         );
@@ -137,7 +151,16 @@ where
             if let Some(rr) = packet.as_any().downcast_ref::<ReceiverReport>() {
                 for report in &rr.reports {
                     if let Some(stream) = self.stats.inbound_rtp_streams.get_mut(&report.ssrc) {
-                        stream.on_rtcp_rr_generated(report.total_lost as i64, report.jitter as f64);
+                        stream.on_rtcp_rr_generated(
+                            report.total_lost as i64,
+                            jitter_seconds(
+                                report.jitter,
+                                self.stats
+                                    .codecs
+                                    .get(&stream.codec_id)
+                                    .map(|c| c.clock_rate),
+                            ),
+                        );
                     }
                 }
             }
@@ -192,6 +215,9 @@ where
                     .on_fec_packet_received_if_fec(ssrc, payload_bytes);
             }
 
+            if let Packet::Rtcp(reports) = &packet {
+                self.process_read_rtcp_for_stats(reports, msg.now);
+            }
             self.interceptor.handle_read(TaggedPacket {
                 now: msg.now,
                 transport: msg.transport,
@@ -253,6 +279,11 @@ where
                         self.stats.on_rtx_packet_sent_if_rtx(ssrc, payload_bytes);
 
                         if let Some(stream) = self.stats.outbound_rtp_streams.get_mut(&ssrc) {
+                            stream.observe_outgoing_packet(
+                                rtp_packet.header.sequence_number,
+                                rtp_packet.header.timestamp,
+                                payload_bytes,
+                            );
                             stream.on_rtp_sent(
                                 rtp_packet.header.marshal_size(),
                                 payload_bytes,

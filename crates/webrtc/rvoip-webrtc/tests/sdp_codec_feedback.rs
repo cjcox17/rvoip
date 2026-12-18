@@ -60,6 +60,7 @@ async fn offer_sdp_includes_opus_transport_cc_feedback() {
     peer.add_local_audio_track().await.expect("audio");
     let sdp = peer.create_offer_and_gather().await.expect("offer");
 
+    assert!(sdp.lines().any(|line| line.trim() == "a=rtcp-fb:111 nack"));
     // The Opus payload-type (111) must carry a transport-cc rtcp-fb line.
     let has_opus_twcc = sdp
         .lines()

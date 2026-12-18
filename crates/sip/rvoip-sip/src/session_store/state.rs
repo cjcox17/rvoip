@@ -131,6 +131,7 @@ impl SessionRefreshMethod {
 /// and keeping the session until it expires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SessionRefreshRejection {
+    pub(crate) retry_after_secs: Option<u32>,
     pub(crate) method: SessionRefreshMethod,
     pub(crate) status_code: u16,
 }

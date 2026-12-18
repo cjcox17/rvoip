@@ -161,6 +161,10 @@ impl LossyTurnFixture {
         self.loss.enabled.store(true, Ordering::Release);
     }
 
+    pub fn disable_loss(&self) {
+        self.loss.enabled.store(false, Ordering::Release);
+    }
+
     pub fn snapshot(&self) -> LossyTurnSnapshot {
         self.loss.snapshot()
     }

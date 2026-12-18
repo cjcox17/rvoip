@@ -92,7 +92,7 @@ struct ReceiverEndpoint {
     coordinator: Arc<rvoip_sip::UnifiedCoordinator>,
 }
 
-#[ignore]
+#[ignore = "requires a paired caller and receiver in the isolated performance harness"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn perf_burst_receiver() {
     let dhat_profile = DhatProfile::start("burst_receiver");

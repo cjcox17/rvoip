@@ -6,13 +6,9 @@
 //! merge, conflict guard, stash lifecycle, auto-emit consultation,
 //! trace redaction, multipart helpers).
 //!
-//! Tests that can be exercised without multi-coordinator scaffolding
-//! are implemented here. Tests that need two-coordinator B2BUA, a
-//! registrar mock, or a redirect-follow loop remain `#[ignore]`d
-//! skeletons until their harness lands.
-//!
-//! Each `#[test]` is annotated with the §10 row it covers and either
-//! exercises the contract or documents the missing harness.
+//! Wire-level checks live in outbound_request_builders_integration,
+//! builder_auth_retry_preserves_headers, b2bua_carry_through_integration,
+//! outbound_proxy_per_method_routing and the registrar response doctests.
 
 #![allow(dead_code)]
 
@@ -54,49 +50,6 @@ fn assert_verbatim_packet(trace: &rvoip_sip::SipTrace) {
         "wire-contract assertions require a complete SIP packet"
     );
 }
-
-/// §10 #1 — outbound INVITE smoke. Closed by
-/// `outbound_request_builders_integration::invite_builder_extras_reach_the_wire`.
-#[test]
-#[ignore = "covered by outbound_request_builders_integration.rs"]
-fn outbound_invite_smoke() {}
-
-/// §10 #2 — outbound MESSAGE smoke. Closed by
-/// `outbound_request_builders_integration::message_builder_extras_reach_the_wire`.
-#[test]
-#[ignore = "covered by outbound_request_builders_integration.rs"]
-fn outbound_message_smoke() {}
-
-/// §10 #3 — outbound OPTIONS smoke. Closed by
-/// `outbound_request_builders_integration::options_builder_extras_reach_the_wire`.
-#[test]
-#[ignore = "covered by outbound_request_builders_integration.rs"]
-fn outbound_options_smoke() {}
-
-/// §10 #4 — in-dialog BYE smoke. Closed by
-/// `outbound_request_builders_integration::bye_builder_extras_reach_the_wire`
-/// (currently #[ignore]d — see SDP-harness note in that file).
-#[test]
-#[ignore = "covered by outbound_request_builders_integration.rs"]
-fn in_dialog_bye_smoke() {}
-
-/// §10 #5 — in-dialog REFER smoke. Closed by
-/// `outbound_request_builders_integration::refer_builder_extras_reach_the_wire`.
-#[test]
-#[ignore = "covered by outbound_request_builders_integration.rs"]
-fn in_dialog_refer_smoke() {}
-
-/// §10 #6 — in-dialog NOTIFY smoke. Closed by
-/// `outbound_request_builders_integration::notify_builder_extras_reach_the_wire`.
-#[test]
-#[ignore = "covered by outbound_request_builders_integration.rs"]
-fn in_dialog_notify_smoke() {}
-
-/// §10 #7 — in-dialog INFO smoke. Closed by
-/// `outbound_request_builders_integration::info_builder_extras_reach_the_wire`.
-#[test]
-#[ignore = "covered by outbound_request_builders_integration.rs"]
-fn in_dialog_info_smoke() {}
 
 /// §10 #8 — in-dialog UPDATE smoke. Drives `coord.update(&session)`
 /// (equivalently `session.update()`) against an established call
@@ -540,25 +493,6 @@ async fn conflict_guard_integration() {
     coord.terminate_current_session().await.ok();
 }
 
-/// §10 #12 — Stash lifecycle. Sub-case (b) — two concurrent `.bye()`
-/// calls on the same session — is covered by
-/// `conflict_guard_integration` above. Sub-cases (a) and (c) need an
-/// established-call harness with peer-side answer + media; the
-/// adjacent §10 #4-#9 in-dialog smoke tests in
-/// `outbound_request_builders_integration.rs` cover the load-bearing
-/// stash-then-dispatch path empirically (REFER / NOTIFY / INFO / BYE
-/// all stash and clear correctly on success).
-#[test]
-#[ignore = "sub-case (b) covered by conflict_guard_integration above; (a)/(c) covered empirically by outbound_request_builders_integration.rs"]
-fn stash_lifecycle_integration() {}
-
-/// §10 #13 — Auth retry preserves extras on the wire. Covered
-/// end-to-end by
-/// `tests/builder_auth_retry_preserves_headers::invite_extras_survive_401_driven_auth_retry`.
-#[test]
-#[ignore = "covered by tests/builder_auth_retry_preserves_headers.rs"]
-fn auth_retry_preserves_extras() {}
-
 /// §10 #14 — HeaderPolicy rejects stack-managed name in extras.
 /// Closed by Phase 3's `apply_outbound_extras_policy`. Smoke-level
 /// coverage: invoking `with_header(TypedHeader::CallId(...))` on a
@@ -607,15 +541,6 @@ fn header_policy_outbound_validation() {
         "Strict-mode INVITE must reject CSeq via with_header — got Ok"
     );
 }
-
-/// §10 #15 — Outbound proxy Route prepended on every application-driven
-/// SIP method. Closed by
-/// `outbound_proxy_per_method_routing::outbound_proxy_per_method_routing`,
-/// which stands up a mock UDP proxy and asserts INVITE / REGISTER /
-/// OPTIONS / MESSAGE all carry the configured proxy `Route:` header.
-#[test]
-#[ignore = "covered by outbound_proxy_per_method_routing.rs"]
-fn outbound_proxy_per_method_routing() {}
 
 /// §10 #16 — Auto-emit headers stamp internally-emitted CANCEL.
 /// Closed by Phase 5 (`Action::SendCANCELWithOptions` consults
@@ -1149,41 +1074,6 @@ fn trace_redactor_drop_omits_header_from_trace() {
     );
     assert!(out.contains("Via: SIP/2.0/UDP 127.0.0.1:5060"));
 }
-
-/// §10 #22 — B2BUA carry-through with header policy. Closed by the
-/// `tests/b2bua_carry_through_integration.rs` suite, which now ships
-/// two coverage flavors:
-///
-/// - `b2bua_carry_through_runs_strip_and_rewrite_end_to_end` — fast
-///   smoke test against a hand-built `SipHeaderView`.
-/// - `b2bua_carry_through_drives_real_incoming_call` — full three-coord
-///   alice → b2bua → bob flow that drives `with_headers_from(&call,
-///   ...)` against the real `IncomingCall`'s typed `Arc<Request>` view
-///   (round-trips via the adapter.rs:282 re-parse fix landed 2026-05-13).
-///
-/// Wire-side stack-managed filtering is additionally exercised by
-/// `topology_hiding_guarantee.rs` and
-/// `forbidden_header_guard_integration.rs`.
-#[test]
-#[ignore = "covered by tests/b2bua_carry_through_integration.rs (synthetic + real-IncomingCall flavors)"]
-fn b2bua_carry_through_integration() {}
-
-/// §10 #27 — `RegisterResponseBuilder` setters
-/// (`with_expires` / `with_service_route` / `with_path_echo` /
-/// `with_associated_uri` / `with_min_expires`) stamp the matching
-/// 200 OK headers on the wire.
-///
-/// The `RegisterResponseBuilder` type and its setters exist
-/// (`api/respond/register_response.rs`). End-to-end coverage requires
-/// running a registrar peer that calls
-/// `IncomingRegister::accept_builder()` from its `on_register_received`
-/// handler — a registrar-style CallbackPeer, which is the
-/// `rvoip-sip-registrar` crate's territory. The §14 spec scope notes
-/// the registrar-crate migration is a follow-up; the response-side
-/// authoring contract is asserted via doctest on the builder itself.
-#[test]
-#[ignore = "covered by rvoip-sip-registrar crate; setter-level authoring contract asserted in api/respond/register_response.rs doctests"]
-fn registrar_response_builder() {}
 
 /// §10 #24 — multipart/mixed body round-trip.
 ///

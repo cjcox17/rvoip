@@ -5,26 +5,23 @@
 //! the ICE servers and state.
 
 use crate::runtime;
+use log::{debug, error};
 use rtc::ice::candidate::CandidateConfig;
 use rtc::peer_connection::configuration::{RTCIceServer, RTCIceTransportPolicy};
+use rtc::peer_connection::state::RTCIceGatheringState;
 use rtc::peer_connection::transport::{
     CandidateHostConfig, CandidateServerReflexiveConfig, RTCIceCandidate, RTCIceCandidateInit,
 };
 use rtc::sansio::Protocol;
 use rtc::shared::error::Error;
 use rtc::shared::{FourTuple, TaggedBytesMut, TransportProtocol};
+use rtc::stun::agent::StunEvent;
+use rtc::stun::message::Getter;
+use rtc::stun::xoraddr::XorMappedAddress;
 use rtc::stun::{
     client::Client as StunClient, client::ClientBuilder as StunClientBuilder,
     message::BINDING_REQUEST, message::Message as StunMessage, message::TransactionId,
 };
-/*use rtc::turn::client::{
-    Client as TurnClient, ClientConfig as TurnClientConfig, Event as TurnEvent,
-};*/
-use log::{debug, error};
-use rtc::peer_connection::state::RTCIceGatheringState;
-use rtc::stun::agent::StunEvent;
-use rtc::stun::message::Getter;
-use rtc::stun::xoraddr::XorMappedAddress;
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::Instant;
@@ -101,8 +98,30 @@ impl RTCIceGatherer {
 
     pub(crate) async fn gather(&mut self) -> Result<(), Error> {
         self.state = RTCIceGatheringState::Gathering;
-        self.gather_host_candidates()?;
-        self.gather_srflx_candidates().await?;
+        if self.gather_policy == RTCIceTransportPolicy::Relay {
+            // The socket adapter has already allocated these addresses.
+            // Never disclose a base address or gather direct candidates.
+            for addr in &self.local_addrs {
+                let relay = rtc::peer_connection::transport::CandidateRelayConfig {
+                    base_config: CandidateConfig {
+                        network: "udp".into(),
+                        address: addr.ip().to_string(),
+                        port: addr.port(),
+                        component: 1,
+                        ..Default::default()
+                    },
+                    rel_addr: if addr.is_ipv4() { "0.0.0.0" } else { "::" }.into(),
+                    ..Default::default()
+                }
+                .new_candidate_relay()?;
+                let init = RTCIceCandidate::from(&relay).to_json()?;
+                self.events
+                    .push_back(RTCIceGathererEvent::LocalIceCandidate(init));
+            }
+        } else {
+            self.gather_host_candidates()?;
+            self.gather_srflx_candidates().await?;
+        }
         if self.gathering_clients.is_empty() && self.state != RTCIceGatheringState::Complete {
             self.state = RTCIceGatheringState::Complete;
             self.events

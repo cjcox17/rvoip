@@ -272,7 +272,7 @@ impl AllCallerRetention {
     }
 }
 
-#[ignore]
+#[ignore = "requires a paired caller and receiver in the isolated performance harness"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn perf_burst_caller() {
     let dhat_profile = DhatProfile::start("burst_caller");

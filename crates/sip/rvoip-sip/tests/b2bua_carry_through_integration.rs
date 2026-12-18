@@ -187,11 +187,12 @@ fn build_synthetic_upstream_invite() -> UpstreamView {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn b2bua_carry_through_runs_strip_and_rewrite_end_to_end() {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
-    let (alice_port, bob_port) = PAIR_B2BUA;
+    let (alice_port, _) = PAIR_B2BUA;
 
-    let bob = UdpSocket::bind(("127.0.0.1", bob_port))
+    let bob = UdpSocket::bind(("127.0.0.1", 0))
         .await
         .expect("bob capture UAS");
+    let bob_port = bob.local_addr().unwrap().port();
 
     let alice = UnifiedCoordinator::new(b2bua_receiver_config("alice", alice_port))
         .await
@@ -367,7 +368,6 @@ use support::B2buaCarryThrough;
 
 const PAIR_B2BUA_E2E_ALICE_PORT: u16 = 16420;
 const PAIR_B2BUA_E2E_MIDDLE_PORT: u16 = 16430;
-const PAIR_B2BUA_E2E_BOB_PORT: u16 = 16440;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn b2bua_carry_through_drives_real_incoming_call() {
@@ -375,9 +375,10 @@ async fn b2bua_carry_through_drives_real_incoming_call() {
 
     // bob (downstream UAS) — captures the outbound INVITE wire from
     // the b2bua middle.
-    let bob = UdpSocket::bind(("127.0.0.1", PAIR_B2BUA_E2E_BOB_PORT))
+    let bob = UdpSocket::bind(("127.0.0.1", 0))
         .await
         .expect("bob capture UAS");
+    let bob_port = bob.local_addr().unwrap().port();
 
     // b2bua (middle) — its CallHandler reads each IncomingCall and
     // drives the outbound INVITE using `with_headers_from(&call, ...)`.
@@ -393,7 +394,7 @@ async fn b2bua_carry_through_drives_real_incoming_call() {
 
     let handler = B2buaCarryThrough {
         outbound_coord: outbound_coord.clone(),
-        outbound_target: format!("sip:bob@127.0.0.1:{}", PAIR_B2BUA_E2E_BOB_PORT),
+        outbound_target: format!("sip:bob@127.0.0.1:{}", bob_port),
         outbound_from: format!("sip:b2bua@127.0.0.1:{}", PAIR_B2BUA_E2E_MIDDLE_PORT),
         carry_names: vec![
             HeaderName::Other("History-Info".to_string()),
