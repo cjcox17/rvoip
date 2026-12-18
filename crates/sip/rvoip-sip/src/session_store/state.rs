@@ -409,6 +409,8 @@ pub struct SessionState {
     /// peer — e.g. a SIP carrier trunk — on one leg while its other legs keep
     /// the secure profile.
     pub plain_rtp_offer: bool,
+    #[cfg(feature = "dtls-srtp")]
+    pub(crate) leg_media: Option<crate::LegMedia>,
 
     // Related IDs
     pub dialog_id: Option<DialogId>,
@@ -1002,6 +1004,8 @@ impl SessionState {
             local_media_direction: MediaDirection::SendRecv,
             remote_media_direction: MediaDirection::SendRecv,
             plain_rtp_offer: false,
+            #[cfg(feature = "dtls-srtp")]
+            leg_media: None,
             dialog_id: None,
             media_session_id: None,
             call_id: None,
@@ -1743,6 +1747,8 @@ mod tests {
             extra_headers: vec![secret_header()],
             topology_hiding: true,
             plain_rtp: false,
+            #[cfg(feature = "dtls-srtp")]
+            leg_media: None,
             registered_flow_routes: Vec::new(),
         }));
         session.pending_register_options = Some(Arc::new(

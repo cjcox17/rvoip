@@ -1089,6 +1089,7 @@ struct StagedMediaNegotiation {
 #[cfg(feature = "dtls-srtp")]
 #[derive(Debug, Clone)]
 struct StagedDtlsHandshake {
+    provider: crate::DtlsProvider,
     role: SetupRole,
     expected_remote_fingerprint_sha256: [u8; 32],
 }
@@ -1099,6 +1100,7 @@ struct StagedDtlsHandshake {
 #[cfg(feature = "dtls-srtp")]
 #[derive(Clone)]
 struct EstablishedDtls {
+    provider: crate::DtlsProvider,
     identity: rvoip_rtp_core::dtls_srtp::DtlsIdentity,
     /// This side's resolved role (`active` or `passive`).
     local_role: SetupRole,
@@ -1562,6 +1564,8 @@ pub struct MediaAdapter {
     dtls_setup_role: DtlsSetupRole,
     #[cfg(feature = "dtls-srtp")]
     dtls_provider: crate::DtlsProvider,
+    #[cfg(feature = "dtls-srtp")]
+    pub(crate) inbound_leg_media: Option<crate::InboundLegMedia>,
 
     /// Per-negotiation certificate identity retained until the exact SIP
     /// answer/ACK commit boundary starts the handshake.
@@ -1751,6 +1755,8 @@ impl MediaAdapter {
             dtls_setup_role: DtlsSetupRole::Actpass,
             #[cfg(feature = "dtls-srtp")]
             dtls_provider: crate::DtlsProvider::default(),
+            #[cfg(feature = "dtls-srtp")]
+            inbound_leg_media: None,
             #[cfg(feature = "dtls-srtp")]
             pending_dtls_identities: Arc::new(DashMap::new()),
             #[cfg(feature = "dtls-srtp")]
@@ -2384,6 +2390,56 @@ impl MediaAdapter {
         self.dtls_provider = provider;
     }
 
+    #[cfg(feature = "dtls-srtp")]
+    fn leg_provider(&self, session: &SessionState) -> Result<crate::DtlsProvider> {
+        match session.leg_media {
+            Some(crate::LegMedia::Dtls(provider)) if self.inbound_leg_media.is_some() => {
+                Ok(provider)
+            }
+            None => Ok(self.dtls_provider),
+            _ => Err(SessionError::MediaError(
+                "DTLS session conflicts with leg policy".into(),
+            )),
+        }
+    }
+
+    fn leg_accepts_plain(
+        &self,
+        offer: &SdpSession,
+        crypto: bool,
+        dtls: bool,
+        _selected: bool,
+    ) -> Result<bool> {
+        #[cfg(feature = "dtls-srtp")]
+        if self.inbound_leg_media.is_some() {
+            if !_selected {
+                if !dtls
+                    || crypto
+                    || !matches!(
+                        audio_transport(offer),
+                        Some("UDP/TLS/RTP/SAVP" | "UDP/TLS/RTP/SAVPF")
+                    )
+                {
+                    return Err(SessionError::SDPNegotiationFailed(
+                        "secure leg requires a DTLS-SRTP offer".into(),
+                    ));
+                }
+                return Ok(false);
+            }
+            if crypto
+                || dtls
+                || audio_transport(offer).is_none_or(|t| t != "RTP/AVP")
+                || crate::adapters::ice_adapter::extract_remote_ice(offer).is_some()
+            {
+                return Err(SessionError::SDPNegotiationFailed(
+                    "expected unkeyed RTP/AVP on plain leg".into(),
+                ));
+            }
+            return Ok(true);
+        }
+        Ok(self.accepts_as_plain_rtp(offer, crypto, dtls))
+    }
+
     /// Select the role advertised in outgoing DTLS-SRTP offers.
     pub fn set_dtls_setup_role(&mut self, setup_role: DtlsSetupRole) {
         self.dtls_setup_role = setup_role;
@@ -2970,6 +3026,15 @@ impl MediaAdapter {
         let (remote_ip, remote_port) = self.parse_sdp_connection(remote_sdp)?;
         let parsed_answer = SdpSession::from_str(remote_sdp)
             .map_err(|_| bounded_sdp_failure("remote-answer", "syntax"))?;
+        #[cfg(feature = "dtls-srtp")]
+        if self.inbound_leg_media.is_some() {
+            self.leg_accepts_plain(
+                &parsed_answer,
+                !Self::extract_audio_crypto(&parsed_answer).is_empty(),
+                parse_dtls_offer(&parsed_answer)?.is_some(),
+                session.plain_rtp_offer,
+            )?;
+        }
         // Plain-RTP calls (carrier trunks/legacy peers) do not negotiate RTCP
         // mux; the requirement belongs to the secure/WebRTC profile.
         if !session.plain_rtp_offer {
@@ -3069,6 +3134,7 @@ impl MediaAdapter {
                     None
                 } else {
                     Some(StagedDtlsHandshake {
+                        provider: self.leg_provider(session)?,
                         role: answer.setup_role.complementary(),
                         expected_remote_fingerprint_sha256: answer.fingerprint_sha256,
                     })
@@ -3268,10 +3334,19 @@ impl MediaAdapter {
 
     /// Validate a locally supplied offer before an in-dialog request reaches
     /// the wire. Codec agreement is still determined by the remote answer.
-    pub(crate) fn validate_local_sdp_offer(&self, local_sdp: &str) -> Result<()> {
+    pub(crate) fn validate_local_sdp_offer(&self, local_sdp: &str, _plain_leg: bool) -> Result<()> {
         let parsed_offer = SdpSession::from_str(local_sdp)
             .map_err(|_| bounded_sdp_failure("local-offer", "syntax"))?;
         self.parse_sdp_connection(local_sdp)?;
+        #[cfg(feature = "dtls-srtp")]
+        if self.inbound_leg_media.is_some() {
+            self.leg_accepts_plain(
+                &parsed_offer,
+                !Self::extract_audio_crypto(&parsed_offer).is_empty(),
+                parse_dtls_offer(&parsed_offer)?.is_some(),
+                _plain_leg,
+            )?;
+        }
         if !parsed_offer
             .media_descriptions
             .iter()
@@ -3286,7 +3361,11 @@ impl MediaAdapter {
 
     /// Validate an inbound re-INVITE/UPDATE offer without mutating media or
     /// session state, allowing malformed offers to receive an exact 488.
-    pub(crate) fn validate_inbound_sdp_offer(&self, remote_sdp: &str) -> SrtpDetailedResult<()> {
+    pub(crate) fn validate_inbound_sdp_offer(
+        &self,
+        remote_sdp: &str,
+        plain_leg: bool,
+    ) -> SrtpDetailedResult<()> {
         let parsed_offer = SdpSession::from_str(remote_sdp)
             .map_err(|_| bounded_sdp_failure("remote-offer", "syntax"))?;
         self.parse_sdp_connection(remote_sdp)?;
@@ -3300,7 +3379,12 @@ impl MediaAdapter {
         let has_dtls = false;
         // A plain-RTP offer we were configured to accept is exempt from the
         // secure-media and RTCP-mux requirements for this call.
-        let plain = self.accepts_as_plain_rtp(&parsed_offer, !offered_crypto.is_empty(), has_dtls);
+        let plain = self.leg_accepts_plain(
+            &parsed_offer,
+            !offered_crypto.is_empty(),
+            has_dtls,
+            plain_leg,
+        )?;
         validate_rtcp_mux(&parsed_offer, self.rtcp_mux_required && !plain)?;
         if plain {
             compute_answer_formats(
@@ -3534,8 +3618,12 @@ impl MediaAdapter {
         // RTCP-mux requirements are lifted for this call only. The decision is
         // made by the offer itself, so an offer carrying any keying still goes
         // through the unchanged secure path below.
-        let plain_rtp_answer =
-            self.accepts_as_plain_rtp(&parsed_offer, !offered_crypto.is_empty(), offer_has_dtls);
+        let plain_rtp_answer = self.leg_accepts_plain(
+            &parsed_offer,
+            !offered_crypto.is_empty(),
+            offer_has_dtls,
+            session.plain_rtp_offer,
+        )?;
         let srtp_required = self.srtp_required && !plain_rtp_answer;
         validate_rtcp_mux(&parsed_offer, self.rtcp_mux_required && !plain_rtp_answer)?;
         if plain_rtp_answer {
@@ -3611,6 +3699,7 @@ impl MediaAdapter {
                         (
                             Some(("sha-256".to_string(), fingerprint, role)),
                             Some(StagedDtlsHandshake {
+                                provider: self.leg_provider(session)?,
                                 role,
                                 expected_remote_fingerprint_sha256: offer.fingerprint_sha256,
                             }),
@@ -4138,6 +4227,7 @@ impl MediaAdapter {
                     "peer started a new DTLS handshake on a kept association; answering it"
                 );
                 let plan = StagedDtlsHandshake {
+                    provider: established.provider,
                     role: SetupRole::Passive,
                     expected_remote_fingerprint_sha256: established.remote_fingerprint_sha256,
                 };
@@ -4238,7 +4328,7 @@ impl MediaAdapter {
         let role = setup_role_to_dtls_role(plan.role)?;
         let profiles = dtls_protection_profiles(&self.srtp_offered_suites)?;
         let identity =
-            identity.with_provider(self.dtls_provider, plan.expected_remote_fingerprint_sha256);
+            identity.with_provider(plan.provider, plan.expected_remote_fingerprint_sha256);
         let timeout = Duration::from_secs(10);
         let result = if rehandshake {
             self.controller
@@ -4613,6 +4703,7 @@ impl MediaAdapter {
             self.established_dtls.insert(
                 prepared.negotiation_key.clone(),
                 EstablishedDtls {
+                    provider: plan.provider,
                     identity: identity.clone(),
                     local_role: plan.role,
                     remote_fingerprint_sha256: plan.expected_remote_fingerprint_sha256,
@@ -5803,8 +5894,16 @@ impl MediaAdapter {
         // advertise ICE/DTLS-SRTP/SDES even when the endpoint is configured for
         // WebRTC; the answer is validated against this offer.
         let plain_rtp = session.plain_rtp_offer;
-        #[cfg(feature = "dtls-hybrid")]
-        if plain_rtp && self.dtls_provider != crate::DtlsProvider::Legacy {
+        #[cfg(feature = "dtls-srtp")]
+        if self.inbound_leg_media.is_some() {
+            if plain_rtp != (session.leg_media == Some(crate::LegMedia::Plain)) {
+                return Err(SessionError::MediaError(
+                    "unapproved plain RTP override".into(),
+                ));
+            }
+        } else if session.leg_media.is_some()
+            || (plain_rtp && self.dtls_provider != crate::DtlsProvider::Legacy)
+        {
             return Err(SessionError::MediaError(
                 "Hybrid DTLS forbids per-call plain RTP offers".into(),
             ));
@@ -7058,6 +7157,8 @@ impl Clone for MediaAdapter {
             dtls_setup_role: self.dtls_setup_role,
             #[cfg(feature = "dtls-srtp")]
             dtls_provider: self.dtls_provider,
+            #[cfg(feature = "dtls-srtp")]
+            inbound_leg_media: self.inbound_leg_media.clone(),
             #[cfg(feature = "dtls-srtp")]
             pending_dtls_identities: self.pending_dtls_identities.clone(),
             #[cfg(feature = "dtls-srtp")]
@@ -9014,6 +9115,36 @@ mod sdp_format_tests {
         assert!(session.media_security.is_none());
     }
 
+    #[cfg(feature = "dtls-srtp")]
+    #[test]
+    fn in_dialog_policy_applies_to_local_and_remote_offers() {
+        let mut adapter = MediaAdapter::new(
+            Arc::new(rvoip_media_core::relay::controller::MediaSessionController::new()),
+            Arc::new(SessionStore::new()),
+            "127.0.0.1".parse().unwrap(),
+            16000,
+            16100,
+        );
+        adapter.inbound_leg_media = Some(Arc::new(|_, _| None));
+        let plain = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 20000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
+        let wrong_profile = plain.replace("RTP/AVP", "RTP/SAVP");
+        for (offer, plain_leg, valid) in [
+            (plain, true, true),
+            (plain, false, false),
+            (&wrong_profile, true, false),
+            (&wrong_profile, false, false),
+        ] {
+            assert_eq!(
+                adapter.validate_local_sdp_offer(offer, plain_leg).is_ok(),
+                valid
+            );
+            assert_eq!(
+                adapter.validate_inbound_sdp_offer(offer, plain_leg).is_ok(),
+                valid
+            );
+        }
+    }
+
     #[test]
     fn inbound_sdes_preflight_rejects_malformed_key_material_before_state_mutation() {
         use rvoip_media_core::relay::controller::MediaSessionController;
@@ -9030,7 +9161,7 @@ mod sdp_format_tests {
         let malformed = CryptoAttribute::new(1, CryptoSuite::AesCm128HmacSha1_80, "not-base64");
 
         let error = adapter
-            .validate_inbound_sdp_offer(&build_srtp_answer(Some(malformed)))
+            .validate_inbound_sdp_offer(&build_srtp_answer(Some(malformed)), false)
             .expect_err("malformed SDES offer must fail preflight");
         let diagnostic = error
             .downcast_ref::<crate::adapters::srtp_negotiator::SdesNegotiationFailure>()
@@ -10058,7 +10189,7 @@ a=rtpmap:101 telephone-event/8000\r\n";
         assert!(answer.contains("m=audio 9 RTP/AVP 0 101\r\na=mid:mic\r\n"));
         assert_eq!(config.codec, "PCMU");
         adapter
-            .validate_local_sdp_offer(&answer)
+            .validate_local_sdp_offer(&answer, false)
             .expect("the completed SDP is a usable audio description");
 
         session.local_sdp = Some(answer);

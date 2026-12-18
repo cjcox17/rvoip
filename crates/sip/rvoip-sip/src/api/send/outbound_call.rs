@@ -109,6 +109,9 @@ pub struct OutboundCallOptionsSnapshot {
     /// configured secure/WebRTC profile. See
     /// [`OutboundCallBuilder::with_plain_rtp`].
     pub plain_rtp: bool,
+    #[cfg(feature = "dtls-srtp")]
+    /// Selection frozen at originate time for this call only.
+    pub leg_media: Option<crate::LegMedia>,
     /// When true, the outbound INVITE applies SBC topology hiding:
     /// stack-managed Via headers below the top entry are stripped
     /// and Record-Route entries not pointing at this SBC are
@@ -180,6 +183,8 @@ pub struct OutboundCallBuilder {
     state: BuilderHeaderState,
     topology_hiding: bool,
     plain_rtp: bool,
+    #[cfg(feature = "dtls-srtp")]
+    pub(crate) leg_media: Option<crate::LegMedia>,
     registered_flow_routes: Vec<rvoip_sip_transport::TransportRoute>,
     session_id: Option<CallId>,
 }
@@ -209,6 +214,8 @@ impl OutboundCallBuilder {
             state: BuilderHeaderState::default(),
             topology_hiding: false,
             plain_rtp: false,
+            #[cfg(feature = "dtls-srtp")]
+            leg_media: None,
             registered_flow_routes: Vec::new(),
             session_id: None,
         }
@@ -376,6 +383,14 @@ impl OutboundCallBuilder {
         self
     }
 
+    /// Select media for this exact route. Requires per-leg mode at startup.
+    #[cfg(feature = "dtls-srtp")]
+    pub fn with_leg_media(mut self, policy: crate::LegMedia) -> Self {
+        self.leg_media = Some(policy);
+        self.plain_rtp = policy == crate::LegMedia::Plain;
+        self
+    }
+
     /// Use a caller-reserved Session identity for this INVITE.
     ///
     /// This crate-private seam lets the core adapter install its Connection ID
@@ -410,6 +425,20 @@ impl OutboundCallBuilder {
     /// Application-staged headers, PAI override, outbound-proxy
     /// override, credentials and Subject ride through the snapshot.
     pub async fn send(self) -> Result<CallId> {
+        #[cfg(feature = "dtls-srtp")]
+        if self.coord.leg_media_enabled() {
+            if self.sdp.is_some()
+                || self.plain_rtp != (self.leg_media == Some(crate::LegMedia::Plain))
+            {
+                return Err(crate::errors::SessionError::InvalidInput(
+                    "leg media requires a stack-generated, matching offer".into(),
+                ));
+            }
+        } else if self.leg_media.is_some() {
+            return Err(crate::errors::SessionError::InvalidInput(
+                "per-leg media is disabled".into(),
+            ));
+        }
         #[cfg(feature = "perf-call-setup-diagnostics")]
         let send_started = std::time::Instant::now();
         let from = self
@@ -470,6 +499,8 @@ impl OutboundCallBuilder {
             supported_100rel: self.supported_100rel,
             extra_headers,
             plain_rtp: self.plain_rtp,
+            #[cfg(feature = "dtls-srtp")]
+            leg_media: self.leg_media,
             topology_hiding: self.topology_hiding,
             registered_flow_routes: self.registered_flow_routes,
         });
@@ -596,6 +627,8 @@ mod tests {
             )],
             topology_hiding: true,
             plain_rtp: false,
+            #[cfg(feature = "dtls-srtp")]
+            leg_media: None,
             registered_flow_routes: Vec::new(),
         };
 

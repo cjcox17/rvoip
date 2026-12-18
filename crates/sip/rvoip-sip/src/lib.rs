@@ -638,6 +638,26 @@ pub use api::{
 #[cfg(feature = "dtls-srtp")]
 pub use rvoip_rtp_core::dtls_srtp::{dtls_counters, DtlsCounters, DtlsProvider};
 
+/// Immutable media selection for a trusted application route. A plain leg
+/// accepts only unkeyed RTP/AVP. It never results from a failed handshake.
+#[cfg(feature = "dtls-srtp")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegMedia {
+    /// Authorize unkeyed RTP on this route only.
+    Plain,
+    /// Require pinned DTLS-SRTP with the selected provider.
+    Dtls(DtlsProvider),
+}
+
+/// Called once on initial admission with the actual signaling transport and
+/// original request. None keeps the endpoint's mandatory DTLS provider.
+#[cfg(feature = "dtls-srtp")]
+pub type InboundLegMedia = std::sync::Arc<
+    dyn Fn(&rvoip_infra_common::events::cross_crate::SipTransportContext, &[u8]) -> Option<LegMedia>
+        + Send
+        + Sync,
+>;
+
 // Events
 pub use api::dialog_package::{
     DialogInfo, DialogInfoDocument, DialogPackageEvent, DialogPackageState,

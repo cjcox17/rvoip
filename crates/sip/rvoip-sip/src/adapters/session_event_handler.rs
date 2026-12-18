@@ -3844,6 +3844,46 @@ impl SessionCrossCrateEventHandler {
             .cleanup_transaction_receiver(transaction_id);
     }
 
+    async fn reject_initial_invite(
+        &self,
+        transaction_id: rvoip_sip_dialog::transaction::TransactionKey,
+        incoming_dialog_id: Option<&rvoip_sip_dialog::DialogId>,
+        dialog_id_str: &str,
+        status: rvoip_sip_core::StatusCode,
+        extra_headers: Vec<rvoip_sip_core::types::TypedHeader>,
+    ) -> Result<ExactFinalResponseOutcome> {
+        let dialog_api = Arc::clone(&self.dialog_adapter.dialog_api);
+        let cleanup_owner = self.clone();
+        let cleanup_dialog_id = incoming_dialog_id.cloned();
+        let cleanup_dialog_label = dialog_id_str.to_string();
+        let cleanup_transaction = transaction_id.clone();
+        let completion =
+            spawn_retained_exact_response_completion(&self.retained_tasks, async move {
+                let outcome =
+                    author_exact_final_response(dialog_api, transaction_id, status, extra_headers)
+                        .await;
+                // ZeroWire is the only retryable disposition. Preserve its
+                // exact server transaction and dialog route so the negative
+                // processing ACK can authorize one safe lower-layer retry.
+                // Written and WireUnknown are terminal and must retire their
+                // routes without ever authoring a duplicate final response.
+                if exact_final_response_retires_routes(outcome) {
+                    cleanup_owner
+                        .cleanup_rejected_incoming_call_routes(
+                            cleanup_dialog_id.as_ref(),
+                            &cleanup_dialog_label,
+                            &cleanup_transaction,
+                        )
+                        .await;
+                }
+                outcome
+            })?;
+        let outcome = completion
+            .await
+            .map_err(|_| anyhow::anyhow!("INVITE rejection child ended without completion"))?;
+        Ok(outcome)
+    }
+
     async fn reject_and_cleanup_incoming_call_for_overload(
         &self,
         transaction_id: &str,
@@ -3863,39 +3903,15 @@ impl SessionCrossCrateEventHandler {
                 )]
             })
             .unwrap_or_default();
-        let dialog_api = Arc::clone(&self.dialog_adapter.dialog_api);
-        let cleanup_owner = self.clone();
-        let cleanup_dialog_id = incoming_dialog_id.cloned();
-        let cleanup_dialog_label = dialog_id_str.to_string();
-        let cleanup_transaction = transaction_id.clone();
-        let completion =
-            spawn_retained_exact_response_completion(&self.retained_tasks, async move {
-                let outcome = author_exact_final_response(
-                    dialog_api,
-                    transaction_id,
-                    rvoip_sip_core::StatusCode::ServiceUnavailable,
-                    extra_headers,
-                )
-                .await;
-                // ZeroWire is the only retryable disposition. Preserve its
-                // exact server transaction and dialog route so the negative
-                // processing ACK can authorize one safe lower-layer retry.
-                // Written and WireUnknown are terminal and must retire their
-                // routes without ever authoring a duplicate final response.
-                if exact_final_response_retires_routes(outcome) {
-                    cleanup_owner
-                        .cleanup_rejected_incoming_call_routes(
-                            cleanup_dialog_id.as_ref(),
-                            &cleanup_dialog_label,
-                            &cleanup_transaction,
-                        )
-                        .await;
-                }
-                outcome
-            })?;
-        let outcome = completion.await.map_err(|_| {
-            anyhow::anyhow!("server overload response child ended without completion")
-        })?;
+        let outcome = self
+            .reject_initial_invite(
+                transaction_id,
+                incoming_dialog_id,
+                dialog_id_str,
+                rvoip_sip_core::StatusCode::ServiceUnavailable,
+                extra_headers,
+            )
+            .await?;
         exact_final_response_result("server overload 503 response", outcome)?;
         warn!(
             observed_sessions,
@@ -4002,6 +4018,34 @@ impl SessionCrossCrateEventHandler {
             }
         };
 
+        #[cfg(feature = "dtls-srtp")]
+        let leg_media = self
+            .media_adapter
+            .inbound_leg_media
+            .as_ref()
+            .and_then(|select| select(transport.as_ref()?, raw_request.as_deref()?));
+        #[cfg(feature = "dtls-srtp")]
+        if self.media_adapter.inbound_leg_media.is_some()
+            && sdp.as_deref().is_some_and(|offer| {
+                self.media_adapter
+                    .validate_inbound_sdp_offer(offer, leg_media == Some(crate::LegMedia::Plain))
+                    .is_err()
+            })
+        {
+            drop(admission_guard);
+            let outcome = self
+                .reject_initial_invite(
+                    pending_transaction,
+                    incoming_dialog_id.as_ref(),
+                    &dialog_id_str,
+                    rvoip_sip_core::StatusCode::NotAcceptableHere,
+                    Vec::new(),
+                )
+                .await?;
+            exact_final_response_result("media policy 488 response", outcome)?;
+            setup_guard.finish_success();
+            return Ok(());
+        }
         let initial_state = InboundInviteInitialState {
             local_uri: to.clone(),
             remote_uri: from.clone(),
@@ -4014,6 +4058,11 @@ impl SessionCrossCrateEventHandler {
             .store
             .create_session_initialized(session_id.clone(), Role::UAS, true, move |session| {
                 initial_state.apply(session);
+                #[cfg(feature = "dtls-srtp")]
+                {
+                    session.leg_media = leg_media;
+                    session.plain_rtp_offer = leg_media == Some(crate::LegMedia::Plain);
+                }
             })
             .await;
         drop(admission_guard);
@@ -6140,7 +6189,10 @@ impl SessionCrossCrateEventHandler {
         let previous_remote_direction = Some(snapshot.remote_media_direction);
         let has_sdp = sdp.is_some();
         if let Some(offer) = sdp.as_deref() {
-            if let Err(error) = self.media_adapter.validate_inbound_sdp_offer(offer) {
+            if let Err(error) = self
+                .media_adapter
+                .validate_inbound_sdp_offer(offer, snapshot.plain_rtp_offer)
+            {
                 let mut response_input = Some(inbound_response);
                 let terminal = crate::state_machine::actions::send_exact_inbound_final_response(
                     handle.session_id(),

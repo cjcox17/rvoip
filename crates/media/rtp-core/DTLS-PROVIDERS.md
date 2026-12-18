@@ -80,3 +80,17 @@ A strict-to-legacy call can complete signaling before both peers report
 The shared-socket suite reverses ClientHello fragments and drops a reply.
 The sibling SudoSIP workspace exercises browser media and call lifecycle
 under its opt-in `sudosip-node/dtls-hybrid` test feature.
+
+## Per-dialog SIP policy
+
+With `dtls-srtp`, setting `rvoip_sip::Config::inbound_leg_media` enables
+per-leg selection. The callback receives the initial transaction's signaling
+transport context and request. Return `None` for the mandatory configured
+DTLS provider, or select `LegMedia::Dtls(provider)` or `LegMedia::Plain`
+from authenticated routing data. Never grant plaintext based on SDP.
+Use `with_leg_media` on outbound calls with a trusted destination class.
+Enable mandatory DTLS-SRTP and AES_CM_128_HMAC_SHA1_80, and disable
+`accept_plain_rtp_offers`. Hybrid providers require `dtls-hybrid`.
+Unclassified plaintext overrides and custom initial outbound SDP are
+rejected in this mode. The selection stays with the dialog through
+renegotiation. A provider failure never initiates a plaintext retry.

@@ -15,8 +15,6 @@ use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
 
-const PROXY_PORT: u16 = 36220;
-const UAC_PORT: u16 = 36221;
 const EXACT_SDP: &str =
     "v=0\r\no=caller 7 9 IN IP4 192.0.2.44\r\ns=exact\r\nt=0 0\r\na=x-byte-for-byte\r\n";
 
@@ -41,10 +39,11 @@ fn proxy_then_origin_challenge_retains_both_credentials_route_and_body() {
     runtime.block_on(async move {
         tokio::spawn(async move {
     let socket = Arc::new(
-        UdpSocket::bind(format!("127.0.0.1:{PROXY_PORT}"))
+        UdpSocket::bind("127.0.0.1:0")
             .await
             .expect("proxy bind"),
     );
+    let proxy_port = socket.local_addr().expect("bound test socket").port();
     let invite_count = Arc::new(AtomicU32::new(0));
     let seen = Arc::new(Mutex::new(Vec::<SeenInvite>::new()));
 
@@ -123,7 +122,7 @@ fn proxy_then_origin_challenge_retains_both_credentials_route_and_body() {
                 }
                 response.headers.push(TypedHeader::Other(
                     HeaderName::Contact,
-                    HeaderValue::Raw(format!("<sip:origin@127.0.0.1:{PROXY_PORT}>").into_bytes()),
+                    HeaderValue::Raw(format!("<sip:origin@127.0.0.1:{proxy_port}>").into_bytes()),
                 ));
             }
             let _ = socket_task
@@ -132,17 +131,17 @@ fn proxy_then_origin_challenge_retains_both_credentials_route_and_body() {
         }
     });
 
-    let coordinator = UnifiedCoordinator::new(Config::local("alice", UAC_PORT))
+    let coordinator = UnifiedCoordinator::new(Config::local("alice", 0))
         .await
         .expect("UAC coordinator");
     sleep(Duration::from_millis(150)).await;
     coordinator
         .invite(
-            Some(format!("sip:alice@127.0.0.1:{UAC_PORT}")),
+            Some("sip:alice@127.0.0.1".to_string()),
             "sip:bob@origin.invalid".to_string(),
         )
         .with_sdp(EXACT_SDP)
-        .with_outbound_proxy(format!("sip:proxy@127.0.0.1:{PROXY_PORT};lr"))
+        .with_outbound_proxy(format!("sip:proxy@127.0.0.1:{proxy_port};lr"))
         .with_credentials(Credentials::new("alice", "secret"))
         .send()
         .await

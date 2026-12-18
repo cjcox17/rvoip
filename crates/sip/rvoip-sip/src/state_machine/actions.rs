@@ -5106,7 +5106,7 @@ pub(crate) async fn execute_action(
                 None => None,
             };
             if let Some(local_offer) = local_offer.as_ref() {
-                media_adapter.validate_local_sdp_offer(local_offer)?;
+                media_adapter.validate_local_sdp_offer(local_offer, session.plain_rtp_offer)?;
                 session.begin_offer_answer(rvoip_sip_core::Method::Update, local_offer.clone())?;
                 stage_reinvite_local_sdp(session, local_offer.clone());
             }
@@ -5179,7 +5179,7 @@ pub(crate) async fn execute_action(
                 .into());
             }
             if let Some(local_offer) = local_offer.as_ref() {
-                media_adapter.validate_local_sdp_offer(local_offer)?;
+                media_adapter.validate_local_sdp_offer(local_offer, session.plain_rtp_offer)?;
                 begin_reinvite_offer(session, local_offer.clone())?;
             }
             let lease = match dialog_adapter.outbound_request_tracker.prepare(

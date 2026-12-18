@@ -2635,6 +2635,9 @@ pub struct Config {
     /// DTLS engine for initial and subsequent media handshakes.
     #[cfg(feature = "dtls-srtp")]
     pub dtls_provider: crate::DtlsProvider,
+    /// Opt in to explicit per-call selection. Unclassified legs require DTLS.
+    #[cfg(feature = "dtls-srtp")]
+    pub inbound_leg_media: Option<crate::InboundLegMedia>,
 
     /// Inbound jitter buffer: playout smoothing and packet-loss concealment
     /// for received audio.
@@ -3548,6 +3551,8 @@ impl Config {
             dtls_setup_role: DtlsSetupRole::Actpass,
             #[cfg(feature = "dtls-srtp")]
             dtls_provider: crate::DtlsProvider::default(),
+            #[cfg(feature = "dtls-srtp")]
+            inbound_leg_media: None,
             srtp_required: false,
             amr_dtx: false,
             amr_auto_cmr: false,
@@ -3688,6 +3693,8 @@ impl Config {
             dtls_setup_role: DtlsSetupRole::Actpass,
             #[cfg(feature = "dtls-srtp")]
             dtls_provider: crate::DtlsProvider::default(),
+            #[cfg(feature = "dtls-srtp")]
+            inbound_leg_media: None,
             srtp_required: false,
             amr_dtx: false,
             amr_auto_cmr: false,
@@ -5732,8 +5739,8 @@ impl Config {
                     .to_string(),
             ));
         }
-        #[cfg(feature = "dtls-hybrid")]
-        if self.dtls_provider != crate::DtlsProvider::Legacy
+        #[cfg(feature = "dtls-srtp")]
+        if (self.inbound_leg_media.is_some() || self.dtls_provider != crate::DtlsProvider::Legacy)
             && (self.accept_plain_rtp_offers
                 || !self.offer_srtp
                 || !self.srtp_required
@@ -5743,7 +5750,7 @@ impl Config {
                     .contains(&CryptoSuite::AesCm128HmacSha1_80))
         {
             return Err(SessionError::ConfigError(
-                "Hybrid DTLS requires mandatory DTLS-SRTP with AES_CM_128_HMAC_SHA1_80".into(),
+                "Hybrid or per-leg policy requires mandatory DTLS-SRTP with AES_CM_128_HMAC_SHA1_80".into(),
             ));
         }
         if self.offer_srtp && self.srtp_offered_suites.is_empty() {
@@ -9027,6 +9034,11 @@ impl UnifiedCoordinator {
         self.config.local_uri.clone()
     }
 
+    #[cfg(feature = "dtls-srtp")]
+    pub(crate) fn leg_media_enabled(&self) -> bool {
+        self.config.inbound_leg_media.is_some()
+    }
+
     /// The `Contact` URI to advertise on REGISTER for `user`: the explicit
     /// [`Config::contact_uri`] when set, otherwise the actual bound/advertised
     /// transport address as `sip:{user}@{host}:{port}`.
@@ -10066,6 +10078,10 @@ impl UnifiedCoordinator {
         media_adapter_inner.set_dtls_setup_role(config.dtls_setup_role);
         #[cfg(feature = "dtls-srtp")]
         media_adapter_inner.set_dtls_provider(config.dtls_provider);
+        #[cfg(feature = "dtls-srtp")]
+        {
+            media_adapter_inner.inbound_leg_media = config.inbound_leg_media.clone();
+        }
         media_adapter_inner.set_sdes_base64_mode(sdes_base64_mode);
         // Sprint 3 C1 — propagate Comfort Noise opt-in.
         media_adapter_inner.set_comfort_noise(config.comfort_noise_enabled);

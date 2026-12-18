@@ -13,21 +13,26 @@ use rvoip_sip::api::events::Event;
 use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
 use rvoip_sip::SrtpKeyingMode;
 
-fn reserve_loopback_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .expect("reserve loopback port")
-        .local_addr()
-        .expect("local addr")
-        .port()
-}
+// The coordinator starts both TCP and UDP. A free UDP port alone may
+// already belong to a TCP client or a listener on the same host.
+struct Reservation(std::net::TcpListener, std::net::UdpSocket);
 
-fn two_ports() -> (u16, u16) {
-    let first = reserve_loopback_port();
-    let mut second = reserve_loopback_port();
-    while second == first {
-        second = reserve_loopback_port();
+impl Reservation {
+    fn new() -> Self {
+        for _ in 0..32 {
+            let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            if let Ok(udp) = std::net::UdpSocket::bind(tcp.local_addr().unwrap()) {
+                return Self(tcp, udp);
+            }
+        }
+        panic!("no free SIP port for TCP and UDP");
     }
-    (first, second)
+
+    fn port(&self) -> u16 {
+        let port = self.0.local_addr().unwrap().port();
+        assert_eq!(port, self.1.local_addr().unwrap().port());
+        port
+    }
 }
 
 async fn wait_for<T>(
@@ -67,8 +72,14 @@ fn secure_config(name: &str, port: u16, accept_plain: bool) -> Config {
 /// callee accept it, and returns the caller's outcome: the answer SDP, the
 /// failure status, or `Err(0)` when the call was neither answered nor failed
 /// within the wait (a refused offer is not always signalled to the caller).
-async fn call(caller_cfg: Config, callee_cfg: Config, callee_port: u16) -> Result<String, u16> {
+async fn call(
+    caller_cfg: Config,
+    callee_cfg: Config,
+    callee_socket: Reservation,
+) -> Result<String, u16> {
     let caller = UnifiedCoordinator::new(caller_cfg).await.expect("caller");
+    let callee_port = callee_socket.port();
+    drop(callee_socket);
     let callee = UnifiedCoordinator::new(callee_cfg).await.expect("callee");
     let mut caller_events = caller.events().await.expect("caller events");
     let mut callee_events = callee.events().await.expect("callee events");
@@ -129,12 +140,14 @@ fn media_line(sdp: &str) -> &str {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn secure_endpoint_answers_a_plain_rtp_offer_when_told_to() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (caller_port, callee_port) = two_ports();
+    let callee_socket = Reservation::new();
+    let callee_port = callee_socket.port();
+    let caller_port = 0;
 
     let answer = call(
         Config::local("caller", caller_port),
         secure_config("callee", callee_port, true),
-        callee_port,
+        callee_socket,
     )
     .await
     .unwrap_or_else(|status| panic!("plain-RTP call was refused with {status}"));
@@ -153,12 +166,14 @@ async fn secure_endpoint_answers_a_plain_rtp_offer_when_told_to() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plain_rtp_offer_is_still_refused_without_the_option() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (caller_port, callee_port) = two_ports();
+    let callee_socket = Reservation::new();
+    let callee_port = callee_socket.port();
+    let caller_port = 0;
 
     let outcome = call(
         Config::local("caller", caller_port),
         secure_config("callee", callee_port, false),
-        callee_port,
+        callee_socket,
     )
     .await;
 
@@ -172,12 +187,14 @@ async fn plain_rtp_offer_is_still_refused_without_the_option() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_secure_offer_is_not_downgraded_by_the_option() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (caller_port, callee_port) = two_ports();
+    let callee_socket = Reservation::new();
+    let callee_port = callee_socket.port();
+    let caller_port = 0;
 
     let answer = call(
         secure_config("caller", caller_port, false),
         secure_config("callee", callee_port, true),
-        callee_port,
+        callee_socket,
     )
     .await
     .unwrap_or_else(|status| panic!("secure call was refused with {status}"));
@@ -200,7 +217,9 @@ async fn a_secure_offer_is_not_downgraded_by_the_option() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dtls_srtp_endpoint_answers_a_plain_rtp_offer_when_told_to() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (caller_port, callee_port) = two_ports();
+    let callee_socket = Reservation::new();
+    let callee_port = callee_socket.port();
+    let caller_port = 0;
 
     let mut callee = Config::local("callee", callee_port);
     callee.offer_srtp = true;
@@ -213,7 +232,7 @@ async fn dtls_srtp_endpoint_answers_a_plain_rtp_offer_when_told_to() {
     let mut caller = Config::local("caller", caller_port);
     caller.offer_rtcp_mux = false;
 
-    let answer = call(caller, callee, callee_port)
+    let answer = call(caller, callee, callee_socket)
         .await
         .unwrap_or_else(|status| panic!("plain-RTP call was refused with {status}"));
 

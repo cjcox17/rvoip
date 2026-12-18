@@ -43,22 +43,18 @@ use rvoip_sip_core::types::sdp::CryptoSuite;
 
 use rvoip_sip_dialog::transaction::utils::response_builders::create_response;
 
-const UAS_PORT: u16 = 35200;
-const UAC_PORT: u16 = 35201;
-const SUCCESS_UAS_PORT: u16 = 35202;
-const SUCCESS_UAC_PORT: u16 = 35203;
 const TRACE_HEADER_NAME: &str = "X-Trace";
 const TRACE_HEADER_VALUE: &str = "trace-cafe-babe";
 const MALFORMED_SDES_KEY: &str = "not+base64=inside";
 
-async fn run_invite_extras_auth_retry(uas_port: u16, uac_port: u16, fail_bye_before_wire: bool) {
+async fn run_invite_extras_auth_retry(fail_bye_before_wire: bool) {
     let _ = tracing_subscriber::fmt()
         .with_test_writer()
         .with_max_level(tracing::Level::WARN)
         .try_init();
 
-    let uas_addr = format!("127.0.0.1:{uas_port}");
-    let sock = Arc::new(UdpSocket::bind(&uas_addr).await.expect("auth UAS bind"));
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("auth UAS bind"));
+    let uas_port = sock.local_addr().unwrap().port();
 
     let invite_count = Arc::new(AtomicU32::new(0));
     let ack_count = Arc::new(AtomicU32::new(0));
@@ -183,7 +179,7 @@ async fn run_invite_extras_auth_retry(uas_port: u16, uac_port: u16, fail_bye_bef
         }
     });
 
-    let mut config = Config::local("alice", uac_port);
+    let mut config = Config::local("alice", 0);
     config.sip_trace = SipTraceConfig::enabled();
     config.offer_srtp = true;
     config.srtp_required = true;
@@ -481,10 +477,10 @@ async fn run_invite_extras_auth_retry(uas_port: u16, uac_port: u16, fail_bye_bef
 /// runtime `thread_stack_size`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invite_extras_survive_401_driven_auth_retry() {
-    run_invite_extras_auth_retry(UAS_PORT, UAC_PORT, true).await;
+    run_invite_extras_auth_retry(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn successful_negotiation_failure_bye_preserves_single_terminal_event() {
-    run_invite_extras_auth_retry(SUCCESS_UAS_PORT, SUCCESS_UAC_PORT, false).await;
+    run_invite_extras_auth_retry(false).await;
 }

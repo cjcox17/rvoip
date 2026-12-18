@@ -885,6 +885,8 @@ pub(crate) struct OutboundSessionStateInput {
     /// Offer plain RTP (`RTP/AVP`) for this call (carrier trunks, legacy
     /// peers) instead of the endpoint's secure/WebRTC profile.
     plain_rtp: bool,
+    #[cfg(feature = "dtls-srtp")]
+    pub(crate) leg_media: Option<crate::LegMedia>,
     transferor_session_id: Option<SessionId>,
     transferor_lifecycle_handle: Option<SessionRegistryHandle>,
     extra_headers: Vec<rvoip_sip_core::types::TypedHeader>,
@@ -904,6 +906,8 @@ impl OutboundSessionStateInput {
             auth,
             pai_uri,
             plain_rtp: false,
+            #[cfg(feature = "dtls-srtp")]
+            leg_media: None,
             transferor_session_id,
             transferor_lifecycle_handle,
             extra_headers,
@@ -920,6 +924,8 @@ impl OutboundSessionStateInput {
             auth: snapshot.auth.clone(),
             pai_uri,
             plain_rtp: snapshot.plain_rtp,
+            #[cfg(feature = "dtls-srtp")]
+            leg_media: snapshot.leg_media,
             transferor_session_id: snapshot.transfer_leg.clone(),
             transferor_lifecycle_handle,
             extra_headers: snapshot.extra_headers.clone(),
@@ -1087,6 +1093,10 @@ impl EventStateInput {
             session.auth = input.auth;
             session.pai_uri = input.pai_uri;
             session.plain_rtp_offer = input.plain_rtp;
+            #[cfg(feature = "dtls-srtp")]
+            {
+                session.leg_media = input.leg_media;
+            }
             session.is_transfer_call = input.transferor_session_id.is_some();
             session.transferor_session_id = input.transferor_session_id;
             session.transferor_lifecycle_handle = input.transferor_lifecycle_handle;
@@ -3249,6 +3259,25 @@ impl StateMachine {
         let mut refer_notify_input = None;
         let mut inbound_response_input = None;
         let mut invite_2xx_ack_input = None;
+        // A prebuilt answer would bypass stack-owned key selection and
+        // fingerprint checks. Reject before applying any response state.
+        #[cfg(feature = "dtls-srtp")]
+        if self.media_adapter.inbound_leg_media.is_some()
+            && (matches!(&event, EventType::SendEarlyMedia { sdp: Some(_) })
+                || (matches!(&event, EventType::AcceptCall)
+                    && state_input.as_ref().is_some_and(|input| {
+                        input.local_sdp.is_some()
+                            || input
+                                .response
+                                .as_ref()
+                                .is_some_and(|r| r.local_sdp.is_some())
+                    })))
+        {
+            return Err(crate::errors::SessionError::InvalidInput(
+                "per-leg media requires a stack-generated answer".into(),
+            )
+            .into());
+        }
         let mut response_input_active = false;
         let reserved_session_refresh_event = matches!(
             &event,
