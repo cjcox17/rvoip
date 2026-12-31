@@ -110,6 +110,8 @@ pub enum Attribute {
     Software(String),
     /// UNKNOWN-ATTRIBUTES for 420 responses.
     UnknownAttributes(Vec<u16>),
+    /// Any other attribute, by type and value.
+    Raw(u16, Vec<u8>),
 }
 
 /// A STUN message under construction.
@@ -211,6 +213,7 @@ fn encode_attribute(buffer: &mut Vec<u8>, txn: &TransactionId, attribute: &Attri
             ATTR_UNKNOWN_ATTRIBUTES,
             types.iter().flat_map(|t| t.to_be_bytes()).collect(),
         ),
+        Attribute::Raw(attr_type, value) => (*attr_type, value.clone()),
     };
     buffer.extend_from_slice(&attr_type.to_be_bytes());
     buffer.extend_from_slice(&(value.len() as u16).to_be_bytes());
@@ -276,6 +279,10 @@ pub struct ParsedMessage<'a> {
     pub error: Option<(u16, String)>,
     /// Whether MESSAGE-INTEGRITY was present.
     pub has_integrity: bool,
+    /// Comprehension-required attribute types (below 0x8000) this parser
+    /// does not know, in the order they appeared. A request with any is
+    /// answered 420 (RFC 8489 §6.3.1).
+    pub unknown_required: Vec<u16>,
     integrity_offset: Option<usize>,
 }
 
@@ -321,6 +328,7 @@ pub fn parse(data: &[u8]) -> Result<ParsedMessage<'_>, StunError> {
         xor_mapped_address: None,
         error: None,
         has_integrity: false,
+        unknown_required: Vec::new(),
         integrity_offset: None,
     };
 
@@ -338,6 +346,12 @@ pub fn parse(data: &[u8]) -> Result<ParsedMessage<'_>, StunError> {
             return Err(StunError::Malformed("attribute after FINGERPRINT"));
         }
         let value = &data[value_start..value_end];
+        // RFC 8489 §14.5: what follows MESSAGE-INTEGRITY is not covered by
+        // it and is ignored, except FINGERPRINT.
+        if message.has_integrity && attr_type != ATTR_FINGERPRINT {
+            cursor = value_end + (4 - attr_len % 4) % 4;
+            continue;
+        }
         match attr_type {
             ATTR_USERNAME => message.username = std::str::from_utf8(value).ok(),
             ATTR_PRIORITY => {
@@ -393,6 +407,11 @@ pub fn parse(data: &[u8]) -> Result<ParsedMessage<'_>, StunError> {
                 }
                 fingerprint_offset = Some(cursor);
             }
+            // Comprehension-required attributes of STUN and its classic
+            // version that carry nothing an ICE agent acts on.
+            0x0002..=0x0005 | 0x0007 | ATTR_UNKNOWN_ATTRIBUTES | 0x000B | 0x0014 | 0x0015
+            | 0x001C..=0x001E => {}
+            unknown if unknown < 0x8000 => message.unknown_required.push(unknown),
             _ => {}
         }
         cursor = value_end + (4 - attr_len % 4) % 4;
