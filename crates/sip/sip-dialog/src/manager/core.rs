@@ -5937,6 +5937,178 @@ mod outbound_flow_handler_tests {
         assert_eq!(second.uri().to_string(), "sip:bob@127.0.0.1:5094");
     }
 
+    /// A forked outgoing INVITE on a recording transport: the manager, the
+    /// transport, the dialog, its INVITE transaction and the INVITE.
+    async fn forked_invite_fixture(
+        call_id: &str,
+        preloaded_route: Option<&str>,
+    ) -> (
+        DialogManager,
+        Arc<CancelRecordingTransport>,
+        DialogId,
+        TransactionKey,
+        Request,
+    ) {
+        let (manager, transport) = make_recording_manager().await;
+        let mut dialog = Dialog::new(
+            call_id.to_string(),
+            "sip:alice@127.0.0.1:5060".parse().unwrap(),
+            "sip:bob@peer-aor.invalid".parse().unwrap(),
+            Some("alice-tag".to_string()),
+            None,
+            true,
+        );
+        dialog.invite_cseq = Some(1);
+        if let Some(route) = preloaded_route {
+            dialog.route_set = vec![route.parse().unwrap()];
+        }
+        let dialog_id = dialog.id.clone();
+        manager.store_dialog(dialog).await.expect("store dialog");
+        let branch = format!("z9hG4bK-{call_id}");
+        let invite = rvoip_sip_core::builder::SimpleRequestBuilder::new(
+            Method::Invite,
+            "sip:bob@peer-aor.invalid",
+        )
+        .unwrap()
+        .from("Alice", "sip:alice@127.0.0.1:5060", Some("alice-tag"))
+        .to("Bob", "sip:bob@peer-aor.invalid", None)
+        .call_id(call_id)
+        .cseq(1)
+        .via("127.0.0.1:5060", "UDP", Some(&branch))
+        .build();
+        let transaction_id = TransactionKey::new(branch, Method::Invite, false);
+        (manager, transport, dialog_id, transaction_id, invite)
+    }
+
+    /// A reliable 183 from the fork with To tag `tag`.
+    fn fork_progress(
+        invite: &Request,
+        tag: &str,
+        proxy_port: Option<u16>,
+        contact_port: u16,
+        rseq: u32,
+    ) -> Response {
+        use rvoip_sip_core::prelude::RecordRoute;
+        use rvoip_sip_core::types::{RSeq, Require, TypedHeader};
+
+        let mut response = rvoip_sip_core::builder::SimpleResponseBuilder::response_from_request(
+            invite,
+            rvoip_sip_core::StatusCode::SessionProgress,
+            None,
+        )
+        .to("Bob", "sip:bob@peer-aor.invalid", Some(tag))
+        .contact(&format!("sip:bob@127.0.0.1:{contact_port}"), None)
+        .build();
+        if let Some(proxy_port) = proxy_port {
+            response.headers.push(TypedHeader::RecordRoute(
+                RecordRoute::from_str(&format!("<sip:127.0.0.1:{proxy_port};lr>")).unwrap(),
+            ));
+        }
+        response
+            .headers
+            .push(TypedHeader::Require(Require::with_tag("100rel")));
+        response.headers.push(TypedHeader::RSeq(RSeq::new(rseq)));
+        response
+    }
+
+    async fn sent_pracks(transport: &CancelRecordingTransport) -> Vec<(Request, SocketAddr)> {
+        transport
+            .sent
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(message, destination)| match message {
+                rvoip_sip_core::Message::Request(request) if request.method() == Method::Prack => {
+                    Some((request.clone(), *destination))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Forked early dialogs each keep their own RSeq space, route set and
+    /// target: a retransmitted reliable provisional of a fork that was
+    /// already acknowledged is not acknowledged again after another fork
+    /// answered in between, and that fork's next provisional is acknowledged
+    /// on its own dialog.
+    #[tokio::test]
+    async fn fork_each_early_dialog_keeps_its_own_rseq_route_and_target() {
+        let (manager, transport, dialog_id, transaction_id, invite) =
+            forked_invite_fixture("fork-interleaved", None).await;
+
+        for (tag, proxy_port, contact_port, rseq) in [
+            ("fork-a", 5080, 5093, 1),
+            ("fork-b", 5081, 5094, 1),
+            // Fork A retransmits its first provisional.
+            ("fork-a", 5080, 5093, 1),
+        ] {
+            manager
+                .handle_transaction_provisional_response(
+                    &dialog_id,
+                    &transaction_id,
+                    fork_progress(&invite, tag, Some(proxy_port), contact_port, rseq),
+                )
+                .await
+                .expect("reliable provisional is handled");
+        }
+        assert_eq!(
+            sent_pracks(&transport).await.len(),
+            2,
+            "a retransmitted provisional of an acknowledged fork got a second PRACK"
+        );
+
+        manager
+            .handle_transaction_provisional_response(
+                &dialog_id,
+                &transaction_id,
+                fork_progress(&invite, "fork-a", Some(5080), 5093, 2),
+            )
+            .await
+            .expect("second provisional of fork A is handled");
+        let pracks = sent_pracks(&transport).await;
+        assert_eq!(
+            pracks.len(),
+            3,
+            "fork A's second provisional is acknowledged"
+        );
+        let (prack, destination) = &pracks[2];
+        assert_eq!(prack.to().and_then(|to| to.tag()), Some("fork-a"));
+        assert_eq!(destination.port(), 5080, "on fork A's route");
+        assert_eq!(prack.uri().to_string(), "sip:bob@127.0.0.1:5093");
+    }
+
+    /// A fork whose provisional records no route keeps the route the dialog
+    /// started with (RFC 3608 Service-Route or outbound-proxy preload), not
+    /// another fork's Record-Route and not an empty set.
+    #[tokio::test]
+    async fn fork_without_record_route_keeps_the_preloaded_route() {
+        let (manager, transport, dialog_id, transaction_id, invite) =
+            forked_invite_fixture("fork-preload", Some("sip:127.0.0.1:5070;lr")).await;
+
+        for (tag, proxy_port, contact_port) in
+            [("fork-a", Some(5080), 5093), ("fork-b", None, 5094)]
+        {
+            manager
+                .handle_transaction_provisional_response(
+                    &dialog_id,
+                    &transaction_id,
+                    fork_progress(&invite, tag, proxy_port, contact_port, 1),
+                )
+                .await
+                .expect("reliable provisional is handled");
+        }
+        let pracks = sent_pracks(&transport).await;
+        assert_eq!(pracks.len(), 2);
+        let (prack, destination) = &pracks[1];
+        assert_eq!(prack.to().and_then(|to| to.tag()), Some("fork-b"));
+        assert_eq!(
+            destination.port(),
+            5070,
+            "the PRACK for a fork without Record-Route follows the preloaded route"
+        );
+        assert_eq!(prack.uri().to_string(), "sip:bob@127.0.0.1:5094");
+    }
+
     #[tokio::test]
     async fn wildcard_contact_uses_observed_source_for_reason_bye() {
         let (manager, transport) = make_recording_manager().await;

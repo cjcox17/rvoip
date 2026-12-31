@@ -7049,8 +7049,32 @@ impl DialogManager {
             // Update dialog with response information (remote tag, etc.)
             if let Some(to_header) = response.to() {
                 if let Some(to_tag) = to_header.tag() {
-                    info!(dialog=%dialog_id, remote_tag_len=to_tag.len(), "Updating remote tag for dialog");
-                    dialog.set_remote_tag(to_tag.to_string());
+                    let dialog_forming = transaction_id.method() == &rvoip_sip_core::Method::Invite
+                        && matches!(
+                            dialog.state,
+                            crate::dialog::DialogState::Initial | crate::dialog::DialogState::Early
+                        );
+                    if dialog_forming {
+                        // RFC 3261 §13.2.2.4: the fork that sends the 2xx is
+                        // the dialog, whichever fork rang last. Take that
+                        // fork's own route set and target (or the ones the
+                        // INVITE started with) before the 2xx is applied.
+                        info!(dialog=%dialog_id, remote_tag_len=to_tag.len(), "Updating remote tag for dialog");
+                        dialog.select_early_fork(to_tag);
+                    } else if dialog
+                        .remote_tag
+                        .as_deref()
+                        .is_some_and(|known| known != to_tag)
+                    {
+                        // A confirmed dialog never changes identity. A 2xx
+                        // with another To tag is another fork's dialog.
+                        warn!(
+                            dialog=%dialog_id,
+                            "2xx carries a To tag other than the confirmed dialog's; keeping the dialog identity"
+                        );
+                    } else {
+                        dialog.set_remote_tag(to_tag.to_string());
+                    }
                 } else {
                     warn!("200 OK response has no To tag for dialog {}", dialog_id);
                 }
@@ -7148,6 +7172,7 @@ impl DialogManager {
                 match dialog.state {
                     crate::dialog::DialogState::Initial | crate::dialog::DialogState::Early => {
                         dialog.state = crate::dialog::DialogState::Confirmed;
+                        dialog.early_forks = None;
 
                         // RFC 3261 §12.1.2: the UAC route set comes from the
                         // dialog-forming 2xx's Record-Route, reversed, URI
@@ -7506,21 +7531,14 @@ impl DialogManager {
                 if let Some(to_tag) = to_header.tag() {
                     // RFC 3261 §12.1.2 / §13.2.2.4: a provisional with another
                     // To tag comes from another fork of the INVITE and is its
-                    // own early dialog. This stack keeps one early dialog per
-                    // INVITE, so it follows the newest fork as a whole (tag,
-                    // route set, target, RSeq space) instead of mixing that
-                    // fork's answer into the first fork's dialog.
-                    let other_fork = dialog.state != crate::dialog::DialogState::Confirmed
-                        && dialog
-                            .remote_tag
-                            .as_deref()
-                            .is_some_and(|known| known != to_tag);
-                    if other_fork {
-                        dialog.last_rseq_acked = None;
-                        dialog.route_set.clear();
-                    }
-                    if dialog.remote_tag.is_none() || other_fork {
-                        dialog.set_remote_tag(to_tag.to_string());
+                    // own early dialog. The dialog describes the fork that
+                    // answered last as a whole (tag, route set, target, RSeq
+                    // space) and keeps the same for every other fork, so
+                    // each fork's reliable provisionals are acknowledged on
+                    // that fork and none is acknowledged twice.
+                    let new_fork = dialog.state != crate::dialog::DialogState::Confirmed
+                        && dialog.select_early_fork(to_tag);
+                    if new_fork {
                         // RFC 3261 §12.1.2: the response that creates the
                         // early dialog also fixes its route set. Without it
                         // PRACK and early UPDATE skip every record-routing

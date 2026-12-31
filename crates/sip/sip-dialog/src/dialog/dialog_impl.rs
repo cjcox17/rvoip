@@ -124,6 +124,13 @@ pub struct Dialog {
     /// preserve RFC 3262 §4 monotonic ordering.
     pub last_rseq_acked: Option<u32>,
 
+    /// Early-dialog state of the other forks of the dialog-creating INVITE
+    /// (RFC 3261 sections 12.1.2 and 13.2.2.4). The dialog's own fields
+    /// describe the fork that answered last; this keeps what the other
+    /// forks need until one of them answers with a 2xx.
+    #[serde(skip)]
+    pub(crate) early_forks: Option<Box<EarlyForks>>,
+
     /// Monotonic `RSeq` counter for UAS-originated reliable provisionals on
     /// this dialog (RFC 3262 §3). Incremented before being placed on the
     /// wire; initial value is chosen by `next_local_rseq()` to pick a random
@@ -166,6 +173,31 @@ pub struct Dialog {
     /// `Session-Expires` turns the session timer off (RFC 4028 §7.2, §7.4);
     /// a 2xx to a request that never proposed a timer leaves it alone.
     pub session_timer_request_cseqs: Vec<u32>,
+}
+
+/// Most forks of one INVITE whose early state is kept. A fork beyond this
+/// still works; it only loses its RSeq position when another fork answers
+/// in between.
+const MAX_EARLY_FORKS: usize = 16;
+
+/// What one fork of the INVITE needs to keep while another fork is the one
+/// the dialog currently describes.
+#[derive(Debug, Clone)]
+pub(crate) struct EarlyFork {
+    route_set: Vec<Uri>,
+    remote_target: Uri,
+    last_rseq_acked: Option<u32>,
+}
+
+/// The forks of the dialog-creating INVITE seen so far.
+#[derive(Debug, Clone)]
+pub(crate) struct EarlyForks {
+    /// Route set before any response (RFC 3608 / outbound-proxy preload).
+    base_route_set: Vec<Uri>,
+    /// Remote target before any response (the Request-URI).
+    base_remote_target: Uri,
+    /// Forks other than the current one, by To tag.
+    forks: std::collections::HashMap<String, EarlyFork>,
 }
 
 impl fmt::Debug for Dialog {
@@ -248,6 +280,7 @@ impl Dialog {
             max_refresh_failures: 3,
             invite_cseq: None,
             last_rseq_acked: None,
+            early_forks: None,
             local_rseq_counter: 0,
             peer_supports_100rel: false,
             peer_requires_100rel: false,
@@ -461,6 +494,7 @@ impl Dialog {
             max_refresh_failures: 3,
             invite_cseq: Some(cseq_number),
             last_rseq_acked: None,
+            early_forks: None,
             local_rseq_counter: 0,
             peer_supports_100rel: false,
             peer_requires_100rel: false,
@@ -584,6 +618,7 @@ impl Dialog {
             max_refresh_failures: 3,
             invite_cseq: Some(cseq_number),
             last_rseq_acked: None,
+            early_forks: None,
             local_rseq_counter: 0,
             peer_supports_100rel: false,
             peer_requires_100rel: false,
@@ -853,6 +888,65 @@ impl Dialog {
     pub fn update_remote_address(&mut self, remote_addr: std::net::SocketAddr) {
         self.last_known_remote_addr = Some(remote_addr);
         self.last_successful_transaction_time = Some(std::time::SystemTime::now());
+    }
+
+    /// Make the fork with To tag `to_tag` the one this early dialog
+    /// describes (RFC 3261 section 12.1.2: each To tag in the responses to
+    /// one INVITE is a separate early dialog).
+    ///
+    /// The fork that was current keeps its route set, remote target and
+    /// RSeq position for later; the selected fork gets its own back, or, if
+    /// this is its first response, the route set and target the INVITE
+    /// started with. Returns `true` when the fork is new, so the caller
+    /// learns its route set and target from the response.
+    pub(crate) fn select_early_fork(&mut self, to_tag: &str) -> bool {
+        let Some(current) = self.remote_tag.clone() else {
+            self.early_forks = Some(Box::new(EarlyForks {
+                base_route_set: self.route_set.clone(),
+                base_remote_target: self.remote_target.clone(),
+                forks: std::collections::HashMap::new(),
+            }));
+            self.remote_tag = Some(to_tag.to_string());
+            return true;
+        };
+        if current == to_tag {
+            return false;
+        }
+        let base_route_set = self.route_set.clone();
+        let base_remote_target = self.remote_target.clone();
+        let forks = self.early_forks.get_or_insert_with(|| {
+            Box::new(EarlyForks {
+                base_route_set,
+                base_remote_target,
+                forks: std::collections::HashMap::new(),
+            })
+        });
+        if forks.forks.len() < MAX_EARLY_FORKS || forks.forks.contains_key(&current) {
+            forks.forks.insert(
+                current,
+                EarlyFork {
+                    route_set: std::mem::take(&mut self.route_set),
+                    remote_target: self.remote_target.clone(),
+                    last_rseq_acked: self.last_rseq_acked,
+                },
+            );
+        }
+        let is_new = match forks.forks.remove(to_tag) {
+            Some(known) => {
+                self.route_set = known.route_set;
+                self.remote_target = known.remote_target;
+                self.last_rseq_acked = known.last_rseq_acked;
+                false
+            }
+            None => {
+                self.route_set = forks.base_route_set.clone();
+                self.remote_target = forks.base_remote_target.clone();
+                self.last_rseq_acked = None;
+                true
+            }
+        };
+        self.remote_tag = Some(to_tag.to_string());
+        is_new
     }
 
     /// Set the remote tag for this dialog
