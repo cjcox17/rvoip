@@ -442,6 +442,25 @@ impl MediaSessionController {
         Ok(())
     }
 
+    /// Open a dialog's initial plain-RTP latch to any source
+    /// ([`UdpRtpTransport::set_initial_latch_any_source`](rvoip_rtp_core::transport::UdpRtpTransport::set_initial_latch_any_source)).
+    pub async fn set_initial_latch_any_source(
+        &self,
+        dialog_id: &DialogId,
+        any_source: bool,
+    ) -> Result<()> {
+        let transport = self
+            .ice_transport(dialog_id)
+            .await
+            .ok_or_else(|| Error::session_not_found(dialog_id.as_str()))?;
+        let udp = transport
+            .as_any()
+            .downcast_ref::<rvoip_rtp_core::transport::UdpRtpTransport>()
+            .ok_or_else(|| Error::config("the latch rule needs a UDP RTP transport".to_string()))?;
+        udp.set_initial_latch_any_source(any_source);
+        Ok(())
+    }
+
     /// Say whether ICE governs a dialog's media: DTLS is then taken only
     /// from the ICE-nominated address
     /// ([`UdpRtpTransport::set_dtls_ice_only`](rvoip_rtp_core::transport::UdpRtpTransport::set_dtls_ice_only)).

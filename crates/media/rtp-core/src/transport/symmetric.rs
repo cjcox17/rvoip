@@ -213,6 +213,9 @@ pub(crate) struct SymmetricRtpLearner {
     /// public address). They may win the initial latch like the signalled
     /// address.
     trusted_ips: Arc<Vec<IpAddr>>,
+    /// This stream's initial latch is open to any source, whatever the
+    /// policy says ([`Self::set_any_source`]).
+    any_source: bool,
 }
 
 impl SymmetricRtpLearner {
@@ -225,7 +228,15 @@ impl SymmetricRtpLearner {
             candidate: None,
             rebindings: 0,
             trusted_ips: Arc::new(Vec::new()),
+            any_source: false,
         }
+    }
+
+    /// Open (or close) this stream's initial latch to any source. For a
+    /// peer known to send media from an address other than the one it
+    /// signals (some carriers), when the operator chose to accept that.
+    pub(crate) fn set_any_source(&mut self, any_source: bool) {
+        self.any_source = any_source;
     }
 
     /// Replace the edge-observed peer addresses.
@@ -236,6 +247,9 @@ impl SymmetricRtpLearner {
     /// Whether an unauthenticated packet from `source` may win the initial
     /// latch (see [`InitialLatchPolicy`]).
     pub(crate) fn initial_source_allowed(&self, source: SocketAddr) -> bool {
+        if self.any_source {
+            return true;
+        }
         let strict = match self.policy.initial_latch {
             InitialLatchPolicy::AnySource => return true,
             InitialLatchPolicy::TrustedOrNatFallback => false,
@@ -513,6 +527,20 @@ mod tests {
         // The signalled peer still gets in, from any port of its address.
         assert_eq!(
             learner.observe(addr([198, 51, 100, 7], 20_002), 7, 100, now),
+            SymmetricRtpDecision::LatchInitial
+        );
+    }
+
+    /// A leg the application opened to any source latches to the first
+    /// sender, as before the restriction; other legs are not affected.
+    #[test]
+    fn a_leg_opened_to_any_source_latches_to_the_first_sender() {
+        let now = Instant::now();
+        let mut learner = SymmetricRtpLearner::new(SymmetricRtpPolicy::default());
+        learner.set_signalled(Some((addr([198, 51, 100, 7], 20_000), now)));
+        learner.set_any_source(true);
+        assert_eq!(
+            learner.observe(addr([203, 0, 113, 66], 40_000), 9, 1, now),
             SymmetricRtpDecision::LatchInitial
         );
     }

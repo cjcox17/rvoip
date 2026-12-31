@@ -486,6 +486,10 @@ pub struct UdpRtpTransport {
     /// ([`Self::set_trusted_source_ips`]).
     trusted_source_ips: Arc<arc_swap::ArcSwap<Vec<std::net::IpAddr>>>,
 
+    /// The initial latch is open to any source
+    /// ([`Self::set_initial_latch_any_source`]).
+    initial_latch_any_source: Arc<std::sync::atomic::AtomicBool>,
+
     /// The peer address ICE nominated, while the session's ICE agent is
     /// active ([`Self::set_ice_selected_rtp_addr`]). While it is set, an SDP
     /// commit ([`Self::set_remote_rtp_addr`]) only records the SDP address
@@ -784,6 +788,7 @@ impl UdpRtpTransport {
             remote_rtp_addr: Arc::new(ArcSwapOption::from(None)),
             signalled_rtp_addr: Arc::new(ArcSwapOption::from(None)),
             trusted_source_ips: Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+            initial_latch_any_source: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ice_selected_rtp_addr: Arc::new(ArcSwapOption::from(None)),
             #[cfg(feature = "dtls-webrtc")]
             dtls_ice_only: Arc::new(AtomicBool::new(false)),
@@ -866,6 +871,7 @@ impl UdpRtpTransport {
         let remote_rtp_addr = self.remote_rtp_addr.clone();
         let signalled_rtp_addr = self.signalled_rtp_addr.clone();
         let trusted_source_ips = self.trusted_source_ips.clone();
+        let initial_latch_any_source = self.initial_latch_any_source.clone();
         let counters = self.receive_counters.clone();
         let remote_rtcp_addr = self.remote_rtcp_addr.clone();
         let rtcp_mux = self.rtcp_mux.clone();
@@ -1207,6 +1213,10 @@ impl UdpRtpTransport {
                                         if symmetric_rtp.latched_address().is_none() {
                                             symmetric_rtp
                                                 .set_trusted_ips(trusted_source_ips.load_full());
+                                            symmetric_rtp.set_any_source(
+                                                initial_latch_any_source
+                                                    .load(std::sync::atomic::Ordering::Relaxed),
+                                            );
                                         }
                                         let decision = symmetric_rtp.observe_packet(
                                             addr,
@@ -1644,6 +1654,15 @@ impl UdpRtpTransport {
     /// first-sender latching. Takes effect for the next initial latch.
     pub fn set_trusted_source_ips(&self, ips: Vec<std::net::IpAddr>) {
         self.trusted_source_ips.store(Arc::new(ips));
+    }
+
+    /// Open this transport's initial plain-RTP latch to any source,
+    /// whatever the [`InitialLatchPolicy`](super::symmetric::InitialLatchPolicy)
+    /// says: for a peer that sends media from an address other than the
+    /// one it signals. Takes effect for the next initial latch.
+    pub fn set_initial_latch_any_source(&self, any_source: bool) {
+        self.initial_latch_any_source
+            .store(any_source, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The addresses given to [`Self::set_trusted_source_ips`].

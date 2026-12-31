@@ -65,6 +65,11 @@ pub struct LegPeerPolicy {
     /// of its REGISTER or INVITE). Plain RTP latches only to the signalled
     /// address or one of these.
     pub observed_peer_ips: Vec<IpAddr>,
+    /// Plain RTP on this leg may latch to the first sender, whatever
+    /// address was signalled: for a peer known to send media from an
+    /// address other than its SDP `c=` (some carriers), when the operator
+    /// accepts that. Off by default.
+    pub latch_any_source: bool,
 }
 
 /// Decides an inbound leg's [`LegPeerPolicy`] from its initial INVITE, as
@@ -4636,6 +4641,18 @@ impl MediaAdapter {
                         session = %session_id.0,
                         "observed peer addresses not applied: {error}"
                     );
+                }
+                if policy.latch_any_source {
+                    if let Err(error) = self
+                        .controller
+                        .set_initial_latch_any_source(&dialog_id, true)
+                        .await
+                    {
+                        tracing::debug!(
+                            session = %session_id.0,
+                            "any-source latch not applied: {error}"
+                        );
+                    }
                 }
             }
             self.controller
