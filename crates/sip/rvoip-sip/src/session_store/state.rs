@@ -275,6 +275,15 @@ pub struct SessionStateCold {
     pub replaces_header: Option<String>,
     pub referred_by: Option<String>,
     pub refer_transaction_id: Option<String>,
+    /// CSeq number of the REFER most recently received on this session. It
+    /// is the `id` of that REFER's implicit subscription (RFC 3515 2.4.6).
+    pub(crate) refer_cseq: Option<u32>,
+    /// REFERs received on this session so far. NOTIFYs for the second and
+    /// later ones must carry the `id` (RFC 3515 2.4.6).
+    pub(crate) refer_count: u32,
+    /// On a transfer leg: the CSeq of the transferor's REFER this leg was
+    /// dialled for, so its progress is never reported on a later REFER.
+    pub(crate) transferor_refer_cseq: Option<u32>,
     pub is_transfer_call: bool,
     pub transferor_session_id: Option<SessionId>,
     /// Generation-qualified owner of `transferor_session_id`.
@@ -1062,6 +1071,9 @@ impl SessionState {
                 replaces_header: None,
                 referred_by: None,
                 refer_transaction_id: None,
+                refer_cseq: None,
+                refer_count: 0,
+                transferor_refer_cseq: None,
                 is_transfer_call: false,
                 transferor_session_id: None,
                 transferor_lifecycle_handle: None,

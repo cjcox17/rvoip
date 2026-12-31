@@ -14194,7 +14194,8 @@ impl UnifiedCoordinator {
             &snapshot,
             pai_uri,
             transferor_lifecycle_handle,
-        );
+        )
+        .bound_to_current_refer(&self.helpers.state_machine.store);
         let handle = self
             .helpers
             .state_machine

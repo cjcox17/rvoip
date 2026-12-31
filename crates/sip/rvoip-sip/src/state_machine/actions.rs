@@ -1279,6 +1279,10 @@ pub(crate) struct TransferNotifyEffect {
     pub(crate) status_code: u16,
     pub(crate) reason: String,
     pub(crate) observations: Vec<Event>,
+    /// This NOTIFY is the first of a newly accepted REFER's subscription.
+    pub(crate) opens_subscription: bool,
+    /// CSeq of the REFER this NOTIFY reports on, when known.
+    pub(crate) refer_cseq: Option<u32>,
 }
 
 fn exact_transferor_link(
@@ -4815,6 +4819,8 @@ pub(crate) async fn execute_action(
                     status_code: 100,
                     reason: "Trying".to_string(),
                     observations: Vec::new(),
+                    opens_subscription: true,
+                    refer_cseq: session.refer_cseq,
                 }),
             ));
         }
@@ -4828,6 +4834,8 @@ pub(crate) async fn execute_action(
                 return Ok(ActionOutcome::with_deferred_effect(
                     DeferredActionEffect::TransferNotify(TransferNotifyEffect {
                         transferor: transferor_handle,
+                        opens_subscription: false,
+                        refer_cseq: session.transferor_refer_cseq,
                         status_code: 180,
                         reason: "Ringing".to_string(),
                         observations: vec![
@@ -4862,6 +4870,8 @@ pub(crate) async fn execute_action(
                 return Ok(ActionOutcome::with_deferred_effect(
                     DeferredActionEffect::TransferNotify(TransferNotifyEffect {
                         transferor: transferor_handle,
+                        opens_subscription: false,
+                        refer_cseq: session.transferor_refer_cseq,
                         status_code: 200,
                         reason: "OK".to_string(),
                         observations: vec![
@@ -4911,6 +4921,8 @@ pub(crate) async fn execute_action(
                 return Ok(ActionOutcome::with_deferred_effect(
                     DeferredActionEffect::TransferNotify(TransferNotifyEffect {
                         transferor: transferor_handle,
+                        opens_subscription: false,
+                        refer_cseq: session.transferor_refer_cseq,
                         status_code,
                         reason: reason.clone(),
                         observations: vec![

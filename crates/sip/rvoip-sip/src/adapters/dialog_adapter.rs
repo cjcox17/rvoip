@@ -1622,6 +1622,8 @@ pub(crate) struct TransferNotifyDispatchState {
     /// duplicate terminal projections for this exact REFER subscription are
     /// stale and must not reopen it.
     pub(crate) terminal_issued: bool,
+    /// CSeq of the REFER whose subscription this sequence belongs to.
+    pub(crate) refer_cseq: Option<u32>,
 }
 
 /// One FIFO owner for automatic REFER-progress NOTIFYs on an exact session.
@@ -5679,7 +5681,12 @@ impl DialogAdapter {
                 "SIP/2.0 {} {}",
                 status_code, reason
             ))),
-            subscription_id: None,
+            // RFC 3515 2.4.6: NOTIFYs for the second and later REFER of a
+            // dialog must name the REFER by its CSeq in `Event: refer;id=`.
+            subscription_id: session
+                .refer_cseq
+                .filter(|_| session.refer_count > 1)
+                .map(|cseq| cseq.to_string()),
             extra_headers: self.auto_emit_extra_headers.clone(),
         });
         let lease = self

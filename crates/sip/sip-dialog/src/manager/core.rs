@@ -3418,7 +3418,9 @@ impl DialogManager {
     /// - a method with no handler: 405 with `Allow` (RFC 3261 section 8.2.1);
     /// - an in-dialog request whose CSeq is lower than the dialog's remote
     ///   sequence number: 500 with `Retry-After` (section 12.2.2);
-    /// - an in-dialog REFER with no usable `Refer-To`: 400 (RFC 3515 2.4.2).
+    /// - an in-dialog REFER without exactly one usable `Refer-To`: 400
+    ///   (RFC 3515 2.4.2); one whose target is not a `sip`, `sips` or `tel`
+    ///   URI: 416.
     ///
     /// Returns `true` when the request was answered here.
     pub(crate) async fn answer_unprocessable_request(
@@ -3461,15 +3463,39 @@ impl DialogManager {
                             || (method == Method::Update && cseq == remote_cseq));
                     if out_of_order {
                         Some(response_builders::create_out_of_order_response(request))
-                    } else if method == Method::Refer
-                        && request
-                            .typed_header::<rvoip_sip_core::types::refer_to::ReferTo>()
-                            .is_none()
-                    {
-                        Some(response_builders::create_response(
-                            request,
-                            StatusCode::BadRequest,
-                        ))
+                    } else if method == Method::Refer {
+                        // RFC 3515 2.4.2: exactly one Refer-To, or 400.
+                        let refer_to_headers = request
+                            .headers
+                            .iter()
+                            .filter(|header| {
+                                header.name() == rvoip_sip_core::types::HeaderName::ReferTo
+                            })
+                            .count();
+                        let refer_to =
+                            request.typed_header::<rvoip_sip_core::types::refer_to::ReferTo>();
+                        match refer_to {
+                            Some(refer_to) if refer_to_headers == 1 => {
+                                // A target this stack cannot call is refused
+                                // now instead of accepted and never dialled.
+                                let dialable = matches!(
+                                    refer_to.uri().scheme,
+                                    rvoip_sip_core::types::uri::Scheme::Sip
+                                        | rvoip_sip_core::types::uri::Scheme::Sips
+                                        | rvoip_sip_core::types::uri::Scheme::Tel
+                                );
+                                (!dialable).then(|| {
+                                    response_builders::create_response(
+                                        request,
+                                        StatusCode::UnsupportedUriScheme,
+                                    )
+                                })
+                            }
+                            _ => Some(response_builders::create_response(
+                                request,
+                                StatusCode::BadRequest,
+                            )),
+                        }
                     } else {
                         None
                     }
