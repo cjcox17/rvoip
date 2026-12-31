@@ -1766,6 +1766,29 @@ where
     }
 }
 
+/// States in which a local hangup is carried out with BYE: the dialog is
+/// confirmed. A held call and a call with a hold/resume re-INVITE in flight
+/// are as established as an active one.
+fn hangup_sends_bye_from(state: CallState) -> bool {
+    matches!(
+        state,
+        CallState::Active | CallState::OnHold | CallState::HoldPending | CallState::Resuming
+    )
+}
+
+/// States in which teardown is already under way or finished. A repeated
+/// hangup there joins the running operation instead of being refused.
+fn hangup_teardown_in_progress(state: CallState) -> bool {
+    state.is_final()
+        || matches!(
+            state,
+            CallState::Terminating
+                | CallState::Cancelling
+                | CallState::CancelPending
+                | CallState::AnsweringHangupPending
+        )
+}
+
 /// Committed session-lifecycle result for one exact outbound BYE wire
 /// completion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -11166,6 +11189,28 @@ impl UnifiedCoordinator {
         // public caller is only a waiter: dropping it cannot cancel dispatch,
         // wire confirmation, or finalization, and another caller joins the
         // same completion instead of crossing a shared generation fence.
+        // A hangup the state table cannot act on is an error, never a
+        // silent success. Check before the one retained hangup operation of
+        // this session is started, so a refused hangup cannot use it up and
+        // a later legitimate hangup still sends BYE/CANCEL.
+        if let Ok(snapshot) = self
+            .helpers
+            .state_machine
+            .store
+            .get_session_snapshot_exact(handle)
+        {
+            if !hangup_teardown_in_progress(snapshot.call_state)
+                && !self
+                    .helpers
+                    .state_machine
+                    .has_transition_for(snapshot.role, snapshot.call_state, &EventType::HangupCall)
+            {
+                return Err(SessionError::InvalidTransition(format!(
+                    "hangup is not defined for role {:?} in state {:?}",
+                    snapshot.role, snapshot.call_state
+                )));
+            }
+        }
         let Some(control) = self
             .helpers
             .state_machine
@@ -11243,7 +11288,8 @@ impl UnifiedCoordinator {
             .outgoing_bye_generation_exact(handle)
             .unwrap_or(0);
         let dispatch = self.helpers.hangup_exact(handle).await;
-        let retained_new_bye = matches!(initial_state, Some(CallState::Active))
+        let established = initial_state.is_some_and(hangup_sends_bye_from);
+        let retained_new_bye = established
             && self
                 .dialog_adapter
                 .has_outgoing_bye_after_exact(handle, bye_generation_before_dispatch);
@@ -11267,7 +11313,7 @@ impl UnifiedCoordinator {
         // the dialog (the ordinary simultaneous-BYE race). The confirmation
         // helper always performs exact local reclamation on any other
         // timeout/non-2xx while preserving that wire failure for the caller.
-        if matches!(initial_state, Some(CallState::Active)) {
+        if established {
             return complete_established_bye_dispatch(
                 dispatch,
                 retained_new_bye,

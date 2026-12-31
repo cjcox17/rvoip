@@ -609,6 +609,39 @@ transitions:
       - type: "SendBYE"
     description: "Hangup active call; terminal confirmation or the coordinator fallback owns cleanup"
 
+  # A held call, or one whose hold/resume re-INVITE is still in flight, is
+  # an established dialog: hangup sends BYE exactly as from Active
+  # (RFC 3261 section 15). A pending re-INVITE is abandoned; the BYE ends
+  # the dialog whatever its answer turns out to be.
+  - role: "Both"
+    state: "OnHold"
+    event:
+      type: "HangupCall"
+    next_state: "Terminating"
+    actions:
+      - type: "SendBYE"
+    description: "Hangup held call; terminal confirmation or the coordinator fallback owns cleanup"
+
+  - role: "Both"
+    state: "HoldPending"
+    event:
+      type: "HangupCall"
+    next_state: "Terminating"
+    actions:
+      - type: "ClearPendingReinvite"
+      - type: "SendBYE"
+    description: "Hangup supersedes a pending hold re-INVITE"
+
+  - role: "Both"
+    state: "Resuming"
+    event:
+      type: "HangupCall"
+    next_state: "Terminating"
+    actions:
+      - type: "ClearPendingReinvite"
+      - type: "SendBYE"
+    description: "Hangup supersedes a pending resume re-INVITE"
+
   # Remote BYE arrives while we're in any active-call state. dialog-
   # core has already sent 200 OK on the wire; the state machine just
   # finalises resource cleanup. See the long comment above the

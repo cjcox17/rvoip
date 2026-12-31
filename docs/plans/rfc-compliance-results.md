@@ -83,6 +83,31 @@ the same link). Nothing inside `dimpl` was changed.
 - Live test: a carrier/phone answering 302 → node gets the event, applies
   routing; nothing is dialled by rvoip itself.
 
+## H1: hangup in OnHold, HoldPending or Resuming sends no BYE (fixed)
+
+- Failing tests (unchanged code), `tests/hangup_while_held.rs`:
+  - `h1_hangup_on_hold_sends_bye` → `hangup while OnHold sent no BYE: the peer never saw the call end`
+  - `h1_hangup_while_hold_is_pending_sends_bye` → `hangup while HoldPending sent no BYE: ...`
+  - `h1_hangup_while_resuming_sends_bye` → `hangup while Resuming sent no BYE: ...`
+  - `h1_unhandled_hangup_is_an_error_and_does_not_poison_a_later_hangup` →
+    `hangup of an unanswered inbound call has no transition and must be an error`
+- Fix: `default.yaml` gains `HangupCall` rows for OnHold (SendBYE) and
+  HoldPending/Resuming (ClearPendingReinvite + SendBYE) → Terminating; the
+  coordinator joins the BYE confirmation for those states as it does for
+  Active. `UnifiedCoordinator::hangup` now returns
+  `SessionError::InvalidTransition` when the table has no hangup transition
+  for the call's role/state and teardown is not already running; the check
+  runs before the session's single retained hangup operation starts, so a
+  refused hangup does not swallow a later valid one. "Two holds at once" rows
+  are untouched.
+- Files: `crates/sip/rvoip-sip/state_tables/default.yaml`,
+  `src/api/unified.rs`, `src/state_machine/executor.rs`, `tests/hangup_while_held.rs`.
+- Commands: `cargo test -p rvoip-sip --test hangup_while_held` → exit 101
+  before (0 passed, 4 failed); with `--test signaling_only_hold_resume --test state_machine_wiring_manifest`
+  → exit 0 after (4 + 1 + 13 passed).
+- Live test: hold a call from the softphone and from a desk phone, hang up
+  while held: the far end must drop at once.
+
 ## For builder D
 
 ### S2: redirect event and switch
@@ -109,3 +134,13 @@ the same link). Nothing inside `dimpl` was changed.
 - `targets` are untrusted peer input. Apply the caller's normal routing and
   permission rules to a target as if the caller had dialled it; rvoip sends
   nothing to it.
+
+### H1: hangup can now fail
+
+- `UnifiedCoordinator::hangup(&SessionId)` returns
+  `Err(SessionError::InvalidTransition(..))` when there is no hangup
+  transition for the leg's state. The one reachable case found: an inbound
+  leg that has not been answered (UAS `Ringing`/`EarlyMedia`), where hangup
+  used to return `Ok` and do nothing. Use `reject` for those legs
+  (`crates/sudosip-sip/src/control.rs` `hangup` currently maps the error with `?`).
+  Hangup while teardown is already running still returns the running result.

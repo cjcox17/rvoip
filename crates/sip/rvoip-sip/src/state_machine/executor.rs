@@ -2069,6 +2069,23 @@ impl StateMachine {
         }
     }
 
+    /// Whether the state table defines a transition for `event` from
+    /// `state` for `role` (including `Both` and wildcard rows).
+    pub(crate) fn has_transition_for(
+        &self,
+        role: crate::state_table::Role,
+        state: crate::types::CallState,
+        event: &EventType,
+    ) -> bool {
+        self.table
+            .get(&StateKey {
+                role,
+                state,
+                event: event.clone(),
+            })
+            .is_some()
+    }
+
     pub(crate) fn init_exact_api_event_publisher(
         &self,
         publisher: crate::api::lifecycle::SessionEventPublisher,
