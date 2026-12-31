@@ -313,7 +313,7 @@ pub(crate) fn offer_keeps_session_sections(previous_local: Option<&str>, offer: 
 
 /// Attribute lines that describe a section's transport. In a bundle they
 /// are the tagged (audio) section's, repeated on every other section.
-const TRANSPORT_ATTRIBUTES: [&str; 7] = [
+const TRANSPORT_ATTRIBUTES: [&str; 8] = [
     "a=ice-ufrag:",
     "a=ice-pwd:",
     "a=ice-options:",
@@ -321,6 +321,8 @@ const TRANSPORT_ATTRIBUTES: [&str; 7] = [
     "a=end-of-candidates",
     "a=fingerprint:",
     "a=setup:",
+    // RFC 8842: identical in every bundled section.
+    "a=tls-id:",
 ];
 
 fn is_transport_line(line: &str) -> bool {

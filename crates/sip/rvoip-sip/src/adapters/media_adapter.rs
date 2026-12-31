@@ -1336,6 +1336,10 @@ struct StagedDtlsHandshake {
     provider: crate::DtlsProvider,
     role: SetupRole,
     expected_remote_fingerprint_sha256: [u8; 32],
+    /// The `a=tls-id` each side gave for this association (RFC 8842);
+    /// `None` for a side that sent none.
+    local_tls_id: Option<String>,
+    remote_tls_id: Option<String>,
 }
 
 /// The DTLS association a session committed: kept across re-offers so an
@@ -1349,10 +1353,24 @@ struct EstablishedDtls {
     /// This side's resolved role (`active` or `passive`).
     local_role: SetupRole,
     remote_fingerprint_sha256: [u8; 32],
+    /// The `a=tls-id` this side announced for the association, when it
+    /// announced one. A re-offer or answer that keeps the association
+    /// repeats it (RFC 8842 section 5).
+    local_tls_id: Option<String>,
+    /// The peer's `a=tls-id` for the association, when it sent one.
+    remote_tls_id: Option<String>,
 }
 
 #[cfg(feature = "dtls-srtp")]
 impl EstablishedDtls {
+    /// Whether the peer's `tls-id` says this is another association
+    /// (RFC 8842 section 4): it sent one before, sends one now, and they
+    /// differ. A peer that sent none then or sends none now is judged by
+    /// its fingerprint and setup alone, as before tls-id.
+    fn tls_id_changed(&self, now: Option<&str>) -> bool {
+        matches!((self.remote_tls_id.as_deref(), now), (Some(before), Some(now)) if before != now)
+    }
+
     /// Whether a re-offer keeps this association: the same peer
     /// certificate, and a setup that is `actpass` or the role the peer
     /// already has.
@@ -1364,6 +1382,7 @@ impl EstablishedDtls {
         };
         offer.fingerprint_sha256 == self.remote_fingerprint_sha256
             && (offer.setup_role == SetupRole::Actpass || offer.setup_role == peer_role)
+            && !self.tls_id_changed(offer.tls_id.as_deref())
     }
 
     /// Whether an answer to our re-offer (which repeated our certificate)
@@ -1372,6 +1391,7 @@ impl EstablishedDtls {
     fn continued_by_answer(&self, answer: &crate::adapters::dtls_negotiator::DtlsOffer) -> bool {
         answer.fingerprint_sha256 == self.remote_fingerprint_sha256
             && answer.setup_role.complementary() == self.local_role
+            && !self.tls_id_changed(answer.tls_id.as_deref())
     }
 }
 
@@ -1826,6 +1846,10 @@ pub struct MediaAdapter {
     /// continuity across re-offers. Removed with the session's media.
     #[cfg(feature = "dtls-srtp")]
     established_dtls: Arc<DashMap<MediaNegotiationKey, EstablishedDtls>>,
+    /// The `a=tls-id` this side announced for a DTLS association that is
+    /// being negotiated and is not established yet (RFC 8842).
+    #[cfg(feature = "dtls-srtp")]
+    pending_dtls_tls_ids: Arc<DashMap<MediaNegotiationKey, String>>,
 
     /// SDP results that passed validation but have not crossed their exact
     /// SIP offer/answer commit boundary.
@@ -1947,6 +1971,7 @@ impl MediaAdapter {
         #[cfg(feature = "dtls-srtp")]
         {
             self.pending_dtls_identities.remove(&key);
+            self.pending_dtls_tls_ids.remove(&key);
             self.established_dtls.remove(&key);
         }
     }
@@ -2016,6 +2041,8 @@ impl MediaAdapter {
             pending_dtls_identities: Arc::new(DashMap::new()),
             #[cfg(feature = "dtls-srtp")]
             established_dtls: Arc::new(DashMap::new()),
+            #[cfg(feature = "dtls-srtp")]
+            pending_dtls_tls_ids: Arc::new(DashMap::new()),
             staged_media_negotiations: Arc::new(DashMap::new()),
             global_coordinator: Arc::new(tokio::sync::RwLock::new(None)),
             app_event_publisher: Arc::new(tokio::sync::RwLock::new(None)),
@@ -2789,6 +2816,43 @@ impl MediaAdapter {
         Ok(Some(("sha-256".to_string(), fingerprint)))
     }
 
+    /// The `a=tls-id` of this side for the association the negotiation is
+    /// about (RFC 8842 section 5). While the association the session
+    /// committed is the one on offer (`keeps` it), its value is repeated:
+    /// that is how an offer or answer says "the same association". A new
+    /// association gets a new value, stable while its negotiation lasts.
+    #[cfg(feature = "dtls-srtp")]
+    fn dtls_local_tls_id(&self, negotiation_key: &MediaNegotiationKey, keeps: bool) -> String {
+        use crate::adapters::dtls_negotiator::new_tls_id;
+        if keeps {
+            if let Some(mut established) = self.established_dtls.get_mut(negotiation_key) {
+                return established
+                    .local_tls_id
+                    .get_or_insert_with(new_tls_id)
+                    .clone();
+            }
+        }
+        self.pending_dtls_tls_ids
+            .entry(negotiation_key.clone())
+            .or_insert_with(new_tls_id)
+            .clone()
+    }
+
+    /// Whether the identity pending for this negotiation is the committed
+    /// association's: an offer that repeats its certificate.
+    #[cfg(feature = "dtls-srtp")]
+    fn dtls_offer_repeats_established(&self, negotiation_key: &MediaNegotiationKey) -> bool {
+        let pending = self
+            .pending_dtls_identities
+            .get(negotiation_key)
+            .map(|entry| entry.value().fingerprint_sha256);
+        let established = self
+            .established_dtls
+            .get(negotiation_key)
+            .map(|entry| entry.value().identity.fingerprint_sha256);
+        pending.is_some() && pending == established
+    }
+
     #[cfg(not(feature = "dtls-srtp"))]
     fn dtls_offer_identity(
         &self,
@@ -3442,13 +3506,27 @@ impl MediaAdapter {
                     });
                 if established.is_some() && self.established_dtls_usable(session).await {
                     self.pending_dtls_identities.remove(&negotiation_key);
+                    // A peer that names its side of the kept association
+                    // for the first time is remembered by that name.
+                    if let (Some(tls_id), Some(mut kept)) = (
+                        answer.tls_id.clone(),
+                        self.established_dtls.get_mut(&negotiation_key),
+                    ) {
+                        kept.remote_tls_id.get_or_insert(tls_id);
+                    }
                     dtls_continued = true;
                     None
                 } else {
+                    // The tls-id our offer carried: the committed
+                    // association's when the offer repeated its
+                    // certificate, a new one otherwise.
+                    let repeated = self.dtls_offer_repeats_established(&negotiation_key);
                     Some(StagedDtlsHandshake {
                         provider: self.leg_provider(session)?,
                         role: answer.setup_role.complementary(),
                         expected_remote_fingerprint_sha256: answer.fingerprint_sha256,
+                        local_tls_id: Some(self.dtls_local_tls_id(&negotiation_key, repeated)),
+                        remote_tls_id: answer.tls_id.clone(),
                     })
                 }
             }
@@ -3962,6 +4040,8 @@ impl MediaAdapter {
             session.plain_rtp_offer = true;
         }
         #[cfg(feature = "dtls-srtp")]
+        let mut dtls_answer_tls_id: Option<String> = None;
+        #[cfg(feature = "dtls-srtp")]
         let (dtls_answer_attrs, staged_dtls, dtls_rejected) =
             match (self.offer_dtls_srtp, offered_dtls) {
                 (true, Some(offer)) => {
@@ -3992,6 +4072,15 @@ impl MediaAdapter {
                             session = %session_id.0,
                             "re-offer keeps the DTLS association"
                         );
+                        // RFC 8842 5.3: an answer carries tls-id only when
+                        // the offer did; a kept association repeats ours.
+                        dtls_answer_tls_id = offer.tls_id.as_ref().map(|theirs| {
+                            if let Some(mut kept) = self.established_dtls.get_mut(&negotiation_key)
+                            {
+                                kept.remote_tls_id.get_or_insert_with(|| theirs.clone());
+                            }
+                            self.dtls_local_tls_id(&negotiation_key, true)
+                        });
                         (
                             Some((
                                 "sha-256".to_string(),
@@ -4022,12 +4111,20 @@ impl MediaAdapter {
                             }
                         };
                         let fingerprint = fingerprint_hex(&identity.fingerprint_sha256);
+                        // A new association: a new tls-id of ours, when
+                        // the peer uses tls-id at all (RFC 8842 5.3).
+                        dtls_answer_tls_id = offer
+                            .tls_id
+                            .as_ref()
+                            .map(|_| self.dtls_local_tls_id(&negotiation_key, false));
                         (
                             Some(("sha-256".to_string(), fingerprint, role)),
                             Some(StagedDtlsHandshake {
                                 provider: self.leg_provider(session)?,
                                 role,
                                 expected_remote_fingerprint_sha256: offer.fingerprint_sha256,
+                                local_tls_id: dtls_answer_tls_id.clone(),
+                                remote_tls_id: offer.tls_id.clone(),
                             }),
                             false,
                         )
@@ -4358,6 +4455,9 @@ impl MediaAdapter {
         #[cfg(feature = "dtls-srtp")]
         if let Some((_, _, role)) = &dtls_answer_attrs {
             media_builder = media_builder.setup(role.as_str());
+            if let Some(tls_id) = &dtls_answer_tls_id {
+                media_builder = media_builder.attribute("tls-id", Some(tls_id.clone()));
+            }
         }
         if let Some(material) = &ice_material {
             media_builder = media_builder
@@ -4575,6 +4675,8 @@ impl MediaAdapter {
                     provider: established.provider,
                     role: SetupRole::Passive,
                     expected_remote_fingerprint_sha256: established.remote_fingerprint_sha256,
+                    local_tls_id: established.local_tls_id.clone(),
+                    remote_tls_id: established.remote_tls_id.clone(),
                 };
                 // A failed re-handshake changes nothing on this side: the
                 // keys of the kept association still carry the call. The
@@ -5115,8 +5217,11 @@ impl MediaAdapter {
                     identity: identity.clone(),
                     local_role: plan.role,
                     remote_fingerprint_sha256: plan.expected_remote_fingerprint_sha256,
+                    local_tls_id: plan.local_tls_id.clone(),
+                    remote_tls_id: plan.remote_tls_id.clone(),
                 },
             );
+            self.pending_dtls_tls_ids.remove(&prepared.negotiation_key);
             if plan.role == SetupRole::Passive {
                 self.spawn_dtls_rehandshake_watch(
                     handle.clone(),
@@ -6450,6 +6555,16 @@ impl MediaAdapter {
         }
         if dtls_offer_attrs.is_some() {
             media_builder = media_builder.setup(self.dtls_setup_role.as_str());
+            // RFC 8842 5.2: every DTLS offer names this side of the
+            // association; a re-offer that keeps it repeats the name.
+            #[cfg(feature = "dtls-srtp")]
+            {
+                let repeated = self.dtls_offer_repeats_established(&negotiation_key);
+                media_builder = media_builder.attribute(
+                    "tls-id",
+                    Some(self.dtls_local_tls_id(&negotiation_key, repeated)),
+                );
+            }
         }
         if let Some(material) = &ice_material {
             media_builder = media_builder
@@ -7674,6 +7789,8 @@ impl Clone for MediaAdapter {
             pending_dtls_identities: self.pending_dtls_identities.clone(),
             #[cfg(feature = "dtls-srtp")]
             established_dtls: self.established_dtls.clone(),
+            #[cfg(feature = "dtls-srtp")]
+            pending_dtls_tls_ids: self.pending_dtls_tls_ids.clone(),
             staged_media_negotiations: self.staged_media_negotiations.clone(),
             global_coordinator: self.global_coordinator.clone(),
             app_event_publisher: self.app_event_publisher.clone(),
@@ -14222,6 +14339,15 @@ a=rtpmap:101 telephone-event/8000\r\n";
         )
     }
 
+    /// `sdp` with `a=tls-id` on its (only) media section.
+    #[cfg(feature = "dtls-srtp")]
+    fn with_tls_id(sdp: String, tls_id: Option<&str>) -> String {
+        match tls_id {
+            Some(tls_id) => format!("{sdp}a=tls-id:{tls_id}\r\n"),
+            None => sdp,
+        }
+    }
+
     #[cfg(feature = "dtls-srtp")]
     fn sdp_attribute(sdp: &str, name: &str) -> Option<String> {
         let prefix = format!("a={name}:");
@@ -14337,18 +14463,31 @@ a=rtpmap:101 telephone-event/8000\r\n";
 
     #[cfg(feature = "dtls-srtp")]
     async fn browser_call(case: &str, port_base: u16) -> BrowserCall {
+        browser_call_with_tls_id(case, port_base, None).await
+    }
+
+    /// As [`browser_call`], with the browser's offer carrying `a=tls-id`.
+    #[cfg(feature = "dtls-srtp")]
+    async fn browser_call_with_tls_id(
+        case: &str,
+        port_base: u16,
+        tls_id: Option<&str>,
+    ) -> BrowserCall {
         use crate::state_table::types::Role;
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer_addr = socket.local_addr().unwrap();
         let credentials = rvoip_ice_core::Credentials::generate();
         let identity = rvoip_rtp_core::dtls_srtp::generate_identity().expect("identity");
         let identity_fingerprint = identity.fingerprint_sha256;
-        let offer = browser_offer(
-            peer_addr,
-            Some(&credentials),
-            &identity_fingerprint,
-            1,
-            "sendrecv",
+        let offer = with_tls_id(
+            browser_offer(
+                peer_addr,
+                Some(&credentials),
+                &identity_fingerprint,
+                1,
+                "sendrecv",
+            ),
+            tls_id,
         );
         let mut call = non_mux_call_with(case, Role::UAS, port_base, Some(&offer), false, |a| {
             // A WebRTC answerer: SRTP required, keyed by DTLS.
@@ -14901,6 +15040,271 @@ a=rtpmap:101 telephone-event/8000\r\n";
         browser.call.await_dtls_connected().await;
         srtp_flows(&browser, &keys, 1_300).await;
         browser.call.hang_up().await;
+    }
+
+    /// tls-id (RFC 8842 5.3), answering a peer that uses it: the answer
+    /// names this side of the association; a re-offer with the same tls-id
+    /// keeps the association and gets the same name back; a re-offer whose
+    /// tls-id changed (same certificate and setup) is a new association:
+    /// a new name, a new certificate and a new handshake.
+    #[cfg(feature = "dtls-srtp")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tls_id_of_the_offerer_keeps_or_renews_the_association() {
+        use crate::adapters::dtls_negotiator::valid_tls_id;
+        let theirs = "browserTlsId0000000001";
+        let mut browser = browser_call_with_tls_id("tls-id-uas", 33_500, Some(theirs)).await;
+        let ours = sdp_attribute(&browser.answer, "tls-id").expect("the answer carries tls-id");
+        assert!(valid_tls_id(&ours), "{ours}");
+        assert_ne!(ours, theirs);
+
+        // Same tls-id: the association is kept.
+        let reoffer = |version: u32, tls_id: &str| {
+            with_tls_id(
+                browser_offer(
+                    browser.peer_addr,
+                    Some(&browser.credentials),
+                    &browser.identity_fingerprint,
+                    version,
+                    "sendrecv",
+                ),
+                Some(tls_id),
+            )
+        };
+        let kept = browser.call.accept_offer(&reoffer(2, theirs)).await;
+        assert_eq!(
+            sdp_attribute(&kept, "tls-id").as_deref(),
+            Some(ours.as_str())
+        );
+        assert_eq!(
+            sdp_attribute(&kept, "fingerprint"),
+            sdp_attribute(&browser.answer, "fingerprint")
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            browser.call.dtls_state().await,
+            Some(rvoip_media_core::relay::DtlsState::Connected),
+            "no new handshake for an unchanged tls-id"
+        );
+        srtp_flows(&browser, &browser.keys, 700).await;
+
+        // A new tls-id, everything else unchanged: a new association.
+        let renewed_offer = reoffer(3, "browserTlsId0000000002");
+        let renewed = browser.call.accept_offer(&renewed_offer).await;
+        let renewed_id = sdp_attribute(&renewed, "tls-id").expect("tls-id in the new answer");
+        assert!(valid_tls_id(&renewed_id));
+        assert_ne!(renewed_id, ours, "a new association needs a new tls-id");
+        assert_ne!(
+            sdp_attribute(&renewed, "fingerprint"),
+            sdp_attribute(&browser.answer, "fingerprint"),
+            "the new association has its own certificate"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let keys = tokio::time::timeout(
+            Duration::from_secs(8),
+            rvoip_rtp_core::dtls_srtp::handshake_client(
+                browser.peer_socket.clone(),
+                browser.identity.clone(),
+                rvoip_rtp_core::dtls_srtp::default_srtp_profiles(),
+            ),
+        )
+        .await
+        .expect("the new association's handshake is answered")
+        .expect("the new handshake completes");
+        assert_eq!(
+            Some(format!(
+                "sha-256 {}",
+                fingerprint_hex(&keys.remote_fingerprint_sha256)
+            )),
+            sdp_attribute(&renewed, "fingerprint"),
+            "the handshake used the new association's certificate"
+        );
+        browser.call.await_dtls_connected().await;
+        srtp_flows(&browser, &keys, 900).await;
+        assert!(browser.call.media_security_failures().is_empty());
+        browser.call.hang_up().await;
+    }
+
+    /// tls-id, a peer that does not use it: nothing changes. No tls-id is
+    /// answered (RFC 8842 5.3), a re-offer with the same certificate keeps
+    /// the association, and one with a new certificate renews it.
+    #[cfg(feature = "dtls-srtp")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_without_tls_id_is_handled_as_before() {
+        let mut browser = browser_call("tls-id-absent", 33_700).await;
+        assert_eq!(
+            sdp_attribute(&browser.answer, "tls-id"),
+            None,
+            "{}",
+            browser.answer
+        );
+
+        let hold = browser_offer(
+            browser.peer_addr,
+            Some(&browser.credentials),
+            &browser.identity_fingerprint,
+            2,
+            "sendrecv",
+        );
+        let kept = browser.call.accept_offer(&hold).await;
+        assert_eq!(sdp_attribute(&kept, "tls-id"), None, "{kept}");
+        assert_eq!(
+            sdp_attribute(&kept, "fingerprint"),
+            sdp_attribute(&browser.answer, "fingerprint"),
+            "the association is kept"
+        );
+        srtp_flows(&browser, &browser.keys, 700).await;
+
+        // A peer that starts sending tls-id mid-call (it sent none for the
+        // association) is still judged by its certificate: kept.
+        let late = with_tls_id(
+            browser_offer(
+                browser.peer_addr,
+                Some(&browser.credentials),
+                &browser.identity_fingerprint,
+                3,
+                "sendrecv",
+            ),
+            Some("lateBrowserTlsId000001"),
+        );
+        let still = browser.call.accept_offer(&late).await;
+        assert_eq!(
+            sdp_attribute(&still, "fingerprint"),
+            sdp_attribute(&browser.answer, "fingerprint"),
+            "the association is kept"
+        );
+        assert!(sdp_attribute(&still, "tls-id").is_some(), "{still}");
+        srtp_flows(&browser, &browser.keys, 900).await;
+
+        // A new certificate without tls-id is a new association.
+        let identity = rvoip_rtp_core::dtls_srtp::generate_identity().expect("identity");
+        let renewed = browser
+            .call
+            .accept_offer(&browser_offer(
+                browser.peer_addr,
+                Some(&browser.credentials),
+                &identity.fingerprint_sha256,
+                4,
+                "sendrecv",
+            ))
+            .await;
+        assert_eq!(sdp_attribute(&renewed, "tls-id"), None, "{renewed}");
+        assert_ne!(
+            sdp_attribute(&renewed, "fingerprint"),
+            sdp_attribute(&browser.answer, "fingerprint")
+        );
+        browser.call.hang_up().await;
+    }
+
+    /// tls-id (RFC 8842 5.2, 5.4), offering: every DTLS offer names this
+    /// side of the association; a re-offer on the committed association
+    /// repeats the name and the certificate; an answer that keeps its
+    /// tls-id keeps the association, and one that changes it (same
+    /// certificate) starts a new handshake.
+    #[cfg(feature = "dtls-srtp")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tls_id_of_the_answerer_keeps_or_renews_our_offered_association() {
+        use crate::adapters::dtls_negotiator::valid_tls_id;
+        use crate::state_table::types::Role;
+        let mut call = non_mux_call_with("tls-id-uac", Role::UAC, 33_900, None, false, |a| {
+            ice_lite_dtls_offerer(a)
+        })
+        .await;
+        let offer = call.offer().await;
+        let ours = sdp_attribute(&offer, "tls-id").expect("a DTLS offer carries tls-id");
+        assert!(valid_tls_id(&ours), "{ours}");
+        let our_addr = call.local_rtp_addr().await;
+
+        let mut peer = IceTestPeer::for_offer(&offer).await;
+        let identity = rvoip_rtp_core::dtls_srtp::generate_identity().expect("identity");
+        let answer = |version: u32, tls_id: &str, peer: &IceTestPeer| {
+            with_tls_id(
+                ice_dtls_answer(
+                    unreachable_default(),
+                    &peer.credentials(),
+                    &identity.fingerprint_sha256,
+                )
+                .replace("o=- 4242 2", &format!("o=- 4242 {version}")),
+                Some(tls_id),
+            )
+        };
+        call.accept_answer(&answer(2, "answererTlsId000000001", &peer))
+            .await;
+        peer.nominate().await;
+        call.await_live_remote(peer.addr).await;
+        let credentials = peer.credentials();
+        peer.socket.connect(our_addr).await.unwrap();
+        let socket = Arc::new(peer.socket);
+        let handshake = || async {
+            tokio::time::timeout(
+                Duration::from_secs(8),
+                rvoip_rtp_core::dtls_srtp::handshake_client(
+                    socket.clone(),
+                    identity.clone(),
+                    rvoip_rtp_core::dtls_srtp::default_srtp_profiles(),
+                ),
+            )
+            .await
+        };
+        handshake()
+            .await
+            .expect("first handshake in time")
+            .expect("first handshake");
+        call.await_dtls_connected().await;
+        let answer_with = |version: u32, tls_id: &str| {
+            with_tls_id(
+                ice_dtls_answer(
+                    unreachable_default(),
+                    &credentials,
+                    &identity.fingerprint_sha256,
+                )
+                .replace("o=- 4242 2", &format!("o=- 4242 {version}")),
+                Some(tls_id),
+            )
+        };
+
+        // A re-offer keeps the association: same name, same certificate.
+        let reoffer = call.offer().await;
+        assert_eq!(
+            sdp_attribute(&reoffer, "tls-id").as_deref(),
+            Some(ours.as_str())
+        );
+        assert_eq!(
+            sdp_attribute(&reoffer, "fingerprint"),
+            sdp_attribute(&offer, "fingerprint")
+        );
+        call.accept_answer(&answer_with(3, "answererTlsId000000001"))
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            call.dtls_state().await,
+            Some(rvoip_media_core::relay::DtlsState::Connected),
+            "an unchanged tls-id keeps the association"
+        );
+
+        // The answerer changes its tls-id: a new association, a new
+        // handshake, although certificate and setup are the same.
+        let again = call.offer().await;
+        assert_eq!(
+            sdp_attribute(&again, "tls-id").as_deref(),
+            Some(ours.as_str())
+        );
+        call.accept_answer(&answer_with(4, "answererTlsId000000002"))
+            .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while call.dtls_state().await != Some(rvoip_media_core::relay::DtlsState::Handshaking) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a changed tls-id must start a new handshake (state {:?})",
+                call.dtls_state().await
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handshake()
+            .await
+            .expect("new handshake in time")
+            .expect("new handshake");
+        call.await_dtls_connected().await;
+        call.hang_up().await;
     }
 
     /// H8: a new association the peer asks for mid-call (a re-offer with a
