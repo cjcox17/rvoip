@@ -2747,6 +2747,10 @@ impl DialogManager {
                         .await;
                 }
 
+                if self.answer_unprocessable_request(&request, source).await? {
+                    return Ok(());
+                }
+
                 // For REFER requests, check if they belong to an existing dialog
                 if request.method() == Method::Refer {
                     // Try to find the dialog using Call-ID, From tag, and To tag
@@ -3143,6 +3147,83 @@ impl DialogManager {
     /// # Arguments
     /// * `request` - The SIP request to handle
     /// * `source` - Source address of the request
+    /// Give a final answer to a non-INVITE request this stack can never
+    /// process, instead of leaving its server transaction to time out:
+    ///
+    /// - a method with no handler: 405 with `Allow` (RFC 3261 section 8.2.1);
+    /// - an in-dialog request whose CSeq is lower than the dialog's remote
+    ///   sequence number: 500 with `Retry-After` (section 12.2.2);
+    /// - an in-dialog REFER with no usable `Refer-To`: 400 (RFC 3515 2.4.2).
+    ///
+    /// Returns `true` when the request was answered here.
+    pub(crate) async fn answer_unprocessable_request(
+        &self,
+        request: &Request,
+        source: SocketAddr,
+    ) -> DialogResult<bool> {
+        use crate::transaction::utils::response_builders;
+        use rvoip_sip_core::types::TypedHeader;
+        use rvoip_sip_core::StatusCode;
+
+        let method = request.method();
+        let response = if !response_builders::ALLOWED_METHODS.contains(&method)
+            && !matches!(method, Method::Register | Method::Subscribe)
+        {
+            let mut response =
+                response_builders::create_response(request, StatusCode::MethodNotAllowed);
+            response
+                .headers
+                .push(TypedHeader::Allow(response_builders::allow_header()));
+            Some(response)
+        } else if matches!(
+            method,
+            Method::Update | Method::Info | Method::Refer | Method::Message | Method::Options
+        ) {
+            match self.find_dialog_for_request(request).await {
+                Some(dialog_id) => {
+                    let remote_cseq = self.get_dialog(&dialog_id)?.remote_cseq;
+                    let cseq = request.cseq().map(|cseq| cseq.seq).unwrap_or(0);
+                    // UPDATE advances the remote sequence number, so a
+                    // repeat of the current number is out of order too.
+                    let out_of_order = remote_cseq != 0
+                        && (cseq < remote_cseq
+                            || (method == Method::Update && cseq == remote_cseq));
+                    if out_of_order {
+                        Some(response_builders::create_out_of_order_response(request))
+                    } else if method == Method::Refer
+                        && request
+                            .typed_header::<rvoip_sip_core::types::refer_to::ReferTo>()
+                            .is_none()
+                    {
+                        Some(response_builders::create_response(
+                            request,
+                            StatusCode::BadRequest,
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let Some(response) = response else {
+            return Ok(false);
+        };
+        let server_transaction = self
+            .transaction_manager
+            .create_server_transaction(request.clone(), source)
+            .await
+            .map_err(|_error| DialogError::TransactionError {
+                message: "Failed to create server transaction for a rejected request".to_string(),
+            })?;
+        let transaction_id = server_transaction.id().clone();
+        self.send_unowned_final_response_classified(&transaction_id, response)
+            .await?;
+        Ok(true)
+    }
+
     async fn handle_request(&self, request: Request, source: SocketAddr) -> DialogResult<()> {
         debug!(
             "Handling {} request from {}",

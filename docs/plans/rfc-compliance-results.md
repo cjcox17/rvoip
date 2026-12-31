@@ -218,6 +218,42 @@ the same link). Nothing inside `dimpl` was changed.
   `supporting_caller_below_the_floor_gets_422_with_min_se_90`.
 - No rvoip change. The node has to turn it on: see "For builder D".
 
+### M1: requests that got no final answer: fixed
+
+- Failing tests first: `crates/sip/rvoip-sip/tests/final_answers_m1.rs`, on
+  unchanged code exit 101 (0 passed, 4 failed):
+  `UPDATE with an old CSeq got no final answer`,
+  `UPDATE while ringing got no final answer`,
+  `an unknown method got no final answer`,
+  `REFER with no Refer-To got no final answer`.
+- Fix (sip-dialog): `DialogManager::answer_unprocessable_request` answers
+  405 + `Allow` for a method with no handler, 500 + `Retry-After` (random
+  0-10 s) for an in-dialog UPDATE/INFO/REFER/MESSAGE/OPTIONS whose CSeq is
+  below the dialog's remote CSeq, and 400 for an in-dialog REFER with no
+  usable Refer-To. A re-INVITE with an old CSeq gets the same 500. A UAS
+  dialog now records the INVITE's CSeq as its remote sequence number (it was
+  left 0, which disabled every order check until the first re-INVITE).
+- Fix (rvoip-sip): four wildcard rows in `default.yaml` answer 491 to a
+  re-INVITE or UPDATE that arrives in a state with no row of its own
+  (ringing, answering, tearing down). The YAML loader silently dropped any
+  wildcard row whose event has fields (it split its internal hand-off on
+  `:`); it now uses a separator that cannot occur and refuses a table with a
+  wildcard row it cannot load.
+- Behaviour to know: an UPDATE *without* SDP during ringing also gets 491,
+  not 200. 488 is still sent only for an unacceptable offer in an established
+  call (existing code).
+- Files: `sip-dialog/src/manager/core.rs`, `manager/dialog_operations.rs`,
+  `protocol/invite_handler.rs`, `transaction/utils/response_builders.rs`
+  (`ALLOWED_METHODS`, `allow_header`, `create_out_of_order_response`),
+  `rvoip-sip/state_tables/default.yaml`, `src/state_table/yaml_loader.rs`.
+- Commands after: `cargo test -p rvoip-sip --test final_answers_m1` exit 0
+  (4 passed); `cargo test -p rvoip-sip-dialog --lib` exit 0 (717 passed);
+  `cargo test -p rvoip-sip --test glare_retry_integration --test reinvite_target_refresh --test signaling_only_hold_resume --test state_machine_wiring_manifest --test state_table_edge_cases --test state_table_validation_tests --test teardown_rfc_state_table_tests --test update_notify_auth_retry --test final_answers_m1`
+  exit 0 (1 + 2 + 1 + 13 + 11 + 12 + 13 + 9 + 4 passed).
+- Live test: a desk phone or carrier that numbers BYE at or below its INVITE
+  CSeq (not RFC-legal, but seen in the field) would now have that BYE
+  refused; watch the first calls for a 500 on BYE.
+
 ## For builder D
 
 ### S2: redirect event and switch

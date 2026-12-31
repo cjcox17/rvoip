@@ -132,6 +132,10 @@ impl DialogStore for DialogManager {
             remote_tag, // remote_tag (from their From header)
             false,      // is_initiator = false (incoming request, we are UAS)
         );
+        // RFC 3261 §12.1.1: the remote sequence number of a UAS dialog starts
+        // at the CSeq of the request that created it, so a later request
+        // numbered at or below it is out of order (§12.2.2).
+        dialog.remote_cseq = request.cseq().map(|cseq| cseq.seq).unwrap_or(0);
         dialog.secure_transport_required |= matches!(request.uri().scheme(), Scheme::Sips);
         if let Some(remote_target) = remote_target_from_request(request) {
             if !dialog.update_remote_target(remote_target) {
@@ -545,6 +549,10 @@ impl DialogLookup for DialogManager {
             remote_tag, // remote_tag (from the From header)
             false,      // is_initiator = false (we're UAS)
         );
+        // RFC 3261 §12.1.1: the remote sequence number of a UAS dialog starts
+        // at the CSeq of the request that created it, so a later request
+        // numbered at or below it is out of order (§12.2.2).
+        dialog.remote_cseq = request.cseq().map(|cseq| cseq.seq).unwrap_or(0);
         dialog.secure_transport_required |= matches!(request.uri().scheme(), Scheme::Sips);
         // A Via header is not proof of transport. Use transaction-core's
         // retained ingress route, and keep direct/offline callers strict.

@@ -214,6 +214,44 @@ pub fn create_ok_response_for_cancel(request: &Request) -> Response {
 ///
 /// # Returns
 /// A 200 OK response with Allow header for OPTIONS capability query
+/// Methods this stack accepts, as advertised in `Allow`.
+pub const ALLOWED_METHODS: &[Method] = &[
+    Method::Invite,
+    Method::Ack,
+    Method::Bye,
+    Method::Cancel,
+    Method::Options,
+    Method::Update,
+    Method::Info,
+    Method::Refer,
+    Method::Notify,
+    Method::Message,
+    Method::Prack,
+];
+
+/// The `Allow` header for [`ALLOWED_METHODS`].
+pub fn allow_header() -> rvoip_sip_core::types::allow::Allow {
+    let methods = ALLOWED_METHODS
+        .iter()
+        .map(|method| method.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    rvoip_sip_core::types::allow::Allow::from_str(&methods)
+        .unwrap_or_else(|_| rvoip_sip_core::types::allow::Allow::new())
+}
+
+/// 500 for an in-dialog request whose CSeq is out of order (RFC 3261
+/// section 12.2.2), or for a second INVITE that arrives before the first is
+/// answered (section 14.2). `Retry-After` is a random 0 to 10 seconds, as
+/// section 14.2 asks.
+pub fn create_out_of_order_response(request: &Request) -> Response {
+    let mut response = create_response(request, StatusCode::ServerInternalError);
+    response.headers.push(TypedHeader::RetryAfter(
+        rvoip_sip_core::types::retry_after::RetryAfter::new(rand::random::<u32>() % 11),
+    ));
+    response
+}
+
 pub fn create_ok_response_for_options(request: &Request, allowed_methods: &[Method]) -> Response {
     let mut response = create_response(request, StatusCode::Ok);
 

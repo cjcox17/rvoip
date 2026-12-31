@@ -370,7 +370,17 @@ impl DialogManager {
         // Update dialog sequence number
         let current_session_timer = {
             let mut dialog = self.get_dialog_mut(&dialog_id)?;
-            dialog.update_remote_sequence(&request)?;
+            if dialog.update_remote_sequence(&request).is_err() {
+                // RFC 3261 §12.2.2: an out-of-order CSeq is answered 500,
+                // not left for the transaction to time out.
+                drop(dialog);
+                warn!("re-INVITE CSeq is out of order — rejecting with 500");
+                let response = response_builders::create_out_of_order_response(&request);
+                self.send_unowned_final_response_classified(&transaction_id, response)
+                    .await?;
+                self.retire_unowned_response_indexes(&dialog_id, &transaction_id);
+                return Ok(None);
+            }
             if let Some(allows) = allow_lists_update(&request.headers) {
                 dialog.peer_allows_update = Some(allows);
             }

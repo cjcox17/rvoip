@@ -16,6 +16,11 @@ use super::{
 use crate::errors::{Result, SessionError};
 use crate::types::{CallState, FailureReason};
 
+/// Separates the three JSON fields of the internal wildcard hand-off. JSON
+/// escapes control characters, so this byte cannot occur inside a field; a
+/// `:` can (any event with fields), which used to drop such rows.
+const WILDCARD_FIELD_SEPARATOR: char = '\u{1f}';
+
 /// YAML representation of the complete state table
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct YamlStateTable {
@@ -341,7 +346,7 @@ impl YamlTableLoader {
                     let parts: Vec<&str> = msg
                         .strip_prefix("WILDCARD_TRANSITION:")
                         .unwrap()
-                        .splitn(3, ':')
+                        .splitn(3, WILDCARD_FIELD_SEPARATOR)
                         .collect();
                     if parts.len() == 3 {
                         // Deserialize the components
@@ -354,7 +359,11 @@ impl YamlTableLoader {
                             self.builder
                                 .add_wildcard_transition(role, event, transition);
                         } else {
-                            tracing::warn!("Failed to parse wildcard transition data");
+                            // A dropped row is a silent behaviour change;
+                            // refuse the table instead.
+                            return Err(SessionError::InternalError(
+                                "a wildcard transition could not be loaded".to_string(),
+                            ));
                         }
                     }
                 }
@@ -590,10 +599,11 @@ impl YamlTableLoader {
         if is_wildcard {
             // We'll use a special error to signal wildcard transitions
             return Err(SessionError::InternalError(format!(
-                "WILDCARD_TRANSITION:{}:{}:{}",
+                "WILDCARD_TRANSITION:{}{sep}{}{sep}{}",
                 serde_json::to_string(&role).unwrap_or_default(),
                 serde_json::to_string(&event).unwrap_or_default(),
-                serde_json::to_string(&transition).unwrap_or_default()
+                serde_json::to_string(&transition).unwrap_or_default(),
+                sep = WILDCARD_FIELD_SEPARATOR
             )));
         }
 

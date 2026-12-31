@@ -2232,6 +2232,52 @@ transitions:
       - type: "ProcessNOTIFY"
     description: "Process inbound NOTIFY on a retained UAS lifetime"
 
+  # RFC 3261 §14.2 / RFC 3311 §5.2: a session change that arrives in a state
+  # with no row of its own (still ringing, answering, tearing down) is
+  # answered 491 so the peer's transaction ends and it can retry. Without
+  # these rows the request got no final response at all. The state does not
+  # change. Per-role rows because wildcard lookup has no Role::Both fallback.
+
+  - role: "UAC"
+    state: "Any"
+    event:
+      type: "ReinviteReceived"
+    actions:
+      - type: "SendSIPResponse"
+        code: 491
+        reason: "Request Pending"
+    description: "UAC answers a re-INVITE it cannot apply in this state"
+
+  - role: "UAC"
+    state: "Any"
+    event:
+      type: "UpdateReceived"
+    actions:
+      - type: "SendSIPResponse"
+        code: 491
+        reason: "Request Pending"
+    description: "UAC answers a UPDATE it cannot apply in this state"
+
+  - role: "UAS"
+    state: "Any"
+    event:
+      type: "ReinviteReceived"
+    actions:
+      - type: "SendSIPResponse"
+        code: 491
+        reason: "Request Pending"
+    description: "UAS answers a re-INVITE it cannot apply in this state"
+
+  - role: "UAS"
+    state: "Any"
+    event:
+      type: "UpdateReceived"
+    actions:
+      - type: "SendSIPResponse"
+        code: 491
+        reason: "Request Pending"
+    description: "UAS answers a UPDATE it cannot apply in this state"
+
   # ─────────────────────────────────────────────────────────────────────
   # SIP_API_DESIGN_2 §7.1 — builder-staged outbound dispatch.
   #
