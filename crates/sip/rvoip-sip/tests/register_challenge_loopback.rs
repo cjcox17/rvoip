@@ -37,7 +37,7 @@ async fn create_test_dialog_api(port: u16) -> Arc<UnifiedDialogApi> {
 
     // Create dialog config
     let dialog_config = DialogManagerConfig::hybrid(format!("127.0.0.1:{}", port).parse().unwrap())
-        .with_from_uri(&format!("sip:test@127.0.0.1:{}", port))
+        .with_from_uri(format!("sip:test@127.0.0.1:{}", port))
         .build();
 
     // Create dialog API

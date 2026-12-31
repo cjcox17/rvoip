@@ -2491,6 +2491,10 @@ enum KeepAliveFrame {
 /// functions panic. Installing `ring` here keeps provider selection at the TLS
 /// transport boundary. If another subsystem already selected a provider, the
 /// failed installation is harmless and the established process default wins.
+// The vendored rustls deprecates the process-default-provider entry points
+// in favour of `builder_with_provider()`. This transport deliberately uses
+// the process default (`ensure_rustls_crypto_provider`), so the calls stay.
+#[allow(deprecated)]
 fn ensure_rustls_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
@@ -2512,6 +2516,10 @@ fn try_consume_keepalive_frame(buffer: &mut BytesMut) -> Option<KeepAliveFrame> 
 }
 
 /// Build the inbound rustls server configuration shared by SIP TLS and WSS.
+// The vendored rustls deprecates the process-default-provider entry points
+// in favour of `builder_with_provider()`. This transport deliberately uses
+// the process default (`ensure_rustls_crypto_provider`), so the calls stay.
+#[allow(deprecated)]
 pub(crate) fn build_server_config(
     cert_path: &Path,
     key_path: &Path,
@@ -2600,6 +2608,10 @@ pub(crate) fn verified_peer_metadata(
 /// any cert that fails standard validation. Optional extras: an extra
 /// CA bundle (added to the same root store) and an insecure-skip mode
 /// (dev only — accepts any cert without identity verification).
+// The vendored rustls deprecates the process-default-provider entry points
+// in favour of `builder_with_provider()`. This transport deliberately uses
+// the process default (`ensure_rustls_crypto_provider`), so the calls stay.
+#[allow(deprecated)]
 pub(crate) fn build_client_config(cfg: &TlsClientConfig) -> Result<ClientConfig> {
     ensure_rustls_crypto_provider();
     if cfg.client_cert_path.is_some() ^ cfg.client_key_path.is_some() {

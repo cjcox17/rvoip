@@ -16,6 +16,9 @@
 //! These tests are the regression check for Phase 4 of the
 //! `STIR_SHAKEN_AND_PROXY_PLAN.md` roadmap.
 
+// The vendored rustls deprecates its process-default-provider entry points;
+// this test uses the process default on purpose, as the transport does.
+#![allow(deprecated)]
 #![cfg(feature = "ws")]
 
 use std::net::SocketAddr;
