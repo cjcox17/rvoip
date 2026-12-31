@@ -623,6 +623,19 @@ impl TerminatedByeDeadlineQueue {
     }
 }
 
+/// Smallest `merged_invite_guard` size that triggers a sweep of entries
+/// whose transaction is gone.
+const MERGED_INVITE_GUARD_MIN_SWEEP: usize = 1_024;
+
+/// (Call-ID, From tag, CSeq number) of a request, the identity RFC 3261
+/// section 8.2.2.2 compares to find a merged request.
+fn merged_invite_key(request: &Request) -> Option<(String, String, u32)> {
+    let call_id = request.call_id()?.to_string();
+    let from_tag = request.from().and_then(|from| from.tag())?.to_string();
+    let cseq = request.cseq()?.seq;
+    Some((call_id, from_tag, cseq))
+}
+
 #[derive(Clone)]
 pub struct DialogManager {
     /// Reference to transaction manager (handles transport for us)
@@ -683,6 +696,14 @@ pub struct DialogManager {
     /// call route from request-bearing events so later lifecycle events for
     /// the same transaction do not get sent to a different dialog worker.
     transaction_dialog_route_hash: Arc<DashMap<TransactionKey, u64>>,
+
+    /// Initial INVITEs by (Call-ID, From tag, CSeq number) and the server
+    /// transaction that carries each, for merged-request detection
+    /// (RFC 3261 section 8.2.2.2). An entry counts for as long as that
+    /// transaction exists; stale entries are swept on insert.
+    merged_invite_guard: Arc<DashMap<(String, String, u32), TransactionKey>>,
+    /// `merged_invite_guard` size at which the next sweep runs.
+    merged_invite_guard_sweep_at: Arc<std::sync::atomic::AtomicUsize>,
 
     /// Dialog to INVITE transaction mapping. This is the reverse hot-path
     /// index for CANCEL and authenticated-INVITE retry handling; callers
@@ -1124,6 +1145,10 @@ impl DialogManager {
             outbound_transport_by_transaction: Arc::new(DashMap::with_capacity(index_capacity)),
             outbound_transport_by_request_key: Arc::new(DashMap::with_capacity(index_capacity)),
             transaction_dialog_route_hash: Arc::new(DashMap::with_capacity(index_capacity)),
+            merged_invite_guard: Arc::new(DashMap::new()),
+            merged_invite_guard_sweep_at: Arc::new(std::sync::atomic::AtomicUsize::new(
+                MERGED_INVITE_GUARD_MIN_SWEEP,
+            )),
             dialog_invite_transactions: Arc::new(DashMap::with_capacity(index_capacity)),
             invite_failover_plans: Arc::new(DashMap::with_capacity(
                 retained_plan_capacity.min(INITIAL_RETAINED_PLAN_INDEX_CAPACITY),
@@ -1868,6 +1893,10 @@ impl DialogManager {
             outbound_transport_by_transaction: Arc::new(DashMap::with_capacity(index_capacity)),
             outbound_transport_by_request_key: Arc::new(DashMap::with_capacity(index_capacity)),
             transaction_dialog_route_hash,
+            merged_invite_guard: Arc::new(DashMap::new()),
+            merged_invite_guard_sweep_at: Arc::new(std::sync::atomic::AtomicUsize::new(
+                MERGED_INVITE_GUARD_MIN_SWEEP,
+            )),
             dialog_invite_transactions: Arc::new(DashMap::with_capacity(index_capacity)),
             invite_failover_plans: Arc::new(DashMap::with_capacity(
                 retained_plan_capacity.min(INITIAL_RETAINED_PLAN_INDEX_CAPACITY),
@@ -2678,7 +2707,10 @@ impl DialogManager {
                 // initial INVITE handling. Same pattern as the REFER arm
                 // below.
                 if request.to().and_then(|to| to.tag()).is_none() {
-                    if let Some(response) = self.refuse_initial_invite(&request).await {
+                    if let Some(response) = self
+                        .refuse_initial_invite(transaction_id, &request)
+                        .await
+                    {
                         warn!(
                             "initial INVITE from {} refused with {}",
                             source,
@@ -2717,6 +2749,8 @@ impl DialogManager {
                         .await?;
                     return Ok(());
                 }
+
+                self.remember_initial_invite(transaction_id, &request).await;
 
                 tracing::debug!(
                     "🎯 FOUND UNASSOCIATED INVITE: Processing new incoming INVITE from {}",
@@ -2824,9 +2858,14 @@ impl DialogManager {
     /// - 481 for a `Replaces` header that names no dialog here (RFC 3891
     ///   section 3);
     /// - 482 for a merged request: the same Call-ID, From tag and CSeq as an
-    ///   INVITE that is still being set up, arriving as another transaction
+    ///   INVITE whose server transaction still exists (ringing, or answered
+    ///   and inside Timer H/I/L), arriving as another transaction
     ///   (RFC 3261 section 8.2.2.2).
-    async fn refuse_initial_invite(&self, request: &Request) -> Option<Response> {
+    async fn refuse_initial_invite(
+        &self,
+        transaction_id: &TransactionKey,
+        request: &Request,
+    ) -> Option<Response> {
         use crate::transaction::utils::response_builders;
         use rvoip_sip_core::StatusCode;
 
@@ -2867,7 +2906,58 @@ impl DialogManager {
                 ));
             }
         }
+        if let Some(key) = merged_invite_key(request) {
+            let first = self
+                .merged_invite_guard
+                .get(&key)
+                .map(|entry| entry.value().clone());
+            if let Some(first) = first {
+                if first != *transaction_id {
+                    if self.transaction_manager.transaction_exists(&first).await {
+                        return Some(response_builders::create_response(
+                            request,
+                            StatusCode::LoopDetected,
+                        ));
+                    }
+                    self.merged_invite_guard
+                        .remove_if(&key, |_, owner| *owner == first);
+                }
+            }
+        }
         None
+    }
+
+    /// Record an accepted initial INVITE for merged-request detection.
+    async fn remember_initial_invite(&self, transaction_id: &TransactionKey, request: &Request) {
+        let Some(key) = merged_invite_key(request) else {
+            return;
+        };
+        self.merged_invite_guard.insert(key, transaction_id.clone());
+
+        let sweep_at = self
+            .merged_invite_guard_sweep_at
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if self.merged_invite_guard.len() < sweep_at {
+            return;
+        }
+        let entries: Vec<_> = self
+            .merged_invite_guard
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect();
+        for (key, owner) in entries {
+            if !self.transaction_manager.transaction_exists(&owner).await {
+                self.merged_invite_guard
+                    .remove_if(&key, |_, current| *current == owner);
+            }
+        }
+        self.merged_invite_guard_sweep_at.store(
+            self.merged_invite_guard
+                .len()
+                .saturating_mul(2)
+                .max(MERGED_INVITE_GUARD_MIN_SWEEP),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Materialize the one authoritative UAS response sequence for an inbound
@@ -3611,6 +3701,7 @@ impl DialogManager {
         self.outbound_transport_by_transaction.clear();
         self.outbound_transport_by_request_key.clear();
         self.transaction_dialog_route_hash.clear();
+        self.merged_invite_guard.clear();
         self.dialog_invite_transactions.clear();
         {
             let _registry = self
