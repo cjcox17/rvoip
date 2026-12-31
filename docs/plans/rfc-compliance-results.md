@@ -408,6 +408,26 @@ Limits, not verified beyond the tests above:
 | LOW signalling | `029d8fb4` |
 
 
+## Final gates (at the commit before this entry)
+
+| Gate | Exit | Result |
+|---|---|---|
+| `cargo fmt --all -- --check` | 0 | clean (after `cargo fmt --all`) |
+| `cargo clippy -p rvoip-sip-core -p rvoip-sip-transport -p rvoip-sip-dialog -p rvoip-sip --all-targets -- -D warnings` | 101 | 4 errors, all `deprecated` rustls calls in `sip-transport/src/transport/tls/mod.rs` lines 2495, 2524, 2552, 2713. Those lines are from before this branch (`git blame`: upstream commits) and `Cargo.lock` is unchanged, so the base fails the same way. Not fixed: it means choosing a TLS crypto provider |
+| the same with `--keep-going ... -D warnings -A deprecated` | 101 | 1 error, `rvoip-sip/tests/register_challenge_loopback.rs:40` (needless borrow), a file last changed at the base commit `6069311d`. Nothing else, so the code of this branch is clippy-clean |
+| `timeout 3000 cargo test -p rvoip-sip-core --no-fail-fast` | 0 | 3560 passed, 0 failed, 3 ignored |
+| `timeout 3000 cargo test -p rvoip-sip-transport --no-fail-fast` | 0 | 193 passed, 0 failed |
+| `timeout 3000 cargo test -p rvoip-sip-dialog --no-fail-fast` | 0 | 1100 passed, 0 failed, 1 ignored |
+| `timeout 3000 cargo test -p rvoip-sip --no-fail-fast` | 0 | 1795 passed, 0 failed, 8 ignored |
+| `bash scripts/check-test-skips.sh` | 0 | |
+| `scripts/test-resilience.sh`, its `rvoip-sip-dialog` command | 0 | 719 + 6 + 32 passed |
+| `scripts/test-resilience.sh`, its `rvoip-sip` command (`--features test-hooks,perf-tests`, one thread) | 0 | 925 + 1 + 1 + 1 + 3 + 8 + 17 passed |
+
+Not run: the rest of `scripts/test-resilience.sh` (`rvoip-webrtc`, `rvoip-rtc`,
+the mDNS script, `rvoip-users-core`): media and other crates, not touched by
+this builder. The ignored tests were ignored before this branch; none was
+added.
+
 ## For builder D
 
 ### S2: redirect event and switch
