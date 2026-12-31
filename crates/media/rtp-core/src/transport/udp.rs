@@ -308,6 +308,9 @@ pub struct TransportReceiveDiagnostics {
     pub malformed_rtp: u64,
 }
 
+/// Payload type RFC 4733 telephone-events use unless the SDP mapped another.
+pub const DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE: u8 = 101;
+
 #[derive(Debug, Default)]
 struct ReceiveCounters {
     datagrams: AtomicU64,
@@ -479,11 +482,31 @@ pub struct UdpRtpTransport {
     /// packet from it outrank a learned source (see `symmetric.rs`).
     signalled_rtp_addr: Arc<ArcSwapOption<(SocketAddr, Instant)>>,
 
+    /// IP addresses the signalling edge observed the peer at
+    /// ([`Self::set_trusted_source_ips`]).
+    trusted_source_ips: Arc<arc_swap::ArcSwap<Vec<std::net::IpAddr>>>,
+
     /// The peer address ICE nominated, while the session's ICE agent is
     /// active ([`Self::set_ice_selected_rtp_addr`]). While it is set, an SDP
     /// commit ([`Self::set_remote_rtp_addr`]) only records the SDP address
     /// and leaves the destination on the nominated pair.
-    ice_selected_rtp_addr: ArcSwapOption<SocketAddr>,
+    ice_selected_rtp_addr: Arc<ArcSwapOption<SocketAddr>>,
+
+    /// ICE governs this session: DTLS is taken only from the nominated
+    /// address, and from nobody before a nomination
+    /// ([`Self::set_dtls_ice_only`]).
+    #[cfg(feature = "dtls-webrtc")]
+    dtls_ice_only: Arc<AtomicBool>,
+
+    /// Payload type of RFC 4733 telephone-event packets on this leg
+    /// ([`Self::set_telephone_event_payload_type`]).
+    telephone_event_pt: Arc<std::sync::atomic::AtomicU8>,
+
+    /// When the transport was made, and how long after that the last RTP
+    /// packet from the peer was accepted, in milliseconds
+    /// ([`Self::rtp_silent_for`]). `u64::MAX` until the first one.
+    created_at: Instant,
+    last_rtp_received_ms: Arc<AtomicU64>,
 
     /// The peer's SDP default address, as last given to
     /// [`Self::set_remote_rtp_addr`], whether or not it is the destination.
@@ -760,7 +783,15 @@ impl UdpRtpTransport {
             symmetric_rtp_generation: Arc::new(AtomicU64::new(0)),
             remote_rtp_addr: Arc::new(ArcSwapOption::from(None)),
             signalled_rtp_addr: Arc::new(ArcSwapOption::from(None)),
-            ice_selected_rtp_addr: ArcSwapOption::from(None),
+            trusted_source_ips: Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+            ice_selected_rtp_addr: Arc::new(ArcSwapOption::from(None)),
+            #[cfg(feature = "dtls-webrtc")]
+            dtls_ice_only: Arc::new(AtomicBool::new(false)),
+            telephone_event_pt: Arc::new(std::sync::atomic::AtomicU8::new(
+                DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE,
+            )),
+            created_at: Instant::now(),
+            last_rtp_received_ms: Arc::new(AtomicU64::new(u64::MAX)),
             sdp_rtp_addr: ArcSwapOption::from(None),
             destination_writer: parking_lot::Mutex::new(()),
             dtls_before_handshake: AtomicU64::new(u64::MAX),
@@ -834,6 +865,7 @@ impl UdpRtpTransport {
         let symmetric_rtp_generation = self.symmetric_rtp_generation.clone();
         let remote_rtp_addr = self.remote_rtp_addr.clone();
         let signalled_rtp_addr = self.signalled_rtp_addr.clone();
+        let trusted_source_ips = self.trusted_source_ips.clone();
         let counters = self.receive_counters.clone();
         let remote_rtcp_addr = self.remote_rtcp_addr.clone();
         let rtcp_mux = self.rtcp_mux.clone();
@@ -846,6 +878,13 @@ impl UdpRtpTransport {
         let dtls_client_hello = self.dtls_client_hello.clone();
         #[cfg(feature = "dtls-webrtc")]
         let dtls_peer_only = self.dtls_peer_only.clone();
+        let telephone_event_pt = self.telephone_event_pt.clone();
+        let last_rtp_received_ms = self.last_rtp_received_ms.clone();
+        let created_at = self.created_at;
+        #[cfg(feature = "dtls-webrtc")]
+        let dtls_ice_only = self.dtls_ice_only.clone();
+        #[cfg(feature = "dtls-webrtc")]
+        let ice_selected_rtp_addr = self.ice_selected_rtp_addr.clone();
         #[cfg(feature = "dtls-webrtc")]
         let dtls_last_client_hello = self.dtls_last_client_hello.clone();
         let srtp_diagnostics = srtp_diagnostics_enabled();
@@ -902,6 +941,25 @@ impl UdpRtpTransport {
                             #[cfg(feature = "dtls-webrtc")]
                             let from_peer = packet_class == RtpMuxPacketClass::Dtls
                                 && remote_rtp_addr.load().as_deref() == Some(&addr);
+
+                            // S7: with ICE, the nominated address is the
+                            // only one that passed a connectivity check;
+                            // DTLS from anywhere else (or before any
+                            // nomination, when ICE is known to govern the
+                            // session) is dropped. A DTLS client
+                            // retransmits its flight.
+                            #[cfg(feature = "dtls-webrtc")]
+                            if packet_class == RtpMuxPacketClass::Dtls {
+                                let nominated = ice_selected_rtp_addr.load();
+                                let refused = match nominated.as_deref() {
+                                    Some(nominated) => *nominated != addr,
+                                    None => dtls_ice_only.load(Ordering::Acquire),
+                                };
+                                if refused {
+                                    ReceiveCounters::bump(&counters.dtls_dropped);
+                                    continue;
+                                }
+                            }
 
                             #[cfg(feature = "dtls-webrtc")]
                             if packet_class == RtpMuxPacketClass::Dtls
@@ -1146,11 +1204,16 @@ impl UdpRtpTransport {
                                             }
                                             continue;
                                         }
-                                        let decision = symmetric_rtp.observe(
+                                        if symmetric_rtp.latched_address().is_none() {
+                                            symmetric_rtp
+                                                .set_trusted_ips(trusted_source_ips.load_full());
+                                        }
+                                        let decision = symmetric_rtp.observe_packet(
                                             addr,
                                             packet.header.ssrc,
                                             packet.header.sequence_number,
                                             Instant::now(),
+                                            authenticated,
                                         );
                                         if matches!(
                                             decision,
@@ -1205,6 +1268,12 @@ impl UdpRtpTransport {
                                             }
                                         }
 
+                                        // H9: this leg's peer is sending.
+                                        last_rtp_received_ms.store(
+                                            created_at.elapsed().as_millis() as u64,
+                                            Ordering::Relaxed,
+                                        );
+
                                         // Log packet reception at transport level (debug only)
                                         debug!(
                                         "Transport received packet with SSRC={:08x}, seq={}, ts={}",
@@ -1226,7 +1295,8 @@ impl UdpRtpTransport {
                                         // a PCMU/PCMA/Opus decoder. Oversized payloads are
                                         // tolerated per RFC 4733's forward-compat clause
                                         // (read only first 4 bytes).
-                                        if packet.header.payload_type == 101
+                                        if packet.header.payload_type
+                                            == telephone_event_pt.load(Ordering::Relaxed)
                                             && packet.payload.len() >= 4
                                         {
                                             let p = &packet.payload[..4];
@@ -1554,8 +1624,31 @@ impl UdpRtpTransport {
         let _writer = self.destination_writer.lock();
         self.sdp_rtp_addr.store(Some(Arc::new(addr)));
         if self.ice_selected_rtp_addr.load().is_none() {
+            // An unchanged signalled address (a re-INVITE that did not move
+            // media) keeps the latch: reopening it would let the next
+            // sender, whoever it is, take the stream over.
+            if self.signalled_rtp_addr() == Some(addr)
+                && self.symmetric_rtp_latched.load(Ordering::Acquire)
+            {
+                return;
+            }
             self.retarget(addr);
         }
+    }
+
+    /// Name the IP addresses the signalling edge observed this peer at (the
+    /// public address of its NAT, as seen on its REGISTER or INVITE). With
+    /// the default [`InitialLatchPolicy`](super::symmetric::InitialLatchPolicy)
+    /// a plain-RTP stream latches only to the signalled address or one of
+    /// these; without them a privately-addressed peer falls back to
+    /// first-sender latching. Takes effect for the next initial latch.
+    pub fn set_trusted_source_ips(&self, ips: Vec<std::net::IpAddr>) {
+        self.trusted_source_ips.store(Arc::new(ips));
+    }
+
+    /// The addresses given to [`Self::set_trusted_source_ips`].
+    pub fn trusted_source_ips(&self) -> Vec<std::net::IpAddr> {
+        self.trusted_source_ips.load().as_ref().clone()
     }
 
     /// Point RTP (and anything sharing its socket, such as DTLS) at the
@@ -1591,6 +1684,46 @@ impl UdpRtpTransport {
             self.retarget(sdp);
             self.retarget_muxed_rtcp(sdp);
         }
+    }
+
+    /// Say whether ICE governs this session. While it does, DTLS datagrams
+    /// are taken only from the ICE-nominated address, and dropped until one
+    /// is nominated. (With a nominated address set they are taken only from
+    /// it whether or not this is set.)
+    #[cfg(feature = "dtls-webrtc")]
+    pub fn set_dtls_ice_only(&self, ice_only: bool) {
+        self.dtls_ice_only.store(ice_only, Ordering::Release);
+    }
+
+    /// Set the payload type the peer sends RFC 4733 telephone-events with
+    /// (the one its SDP mapped to `telephone-event`). Default
+    /// [`DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE`].
+    pub fn set_telephone_event_payload_type(&self, payload_type: u8) {
+        self.telephone_event_pt
+            .store(payload_type, Ordering::Relaxed);
+    }
+
+    /// The payload type treated as RFC 4733 telephone-event on this leg.
+    pub fn telephone_event_payload_type(&self) -> u8 {
+        self.telephone_event_pt.load(Ordering::Relaxed)
+    }
+
+    /// H9: how long the peer has sent no RTP: the time since the last RTP
+    /// packet accepted from it (audio or telephone-event; RTCP, STUN and
+    /// DTLS do not count), or since the transport was made when none ever
+    /// arrived. A peer on hold may legitimately send nothing, so the caller
+    /// decides whether silence means the call is dead.
+    pub fn rtp_silent_for(&self) -> Duration {
+        let since_start = self.created_at.elapsed();
+        match self.last_rtp_received_ms.load(Ordering::Relaxed) {
+            u64::MAX => since_start,
+            last => since_start.saturating_sub(Duration::from_millis(last)),
+        }
+    }
+
+    /// Whether any RTP packet from the peer was accepted yet.
+    pub fn rtp_ever_received(&self) -> bool {
+        self.last_rtp_received_ms.load(Ordering::Relaxed) != u64::MAX
     }
 
     /// The address ICE nominated, while it governs the destination.
@@ -2605,6 +2738,50 @@ mod tests {
         assert!(!rendered.contains("10203040"));
     }
 
+    /// S3: signalling the same address again (a hold/resume re-INVITE whose
+    /// SDP did not move) must not reopen the latch for the next sender.
+    #[tokio::test]
+    async fn s3_resignalling_an_unchanged_address_keeps_the_latch() {
+        let config = RtpTransportConfig {
+            local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+            local_rtcp_addr: None,
+            symmetric_rtp: true,
+            rtcp_mux: true,
+            session_id: Some("s3-keep-latch".to_string()),
+            use_port_allocator: false,
+            buffer_config: Default::default(),
+        };
+        let transport = UdpRtpTransport::new(config).await.unwrap();
+        let destination = transport.local_rtp_addr().unwrap();
+        let signalled_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let signalled = signalled_socket.local_addr().unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let mut events = transport.subscribe();
+
+        transport.set_remote_rtp_addr(signalled).await;
+        let packet = RtpPacket::new(
+            RtpHeader::new(0, 1, 160, 0x0102_0304),
+            Bytes::from_static(b"audio"),
+        )
+        .serialize()
+        .unwrap();
+        peer.send_to(&packet, destination).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("first packet delivered")
+            .unwrap();
+        assert_eq!(transport.remote_rtp_addr().await, Some(peer_addr));
+
+        transport.set_remote_rtp_addr(signalled).await;
+        assert_eq!(
+            transport.remote_rtp_addr().await,
+            Some(peer_addr),
+            "an unchanged signalled address dropped the learned destination"
+        );
+        assert!(transport.symmetric_rtp_latched.load(Ordering::Acquire));
+    }
+
     #[tokio::test]
     async fn an_ice_selected_destination_outlives_later_sdp_commits() {
         let config = RtpTransportConfig {
@@ -2786,6 +2963,124 @@ mod tests {
         transport.store_remote_rtcp_addr(rtcp);
         transport.set_ice_selected_rtp_addr("203.0.113.20:40000".parse().unwrap());
         assert_eq!(transport.remote_rtcp_addr().await, Some(rtcp));
+    }
+
+    /// S7: once ICE nominated a peer address, DTLS is taken from that
+    /// address only, the first handshake included.
+    #[cfg(feature = "dtls-webrtc")]
+    #[tokio::test]
+    async fn s7_dtls_is_taken_only_from_the_ice_nominated_address() {
+        let config = RtpTransportConfig {
+            local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+            local_rtcp_addr: None,
+            symmetric_rtp: false,
+            rtcp_mux: true,
+            session_id: Some("s7-dtls-source".to_string()),
+            use_port_allocator: false,
+            buffer_config: Default::default(),
+        };
+        let transport = UdpRtpTransport::new(config).await.unwrap();
+        let ours = transport.local_rtp_addr().unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stranger = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        transport.set_ice_selected_rtp_addr(peer.local_addr().unwrap());
+        let _handshake = transport.dtls_conn_adapter().unwrap();
+        let settle = || tokio::time::sleep(Duration::from_millis(100));
+
+        stranger.send_to(&client_hello(9), ours).await.unwrap();
+        settle().await;
+        assert_eq!(
+            transport.receive_diagnostics().dtls_forwarded,
+            0,
+            "a stranger's ClientHello reached the handshake"
+        );
+        peer.send_to(&client_hello(1), ours).await.unwrap();
+        settle().await;
+        assert_eq!(transport.receive_diagnostics().dtls_forwarded, 1);
+    }
+
+    /// S7: when ICE governs the session, nothing is taken before a
+    /// nomination; without ICE the first handshake is unchanged.
+    #[cfg(feature = "dtls-webrtc")]
+    #[tokio::test]
+    async fn s7_dtls_waits_for_a_nomination_when_ice_governs() {
+        let config = RtpTransportConfig {
+            local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+            local_rtcp_addr: None,
+            symmetric_rtp: false,
+            rtcp_mux: true,
+            session_id: Some("s7-dtls-ice-only".to_string()),
+            use_port_allocator: false,
+            buffer_config: Default::default(),
+        };
+        let transport = UdpRtpTransport::new(config).await.unwrap();
+        let ours = transport.local_rtp_addr().unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sdp_default: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        transport.set_remote_rtp_addr(sdp_default).await;
+        let _handshake = transport.dtls_conn_adapter().unwrap();
+        let settle = || tokio::time::sleep(Duration::from_millis(100));
+
+        transport.set_dtls_ice_only(true);
+        peer.send_to(&client_hello(1), ours).await.unwrap();
+        settle().await;
+        assert_eq!(transport.receive_diagnostics().dtls_forwarded, 0);
+
+        transport.set_ice_selected_rtp_addr(peer.local_addr().unwrap());
+        peer.send_to(&client_hello(1), ours).await.unwrap();
+        settle().await;
+        assert_eq!(transport.receive_diagnostics().dtls_forwarded, 1);
+
+        // No ICE: the first handshake takes the peer's DTLS from wherever
+        // its NAT sends it, as before.
+        transport.clear_ice_selected_rtp_addr();
+        transport.set_dtls_ice_only(false);
+        let stranger = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        stranger.send_to(&client_hello(2), ours).await.unwrap();
+        settle().await;
+        assert_eq!(transport.receive_diagnostics().dtls_forwarded, 2);
+    }
+
+    /// H9 and M5: the time since the peer's last RTP is measured, and a
+    /// telephone-event is recognised on the payload type that was set.
+    #[tokio::test]
+    async fn h9_m5_rtp_silence_is_measured_and_dtmf_follows_the_set_payload_type() {
+        let config = RtpTransportConfig {
+            local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+            local_rtcp_addr: None,
+            symmetric_rtp: false,
+            rtcp_mux: true,
+            session_id: Some("h9-m5".to_string()),
+            use_port_allocator: false,
+            buffer_config: Default::default(),
+        };
+        let transport = UdpRtpTransport::new(config).await.unwrap();
+        let ours = transport.local_rtp_addr().unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut events = transport.subscribe();
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!transport.rtp_ever_received());
+        assert!(transport.rtp_silent_for() >= Duration::from_millis(120));
+
+        transport.set_telephone_event_payload_type(96);
+        let digit = RtpPacket::new(
+            RtpHeader::new(96, 1, 160, 0x5151_5151),
+            Bytes::from_static(&[7, 0x0A, 0x00, 0xA0]),
+        );
+        peer.send_to(&digit.serialize().unwrap(), ours)
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(event, RtpEvent::DtmfEvent { event: 7, .. }),
+            "{event:?}"
+        );
+        assert!(transport.rtp_ever_received());
+        assert!(transport.rtp_silent_for() < Duration::from_millis(100));
     }
 
     #[tokio::test]

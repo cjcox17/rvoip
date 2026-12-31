@@ -110,6 +110,12 @@ pub struct MediaDiagnostics {
     pub packets_received: u64,
     /// RTCP packets received.
     pub rtcp_packets_received: u64,
+    /// How long the peer has sent no RTP: since its last accepted RTP
+    /// packet, or since the media session was made when none ever arrived
+    /// (`rtp_ever_received` tells which). A held peer may send nothing.
+    pub rtp_silent_for: std::time::Duration,
+    /// Whether any RTP packet from the peer was accepted.
+    pub rtp_ever_received: bool,
     /// Receive-loop outcome counters.
     pub receive: rvoip_rtp_core::transport::TransportReceiveDiagnostics,
     /// Symmetric-RTP learning counters.
@@ -176,6 +182,8 @@ impl MediaSessionController {
             packets_sent: stats.packets_sent,
             packets_received: stats.packets_received,
             rtcp_packets_received: stats.rtcp_packets_received,
+            rtp_silent_for: udp.map(|udp| udp.rtp_silent_for()).unwrap_or_default(),
+            rtp_ever_received: udp.is_some_and(|udp| udp.rtp_ever_received()),
             receive,
             symmetric_rtp,
             bridged_to: bridge.as_ref().map(|(peer, _)| peer.clone()),

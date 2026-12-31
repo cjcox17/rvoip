@@ -195,3 +195,109 @@ async fn hybrid_recovers_from_reordering_and_loss_on_shared_sockets() {
     assert!(client.client_write_key.key() == server.client_write_key.key());
     assert!(client.server_write_key.key() == server.server_write_key.key());
 }
+
+/// A connected UDP socket that loses the first datagram it receives that
+/// starts with a ChangeCipherSpec record: the DTLS server's final flight.
+struct LosesFirstFinalFlight {
+    socket: tokio::net::UdpSocket,
+    lost: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl webrtc_util::conn::Conn for LosesFirstFinalFlight {
+    async fn connect(&self, addr: std::net::SocketAddr) -> webrtc_util::Result<()> {
+        Ok(self.socket.connect(addr).await?)
+    }
+    async fn recv(&self, buf: &mut [u8]) -> webrtc_util::Result<usize> {
+        const CHANGE_CIPHER_SPEC: u8 = 20;
+        loop {
+            let read = self.socket.recv(buf).await?;
+            if buf.first() == Some(&CHANGE_CIPHER_SPEC)
+                && !self.lost.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                continue;
+            }
+            return Ok(read);
+        }
+    }
+    async fn recv_from(
+        &self,
+        buf: &mut [u8],
+    ) -> webrtc_util::Result<(usize, std::net::SocketAddr)> {
+        let read = self.recv(buf).await?;
+        Ok((read, self.socket.peer_addr()?))
+    }
+    async fn send(&self, buf: &[u8]) -> webrtc_util::Result<usize> {
+        Ok(self.socket.send(buf).await?)
+    }
+    async fn send_to(
+        &self,
+        buf: &[u8],
+        target: std::net::SocketAddr,
+    ) -> webrtc_util::Result<usize> {
+        Ok(self.socket.send_to(buf, target).await?)
+    }
+    fn local_addr(&self) -> webrtc_util::Result<std::net::SocketAddr> {
+        Ok(self.socket.local_addr()?)
+    }
+    fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+        self.socket.peer_addr().ok()
+    }
+    async fn close(&self) -> webrtc_util::Result<()> {
+        Ok(())
+    }
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+}
+
+/// H7: the server's final flight (ChangeCipherSpec, Finished) can be lost
+/// on the way. The client then repeats its own last flight, and the server,
+/// whose handshake already returned its keys, must still be there to resend
+/// (RFC 6347 §4.2.4).
+#[tokio::test]
+async fn h7_a_lost_final_flight_is_resent_after_the_server_returned_its_keys() {
+    let server_transport = UdpRtpTransport::new(RtpTransportConfig {
+        local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+        ..RtpTransportConfig::default()
+    })
+    .await
+    .expect("server transport");
+    let server_addr = server_transport.local_rtp_addr().expect("server addr");
+    let client_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client_socket.connect(server_addr).await.unwrap();
+    server_transport
+        .set_remote_rtp_addr(client_socket.local_addr().unwrap())
+        .await;
+    let lossy = std::sync::Arc::new(LosesFirstFinalFlight {
+        socket: client_socket,
+        lost: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    let server = tokio::spawn(handshake_server(
+        server_transport.dtls_conn_adapter().expect("adapter"),
+        generate_identity().unwrap(),
+        default_srtp_profiles(),
+    ));
+    let client = tokio::spawn(handshake_client(
+        lossy.clone(),
+        generate_identity().unwrap(),
+        default_srtp_profiles(),
+    ));
+
+    let server_keys = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("the server finishes on the client's Finished")
+        .unwrap()
+        .expect("server handshake");
+    let client_keys = tokio::time::timeout(Duration::from_secs(15), client)
+        .await
+        .expect("the client never got the final flight again")
+        .unwrap()
+        .expect("client handshake");
+    assert!(lossy.lost.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        client_keys.server_write_key.key(),
+        server_keys.server_write_key.key()
+    );
+}

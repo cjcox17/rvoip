@@ -192,6 +192,64 @@ mod tests {
         assert_eq!(controller.allocated_port_count().await, 0, "ports leaked");
     }
 
+    /// M8: a leg that sends nothing still sends a keepalive (RFC 6263), so
+    /// the NAT binding and the peer's latch on the media path stay open.
+    #[tokio::test]
+    async fn m8_a_leg_that_only_listens_sends_keepalives() {
+        let controller = MediaSessionController::with_port_range(26_400, 26_419);
+        controller.set_rtp_keepalive_interval(Some(Duration::from_millis(100)));
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dialog = DialogId::new("m8-keepalive");
+        let mut config = loopback_config();
+        config.remote_addr = Some(peer.local_addr().unwrap());
+        controller
+            .start_media(dialog.clone(), config)
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 1500];
+        let mut keepalives = Vec::new();
+        while keepalives.len() < 2 {
+            let (len, _) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await
+                .expect("no keepalive from a silent leg")
+                .unwrap();
+            // RTP version 2, not RTCP (payload types 64..=95 with the marker).
+            if len >= 12 && buf[0] >> 6 == 2 && !(192..=223).contains(&buf[1]) {
+                keepalives.push((buf[1] & 0x7f, len, u16::from_be_bytes([buf[2], buf[3]])));
+            }
+        }
+        assert_eq!(keepalives[0].0, super::super::RTP_KEEPALIVE_PAYLOAD_TYPE);
+        assert_eq!(keepalives[0].1, 12, "a keepalive carries no payload");
+        assert_eq!(keepalives[1].2, keepalives[0].2.wrapping_add(1));
+        controller.stop_media(&dialog).await.unwrap();
+    }
+
+    /// S3: the local RTP port of the next call cannot be worked out from
+    /// the previous call's port.
+    #[tokio::test]
+    async fn s3_local_rtp_ports_are_not_handed_out_in_sequence() {
+        let controller = MediaSessionController::with_port_range(26_000, 26_399);
+        let mut ports = Vec::new();
+        for index in 0..24 {
+            let dialog = DialogId::new(format!("s3-random-port-{index}"));
+            controller
+                .start_media(dialog.clone(), loopback_config())
+                .await
+                .expect("start media");
+            let info = controller.get_session_info(&dialog).await.unwrap();
+            ports.push(info.rtp_port.expect("rtp port"));
+        }
+        let steps: std::collections::HashSet<i32> = ports
+            .windows(2)
+            .map(|pair| i32::from(pair[1]) - i32::from(pair[0]))
+            .collect();
+        assert!(
+            steps.len() > 4,
+            "local RTP ports advance by a fixed step: {ports:?}"
+        );
+    }
+
     #[tokio::test]
     async fn separate_rtcp_bind_failure_moves_to_the_next_pair_and_leaks_nothing() {
         let controller = MediaSessionController::with_port_range(24_200, 24_203);
@@ -294,6 +352,7 @@ mod tests {
             validate_ports: false,
             capacity_hint: 1,
             randomize_start_cursor: false,
+            randomize_each_allocation: false,
         }));
         let session_id = "cancelled-dialog".to_string();
         allocator

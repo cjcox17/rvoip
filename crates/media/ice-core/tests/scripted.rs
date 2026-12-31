@@ -848,3 +848,77 @@ fn a_lite_agent_counts_indications_from_the_selected_pair_as_consent() {
     agent.handle_timeout(start + Duration::from_secs(91));
     assert!(drain(&mut agent).contains(&IceEvent::ConsentExpired));
 }
+
+/// LOW: attributes after MESSAGE-INTEGRITY are not covered by it and are
+/// ignored (RFC 8489 §14.5), FINGERPRINT excepted. An unauthenticated
+/// USE-CANDIDATE appended to a real check must not nominate anything.
+#[test]
+fn low_attributes_after_message_integrity_are_ignored() {
+    use rvoip_ice_core::stun::{Attribute, StunMessage, TransactionId};
+    let local: SocketAddr = "198.51.100.5:5004".parse().unwrap();
+    let source: SocketAddr = "203.0.113.9:40000".parse().unwrap();
+    let server = creds("srvr", "server-password-of-22char");
+    let mut agent = IceAgent::new(AgentConfig::lite(server.clone()));
+    agent.add_local_candidate(Candidate::host(local, 1, 65_535));
+
+    let mut payload = StunMessage::binding(MessageClass::Request, TransactionId::random())
+        .with(Attribute::Username(format!("{}:peer", server.ufrag)))
+        .with(Attribute::Priority(1_845_501_695))
+        .with(Attribute::IceControlling(42))
+        .encode(Some(server.pwd.as_bytes()), false);
+    // USE-CANDIDATE (0x0025, no value) appended behind MESSAGE-INTEGRITY.
+    payload.extend_from_slice(&[0x00, 0x25, 0x00, 0x00]);
+    let length = (payload.len() - 20) as u16;
+    payload[2..4].copy_from_slice(&length.to_be_bytes());
+
+    let parsed = parse(&payload).expect("still a valid message");
+    assert!(parsed.verify_integrity(server.pwd.as_bytes()));
+    assert!(
+        !parsed.use_candidate,
+        "an attribute after MESSAGE-INTEGRITY was honoured"
+    );
+    agent
+        .handle_packet(Instant::now(), local, source, &payload)
+        .expect("valid STUN");
+    assert_eq!(agent.selected_pair(), None);
+}
+
+/// LOW: a request with a comprehension-required attribute this agent does
+/// not know is answered 420 with UNKNOWN-ATTRIBUTES (RFC 8489 §6.3.1).
+#[test]
+fn low_an_unknown_required_attribute_is_answered_420() {
+    use rvoip_ice_core::stun::{Attribute, StunMessage, TransactionId};
+    let local: SocketAddr = "198.51.100.5:5004".parse().unwrap();
+    let source: SocketAddr = "203.0.113.9:40000".parse().unwrap();
+    let server = creds("srvr", "server-password-of-22char");
+    let mut agent = IceAgent::new(AgentConfig::lite(server.clone()));
+    agent.add_local_candidate(Candidate::host(local, 1, 65_535));
+
+    let check = |unknown: u16| {
+        StunMessage::binding(MessageClass::Request, TransactionId::random())
+            .with(Attribute::Username(format!("{}:peer", server.ufrag)))
+            .with(Attribute::Priority(1_845_501_695))
+            .with(Attribute::IceControlling(42))
+            .with(Attribute::UseCandidate)
+            .with(Attribute::Raw(unknown, vec![1, 2, 3, 4]))
+            .encode(Some(server.pwd.as_bytes()), true)
+    };
+    agent
+        .handle_packet(Instant::now(), local, source, &check(0x7F01))
+        .expect("valid STUN");
+    let reply = agent.poll_transmit().expect("a reply");
+    let parsed = parse(&reply.payload).expect("reply parses");
+    assert_eq!(parsed.class, MessageClass::ErrorResponse);
+    assert_eq!(parsed.error.map(|(code, _)| code), Some(420));
+    assert_eq!(agent.selected_pair(), None);
+
+    // A comprehension-optional attribute (0x8000 and up) is just ignored.
+    agent
+        .handle_packet(Instant::now(), local, source, &check(0xC057))
+        .expect("valid STUN");
+    let reply = agent.poll_transmit().expect("a reply");
+    assert_eq!(
+        parse(&reply.payload).expect("reply parses").class,
+        MessageClass::SuccessResponse
+    );
+}
