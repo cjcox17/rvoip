@@ -2394,6 +2394,29 @@ transitions:
       - type: "SendCANCELWithOptions"
     description: "Builder-staged CANCEL dispatch"
 
+  # The builder path (`cancel().with_reason(..)`) is how an application
+  # says why it cancels a ringing leg (RFC 3326: "Call completed
+  # elsewhere" to the phones that lost a ring-group race). A ringing leg
+  # is exactly where CANCEL is legal (RFC 3261 9.1), so it takes the same
+  # transition as `CancelCall` there.
+  - role: "UAC"
+    state: "Ringing"
+    event:
+      type: "SendOutboundCancel"
+    next_state: "Cancelling"
+    actions:
+      - type: "SendCANCELWithOptions"
+    description: "Builder-staged CANCEL while ringing; wait for final INVITE response and terminal release"
+
+  - role: "UAC"
+    state: "EarlyMedia"
+    event:
+      type: "SendOutboundCancel"
+    next_state: "Cancelling"
+    actions:
+      - type: "SendCANCELWithOptions"
+    description: "Builder-staged CANCEL during early media; wait for final INVITE response and terminal release"
+
   - role: "UAC"
     state: "Active"
     event:
