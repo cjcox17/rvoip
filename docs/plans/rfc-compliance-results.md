@@ -335,6 +335,21 @@ the same link). Nothing inside `dimpl` was changed.
   as transferee, `SendTransferNotifySuccess` is tied to the transfer leg being
   established. If the node reports success earlier, that is in sudosip.
 
+### LOW no resends on TLS: fixed (server INVITE Timer G and I); the rest not reproduced
+
+- Already correct on unchanged code (existing tests
+  `reliable_transport_does_not_start_timer_a`, `..._timer_e`,
+  `reliable_transport_uses_zero_timer_j`, `..._timer_k`): client INVITE and
+  non-INVITE requests are not resent on TCP/TLS/WS.
+- Reproduced: a non-2xx final answer to an INVITE was resent on TLS. Failing
+  test first, `sip-dialog/src/transaction/server/invite.rs`
+  `reliable_transport_does_not_retransmit_the_final_response`, exit 101
+  (`left: 2 right: 1`).
+- Fix: Timer G starts only on UDP; Timer I is zero on a reliable transport.
+  Timer H (wait for ACK) is unchanged. The UAS core still resends a 2xx until
+  the ACK on every transport, as RFC 3261 section 13.3.1.4 requires.
+- After: `cargo test -p rvoip-sip-dialog --lib transaction::server` exit 0 (26 passed).
+
 ## For builder D
 
 ### S2: redirect event and switch
