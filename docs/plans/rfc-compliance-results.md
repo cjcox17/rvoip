@@ -151,6 +151,37 @@ the same link). Nothing inside `dimpl` was changed.
 - Live test: hold and resume a call through the edge; the ACK must reach the
   edge and the far end (no repeated 200 OK in the edge trace).
 
+### H4: edge-node connection closed at 300 s idle or 3,600 s age: fixed for TLS, with one limit
+
+- Failing test first: `sip-transport/src/transport/tls/mod.rs`
+  `h4_aged_tls_connection_finishes_open_work_and_takes_no_new_work`; on
+  unchanged code exit 101:
+  `the response to a request sent before the age limit was lost with the connection`.
+- Fix: at the idle or age limit a TLS connection is now *retired* instead of
+  closed. Retired means: no send that looks a connection up by destination
+  picks it (the next request dials a new one), but exact-flow sends and
+  everything arriving on it still work. It is closed once it has carried
+  nothing for `drain_quiet` (3 x handshake timeout = 30 s by default), and at
+  the latest one idle timeout (300 s) after it was retired.
+- Limit, stated plainly: the transport cannot see transactions or dialogs, so
+  "nothing uses it" is measured as "nothing was sent or received on it for
+  30 s". A transaction that stays silent longer than that on a retired
+  connection (an INVITE ringing with no further provisional) gets its final
+  answer on a fresh connection instead (the non-exact send path dials).
+  Dialogs do not pin a connection: in-dialog requests look one up by
+  destination and dial when there is none.
+- Only the TLS transport was changed (it is the node-to-edge transport). The
+  WS/WSS transports still close at the limit; TCP uses a separate pool.
+- Files: `sip-transport/src/transport/runtime.rs` (`drain_quiet`,
+  `drain_deadline`, test `h4_retired_connection_closes_only_after_a_quiet_period`),
+  `sip-transport/src/transport/tls/mod.rs`.
+- Commands: `cargo test -p rvoip-sip-transport --lib h4_` before: exit 101
+  (0 passed, 1 failed); `cargo test -p rvoip-sip-transport --lib` after:
+  exit 0 (153 passed).
+- Live test: keep a call up across the one-hour age of the node-to-edge
+  connection (or watch the node log for "retiring") and check hold, resume
+  and hangup still work afterwards.
+
 ## For builder D
 
 ### S2: redirect event and switch

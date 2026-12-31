@@ -84,15 +84,27 @@ struct TlsConnectionKey {
     direction: ConnectionDirection,
     authority: String,
     trust_context: u64,
+    /// `Some(generation)` once the connection passed its idle or age limit.
+    /// A retired connection still answers exact-flow sends and keeps
+    /// reading, but no lookup by destination picks it for new work.
+    retired: Option<u64>,
 }
 
 impl TlsConnectionKey {
+    fn retired(&self, generation: u64) -> Self {
+        Self {
+            retired: Some(generation),
+            ..self.clone()
+        }
+    }
+
     fn outbound(remote_addr: SocketAddr, server_name: &ServerName<'_>, trust_context: u64) -> Self {
         Self {
             remote_addr,
             direction: ConnectionDirection::Outbound,
             authority: normalized_server_name(server_name),
             trust_context,
+            retired: None,
         }
     }
 
@@ -102,6 +114,7 @@ impl TlsConnectionKey {
             direction: ConnectionDirection::Inbound,
             authority: format!("listener:{local_addr}"),
             trust_context,
+            retired: None,
         }
     }
 }
@@ -974,8 +987,13 @@ impl TlsTransport {
         let tx_for_pong = tx.clone();
         let established_at = tokio::time::Instant::now();
         let mut consecutive_rejected = 0u32;
+        let mut retired_at: Option<tokio::time::Instant> = None;
         'connection: loop {
-            let deadline = lifecycle.next_deadline(*activity_rx.borrow(), established_at);
+            let last_activity = *activity_rx.borrow();
+            let deadline = match retired_at {
+                None => lifecycle.next_deadline(last_activity, established_at),
+                Some(retired_at) => lifecycle.drain_deadline(last_activity, retired_at),
+            };
             let read = tokio::select! {
                 read = reader.read(&mut tmp) => Some(read),
                 changed = activity_rx.changed() => {
@@ -986,8 +1004,27 @@ impl TlsTransport {
                 }
                 _ = writer_done_rx.changed() => break 'connection,
                 _ = tokio::time::sleep_until(deadline) => {
-                    debug!(destination = %remote_addr, "TLS connection lifecycle deadline reached");
-                    break 'connection;
+                    if retired_at.is_some() {
+                        debug!(destination = %remote_addr, "retired TLS connection is quiet; closing");
+                        break 'connection;
+                    }
+                    // Idle or age limit: stop offering this connection for
+                    // new work, but let what is already on it finish. An
+                    // abrupt close here lost in-flight requests and
+                    // responses, which TLS never retransmits.
+                    debug!(destination = %remote_addr, "TLS connection lifecycle deadline reached; retiring");
+                    let mut connections_guard = connections.lock().await;
+                    if connections_guard
+                        .get(&key)
+                        .is_some_and(|record| record.generation == generation)
+                    {
+                        if let Some(record) = connections_guard.remove(&key) {
+                            connections_guard.insert(key.retired(generation), record);
+                        }
+                    }
+                    drop(connections_guard);
+                    retired_at = Some(tokio::time::Instant::now());
+                    None
                 }
             };
             let Some(read) = read else {
@@ -1106,6 +1143,7 @@ impl TlsTransport {
         {
             let mut connections_guard = connections.lock().await;
             remove_tls_connection_if_generation(&mut connections_guard, &key, generation);
+            connections_guard.remove(&key.retired(generation));
         }
         let _ = send_control_event(
             &control_event_tx,
@@ -1406,12 +1444,17 @@ fn select_tls_sender(
     prefer_inbound: bool,
 ) -> Result<Option<mpsc::Sender<Bytes>>> {
     if prefer_inbound {
-        if let Some(record) = connections.iter().find_map(|(key, record)| {
-            (key.remote_addr == outbound_key.remote_addr
-                && key.direction == ConnectionDirection::Inbound
-                && !record.sender.is_closed())
-            .then_some(record)
-        }) {
+        let inbound = |retired: bool| {
+            connections.iter().find_map(|(key, record)| {
+                (key.remote_addr == outbound_key.remote_addr
+                    && key.direction == ConnectionDirection::Inbound
+                    && key.retired.is_some() == retired
+                    && !record.sender.is_closed())
+                .then_some(record)
+            })
+        };
+        // A retired inbound connection is used only when no live one exists.
+        if let Some(record) = inbound(false).or_else(|| inbound(true)) {
             return Ok(Some(record.sender.clone()));
         }
 
@@ -1421,6 +1464,7 @@ fn select_tls_sender(
         let mut outbound = connections.iter().filter(|(key, record)| {
             key.remote_addr == outbound_key.remote_addr
                 && key.direction == ConnectionDirection::Outbound
+                && key.retired.is_none()
                 && !record.sender.is_closed()
         });
         let first = outbound.next().map(|(_, record)| record.sender.clone());
@@ -1663,7 +1707,9 @@ impl Transport for TlsTransport {
                 .map(|record| record.flow_id);
         }
         let mut matches = connections.iter().filter(|(key, record)| {
-            key.remote_addr == route.destination && !record.sender.is_closed()
+            key.remote_addr == route.destination
+                && key.retired.is_none()
+                && !record.sender.is_closed()
         });
         let first = matches.next().map(|(_, record)| record.flow_id)?;
         matches.next().is_none().then_some(first)
@@ -1694,7 +1740,9 @@ impl Transport for TlsTransport {
                 .map(|record| record.flow_id);
         }
         let mut matches = connections.iter().filter(|(key, record)| {
-            key.remote_addr == route.destination && !record.sender.is_closed()
+            key.remote_addr == route.destination
+                && key.retired.is_none()
+                && !record.sender.is_closed()
         });
         let first = matches.next().map(|(_, record)| record.flow_id)?;
         matches.next().is_none().then_some(first)
@@ -1865,6 +1913,114 @@ mod auth_boundary_tests {
                 ..
             }
         ));
+
+        client.close().await.unwrap();
+        server.close().await.unwrap();
+    }
+
+    fn h4_request(call_id: &str) -> rvoip_sip_core::Request {
+        SimpleRequestBuilder::new(Method::Options, "sips:service@localhost")
+            .unwrap()
+            .from("alice", "sips:alice@localhost", Some("tag"))
+            .to("service", "sips:service@localhost", None)
+            .call_id(call_id)
+            .cseq(1)
+            .build()
+    }
+
+    async fn h4_next_message(
+        events: &mut mpsc::Receiver<TransportEvent>,
+    ) -> Option<(Message, SocketAddr, TransportFlowId)> {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), events.recv()).await {
+                Ok(Some(TransportEvent::MessageReceived {
+                    message,
+                    source,
+                    flow_id: Some(flow_id),
+                    ..
+                })) => return Some((message, source, flow_id)),
+                Ok(Some(_)) => continue,
+                _ => return None,
+            }
+        }
+    }
+
+    /// H4: a connection that reaches its age limit while a transaction is
+    /// still open on it must finish that transaction, and must not be picked
+    /// for the next one.
+    #[tokio::test]
+    async fn h4_aged_tls_connection_finishes_open_work_and_takes_no_new_work() {
+        let (_directory, cert_path, key_path) = write_test_certificate();
+        let client_config = TlsClientConfig {
+            extra_ca_path: Some(cert_path.clone()),
+            ..TlsClientConfig::default()
+        };
+        let (server, mut server_events) = TlsTransport::bind_with_client_config(
+            "127.0.0.1:0".parse().unwrap(),
+            &cert_path,
+            &key_path,
+            None,
+            client_config.clone(),
+        )
+        .await
+        .unwrap();
+        let destination = server.local_addr().unwrap();
+        let (mut client, mut client_events) =
+            TlsTransport::client_only("127.0.0.1:0".parse().unwrap(), None, client_config)
+                .await
+                .unwrap();
+        // The age limit is 3,600 s in production; 400 ms here.
+        client.lifecycle.authentication_lifetime = Duration::from_millis(400);
+        let route = TransportRoute::new(destination)
+            .with_transport_type(TransportType::Tls)
+            .with_authority(TransportAuthority::dns("localhost").unwrap());
+
+        let first = h4_request("h4-first");
+        client
+            .send_message_on_route(Message::Request(first.clone()), route.clone())
+            .await
+            .unwrap();
+        let (_, source, first_flow) = h4_next_message(&mut server_events)
+            .await
+            .expect("first request reaches the server");
+
+        // The transaction is still open when the connection ages out.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+
+        let response =
+            SimpleResponseBuilder::response_from_request(&first, StatusCode::Ok, Some("OK"))
+                .build();
+        let answered = server
+            .send_message_via(
+                Message::Response(response),
+                TransportRoute::new(source)
+                    .with_transport_type(TransportType::Tls)
+                    .with_flow_id(first_flow),
+            )
+            .await;
+        let delivered = match answered {
+            Ok(()) => matches!(
+                h4_next_message(&mut client_events).await,
+                Some((Message::Response(_), _, _))
+            ),
+            Err(_) => false,
+        };
+        assert!(
+            delivered,
+            "the response to a request sent before the age limit was lost with the connection"
+        );
+
+        client
+            .send_message_on_route(Message::Request(h4_request("h4-second")), route)
+            .await
+            .unwrap();
+        let (_, _, second_flow) = h4_next_message(&mut server_events)
+            .await
+            .expect("second request reaches the server");
+        assert_ne!(
+            first_flow, second_flow,
+            "a connection past its age limit must not carry a new transaction"
+        );
 
         client.close().await.unwrap();
         server.close().await.unwrap();
