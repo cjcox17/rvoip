@@ -108,6 +108,29 @@ the same link). Nothing inside `dimpl` was changed.
 - Live test: hold a call from the softphone and from a desk phone, hang up
   while held: the far end must drop at once.
 
+### H2: AckTimeout never raised: fixed
+
+- Failing test first: `crates/sip/rvoip-sip/tests/ack_timeout_sends_bye.rs`
+  `h2_unacked_2xx_is_ended_with_bye_when_the_ack_wait_expires`; on unchanged
+  code exit 101: `the ACK wait expired but no BYE was sent for the unacknowledged 2xx`.
+- Fix: new `Config::ack_timeout_secs` (default 32 = 64*T1,
+  `with_ack_timeout_secs`); the accepted-call watchdog now waits
+  `min(ack_timeout_secs, setup_teardown_timeout_secs)` instead of 120 s, and
+  when it fires it sends an in-dialog BYE (`Reason: SIP;cause=408;text="ACK not received"`)
+  before the existing `DialogTimeout` release (`CallFailed` 408). The
+  `CallHandlerDecision::Accept` path of `CallbackPeer` armed no ACK watchdog
+  at all; it does now.
+- Not done: `TransactionEvent::AckTimeout` in sip-dialog is still never
+  emitted. The session-level watchdog is the one owner of the timeout, so a
+  second emitter would race it. The variant is left as it was.
+- Files: `rvoip-sip/src/api/unified.rs`, `src/api/callback_peer.rs`,
+  `src/adapters/dialog_adapter.rs` (`send_ack_timeout_bye_exact`),
+  `state_tables/default.yaml` (comment only), the test.
+- Commands: `cargo test -p rvoip-sip --test ack_timeout_sends_bye` before: exit 101
+  (0 passed, 1 failed); after: exit 0 (1 passed).
+- Live test: answer a call from a client that drops the ACK; the node should
+  send BYE about 32 s later.
+
 ## For builder D
 
 ### S2: redirect event and switch
@@ -144,3 +167,11 @@ the same link). Nothing inside `dimpl` was changed.
   used to return `Ok` and do nothing. Use `reject` for those legs
   (`crates/sudosip-sip/src/control.rs` `hangup` currently maps the error with `?`).
   Hangup while teardown is already running still returns the running result.
+
+### H2: ACK wait
+
+- `rvoip_sip::Config::ack_timeout_secs: u64`, default `32`
+  (`Config::DEFAULT_ACK_TIMEOUT_SECS`), builder `with_ack_timeout_secs`.
+  Nothing to set for the default. An un-ACKed answered call ends with
+  `Event::CallFailed { status_code: 408, reason: "UAS accepted call did not receive ACK" }`
+  after 32 s (was 120 s), and the peer is sent BYE.

@@ -493,8 +493,9 @@ transitions:
     actions:
       - type: "SendBYE"
 
-  # Missing ACK after 200 OK fails the call attempt; BYE is not legal
-  # because the dialog was never confirmed by the UAC.
+  # Missing ACK after 200 OK fails the call attempt. The accepted-call
+  # watchdog sends the RFC 3261 section 13.3.1.4 BYE at dialog level before
+  # it raises this event, so the row itself only releases the local leg.
   - role: "UAS"
     state: "Answering"
     event:

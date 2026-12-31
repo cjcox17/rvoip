@@ -2125,7 +2125,11 @@ impl<H: CallHandler> CallbackPeer<H> {
                                 accept_guard.finish_failure();
                                 return;
                             };
-                            match coordinator.helpers.accept_call_exact(exact_handle).await {
+                            let accepted = coordinator.helpers.accept_call_exact(exact_handle).await;
+                            coordinator
+                                .schedule_accepted_call_timeout_exact(exact_handle)
+                                .await;
+                            match accepted {
                                 Ok(()) => {
                                     accept_guard.finish_success();
                                     let should_notify = {

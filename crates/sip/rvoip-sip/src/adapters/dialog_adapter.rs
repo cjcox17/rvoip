@@ -3844,6 +3844,41 @@ impl DialogAdapter {
     /// session's exact state-machine lane. Retained authorization bookkeeping
     /// stays in the executor's working state and is published by its one
     /// canonical event commit.
+    /// Send the BYE that ends a call whose 2xx was never ACKed (RFC 3261
+    /// section 13.3.1.4). Dialog-level and best effort: the caller releases
+    /// the session whether or not this reaches the wire, so it does not go
+    /// through the session's BYE lifecycle.
+    pub(crate) async fn send_ack_timeout_bye_exact(
+        &self,
+        handle: &SessionRegistryHandle,
+    ) -> Result<()> {
+        let dialog_id = resolve_dialog_for_handle_exact(self.store.as_ref(), handle)
+            .ok_or_else(|| SessionError::SessionNotFound(handle.session_id().0.clone()))?;
+        let mut extra_headers = apply_outbound_extras_policy(
+            rvoip_sip_core::types::Method::Bye,
+            self.auto_emit_extra_headers.clone(),
+            self.in_dialog_proxy(&dialog_id),
+        )?;
+        extra_headers.push(rvoip_sip_core::types::TypedHeader::Reason(
+            rvoip_sip_core::types::reason::Reason::new(
+                "SIP",
+                408u16,
+                Some("ACK not received".to_string()),
+            ),
+        ));
+        self.dialog_api
+            .send_bye_with_options(
+                &dialog_id,
+                ByeRequestOptions {
+                    reason: None,
+                    extra_headers,
+                },
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| SessionError::DialogError(error.to_string()))
+    }
+
     pub(crate) async fn send_bye_with_options_lane_owned(
         &self,
         session: &mut SessionState,

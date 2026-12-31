@@ -461,6 +461,79 @@ mod tests {
         assert_ne!(ack_via, invite_via);
     }
 
+    fn h3_route_uris(request: &Request) -> Vec<String> {
+        request
+            .headers
+            .iter()
+            .filter_map(|header| match header {
+                TypedHeader::Route(route) => Some(route),
+                _ => None,
+            })
+            .flat_map(|route| route.iter().map(|entry| entry.address().uri.to_string()))
+            .collect()
+    }
+
+    fn h3_reinvite() -> Request {
+        // An in-dialog INVITE: To tag present, dialog route set in Route.
+        let mut invite = SimpleRequestBuilder::new(Method::Invite, "sip:bob@192.0.2.20:5060")
+            .expect("request builder")
+            .from("Alice", "sip:alice@example.com", Some("alice-tag"))
+            .to("Bob", "sip:bob@example.com", Some("bob-tag"))
+            .call_id("h3-reinvite")
+            .cseq(2)
+            .via("127.0.0.1:5060", "UDP", Some("z9hG4bK.h3reinvite"))
+            .max_forwards(70)
+            .build();
+        for hop in ["sip:edge-a.example.com;lr", "sip:edge-b.example.com;lr"] {
+            invite.headers.push(TypedHeader::Route(Route::with_address(
+                rvoip_sip_core::types::Address::new(Uri::from_str(hop).unwrap()),
+            )));
+        }
+        invite
+    }
+
+    #[test]
+    fn h3_ack_for_reinvite_2xx_follows_the_dialog_route_set() {
+        let invite = h3_reinvite();
+        // The 2xx to a re-INVITE carries no Record-Route here; the dialog's
+        // route set was fixed when the dialog was created (RFC 3261 12.2).
+        let ok = SimpleResponseBuilder::response_from_request(&invite, StatusCode::Ok, Some("OK"))
+            .contact("sip:bob@192.0.2.20:5060", Some("Bob"))
+            .build();
+        let local_addr = SocketAddr::from_str("127.0.0.1:5060").unwrap();
+
+        let ack = create_ack_for_2xx(&invite, &ok, &local_addr).expect("ACK");
+
+        assert_eq!(
+            h3_route_uris(&ack),
+            h3_route_uris(&invite),
+            "the ACK for a re-INVITE 2xx must carry the dialog route set"
+        );
+    }
+
+    #[test]
+    fn h3_ack_for_reinvite_2xx_ignores_record_route_in_the_response() {
+        let invite = h3_reinvite();
+        let mut ok =
+            SimpleResponseBuilder::response_from_request(&invite, StatusCode::Ok, Some("OK"))
+                .contact("sip:bob@192.0.2.20:5060", Some("Bob"))
+                .build();
+        ok.headers.push(TypedHeader::RecordRoute(
+            rvoip_sip_core::types::record_route::RecordRoute::with_uri(
+                Uri::from_str("sip:other.example.com;lr").unwrap(),
+            ),
+        ));
+        let local_addr = SocketAddr::from_str("127.0.0.1:5060").unwrap();
+
+        let ack = create_ack_for_2xx(&invite, &ok, &local_addr).expect("ACK");
+
+        assert_eq!(
+            h3_route_uris(&ack),
+            h3_route_uris(&invite),
+            "a mid-dialog Record-Route must not replace the dialog route set"
+        );
+    }
+
     #[test]
     fn ack_for_2xx_builds_route_from_record_route_without_copying_record_route() {
         let invite = SimpleRequestBuilder::new(Method::Invite, "sips:bob@example.com")

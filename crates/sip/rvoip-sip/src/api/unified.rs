@@ -2081,6 +2081,15 @@ pub struct Config {
     /// inherits setup_teardown_timeout_secs. Some(0) disables this deadline.
     pub cancellation_timeout_secs: Option<u64>,
 
+    /// Seconds a UAS waits for the ACK to its 2xx before it gives the call
+    /// up and sends BYE (RFC 3261 section 13.3.1.4: 64*T1).
+    ///
+    /// Default: `32`. The wait is never longer than
+    /// [`Config::setup_teardown_timeout_secs`]; `0` here falls back to that
+    /// value, and `setup_teardown_timeout_secs == 0` still disables the
+    /// watchdog altogether.
+    pub ack_timeout_secs: u64,
+
     /// Maximum seconds an inbound answered call may remain active without
     /// receiving any RTP packets after answer before rvoip-sip sends local BYE
     /// cleanup and releases the session.
@@ -3344,6 +3353,7 @@ impl std::fmt::Debug for Config {
                 "setup_teardown_timeout_secs",
                 &self.setup_teardown_timeout_secs,
             )
+            .field("ack_timeout_secs", &self.ack_timeout_secs)
             .field("session_timer_secs", &self.session_timer_secs)
             .field("session_timer_min_se", &self.session_timer_min_se)
             .field("credentials_configured", &self.credentials.is_some())
@@ -3495,6 +3505,8 @@ impl Config {
     /// Default watchdog timeout for setup/teardown states that are waiting on
     /// dialog-core terminal events.
     pub const DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS: u64 = 120;
+    /// Default wait for the ACK to a UAS 2xx: 64*T1 with T1 = 500 ms.
+    pub const DEFAULT_ACK_TIMEOUT_SECS: u64 = 32;
 
     /// Default interval between [`Config::options_keepalive_targets`] pings.
     pub const DEFAULT_OPTIONS_KEEPALIVE_INTERVAL_SECS: u64 = 60;
@@ -3556,6 +3568,7 @@ impl Config {
             public_info_responses: false,
             setup_teardown_timeout_secs: Self::DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS,
             cancellation_timeout_secs: None,
+            ack_timeout_secs: Self::DEFAULT_ACK_TIMEOUT_SECS,
             active_call_no_media_timeout_secs: 0,
             active_call_media_idle_timeout_secs: 0,
             active_call_rtcp_counts_as_media: false,
@@ -3700,6 +3713,7 @@ impl Config {
             public_info_responses: false,
             setup_teardown_timeout_secs: Self::DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS,
             cancellation_timeout_secs: None,
+            ack_timeout_secs: Self::DEFAULT_ACK_TIMEOUT_SECS,
             active_call_no_media_timeout_secs: 0,
             active_call_media_idle_timeout_secs: 0,
             active_call_rtcp_counts_as_media: false,
@@ -4776,6 +4790,13 @@ impl Config {
     /// use the normal path. Use `0` to disable the watchdog.
     pub fn with_setup_teardown_timeout_secs(mut self, seconds: u64) -> Self {
         self.setup_teardown_timeout_secs = seconds;
+        self
+    }
+
+    /// Set how long a UAS waits for the ACK to its 2xx before sending BYE.
+    /// See [`Config::ack_timeout_secs`].
+    pub fn with_ack_timeout_secs(mut self, seconds: u64) -> Self {
+        self.ack_timeout_secs = seconds;
         self
     }
 
@@ -11440,6 +11461,19 @@ impl UnifiedCoordinator {
         .await;
     }
 
+    /// Arm the wait for the ACK to a 2xx this UAS just sent, for accept
+    /// paths that do not go through [`Self::accept_call`].
+    pub(crate) async fn schedule_accepted_call_timeout_exact(
+        &self,
+        handle: &SessionRegistryHandle,
+    ) {
+        self.schedule_setup_teardown_timeout_exact_if_current(
+            handle,
+            SetupTeardownWatchdogKind::AcceptedCall,
+        )
+        .await;
+    }
+
     pub(crate) async fn schedule_inbound_setup_timeout(&self, session_id: &SessionId) {
         self.schedule_setup_teardown_timeout_if_current(
             session_id,
@@ -11603,7 +11637,18 @@ impl UnifiedCoordinator {
                 return Duration::from_secs(seconds);
             }
         }
-        self.setup_teardown_timeout_duration()
+        let setup = self.setup_teardown_timeout_duration();
+        if matches!(
+            kind,
+            SetupTeardownWatchdogKind::AcceptedCall | SetupTeardownWatchdogKind::AcceptedCallWithSdp
+        ) && !setup.is_zero()
+            && self.config.ack_timeout_secs > 0
+        {
+            // RFC 3261 section 13.3.1.4: the 2xx is retransmitted for 64*T1;
+            // with no ACK by then the session is terminated.
+            return setup.min(Duration::from_secs(self.config.ack_timeout_secs));
+        }
+        setup
     }
 
     async fn schedule_setup_teardown_timeout_if_current(
@@ -11748,6 +11793,27 @@ impl UnifiedCoordinator {
         let media_adapter = Arc::clone(&self.media_adapter);
         let pending_exact_responses = Arc::clone(&self.pending_exact_responses);
         let publisher = self.app_event_publisher.clone();
+        if matches!(
+            deadline.kind,
+            SetupTeardownWatchdogKind::AcceptedCall | SetupTeardownWatchdogKind::AcceptedCallWithSdp
+        ) {
+            // RFC 3261 section 13.3.1.4: our 2xx made the dialog confirmed
+            // even though no ACK arrived, so the peer may believe the call
+            // is up. Tell it with BYE before the local leg is released. Best
+            // effort and bounded: local release below never depends on it.
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                dialog_adapter.send_ack_timeout_bye_exact(&deadline.handle),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, "BYE for an unacknowledged 2xx was not sent")
+                }
+                Err(_) => tracing::debug!("BYE for an unacknowledged 2xx timed out"),
+            }
+        }
         if let Err(err) = state_machine
             .process_event_exact(&deadline.handle, EventType::DialogTimeout)
             .await
