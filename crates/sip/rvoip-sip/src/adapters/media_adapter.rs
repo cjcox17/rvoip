@@ -3898,6 +3898,7 @@ impl MediaAdapter {
         // the box that owns the path.
         // Whether the offer carries ICE attributes at all: only an offer
         // without them stops a running agent. A mismatched offer is answered
+        let rtcp_cname = self.session_rtcp_cname(session).await;
         // without ICE but leaves a running agent (and its nominated pair)
         // alone, as it always did.
         let offer_has_ice =
@@ -3915,6 +3916,7 @@ impl MediaAdapter {
                 other => other,
             }
         } else {
+                            cname: &rtcp_cname,
             None
         };
         let srtp_diagnostics = srtp_diagnostics_enabled();
@@ -6321,6 +6323,7 @@ impl MediaAdapter {
                     "unapproved plain RTP override".into(),
                 ));
             }
+                &self.session_rtcp_cname(session).await,
         } else if session.leg_media.is_some()
             || (plain_rtp && self.dtls_provider != crate::DtlsProvider::Legacy)
         {
@@ -9850,6 +9853,36 @@ m=audio 40000 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n";
         assert!(!adapter.wants_separate_rtcp_port(None, false));
         let plain_offer = build_answer("peer", "127.0.0.1", 18_000);
         let dtls_offer = plain_offer.replace("RTP/AVP", "UDP/TLS/RTP/SAVP");
+    /// LOW-7: the CNAME announced for a call's video SSRCs is the one the
+    /// call's audio stream reports: random per call, fixed for the call.
+    #[tokio::test]
+    async fn low7_a_calls_sdp_cname_is_its_audio_rtcp_cname() {
+        let mut names = Vec::new();
+        for index in 0..2u16 {
+            let (adapter, controller, session_id) =
+                s8_leg(&format!("low7-{index}"), 41_000 + 200 * index).await;
+            let session = adapter
+                .store
+                .get_session(&session_id)
+                .await
+                .expect("session");
+            let name = adapter.session_rtcp_cname(&session).await;
+            let dialog = adapter.current_media(&session_id).expect("media").dialog_id;
+            assert_eq!(
+                Some(&name),
+                controller
+                    .media_diagnostics(&dialog)
+                    .await
+                    .map(|diagnostics| diagnostics.rtcp_cname)
+                    .as_ref()
+            );
+            assert_eq!(name, adapter.session_rtcp_cname(&session).await);
+            assert_eq!(name.len(), 16, "96 random bits, base64");
+            names.push(name);
+        }
+        assert_ne!(names[0], names[1], "one CNAME per call, not per build");
+    }
+
         assert!(!adapter.wants_separate_rtcp_port(Some(&dtls_offer), false));
         // A UAC plain-RTP offer reserves.
         assert!(adapter.wants_separate_rtcp_port(None, true));
