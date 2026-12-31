@@ -200,6 +200,24 @@ the same link). Nothing inside `dimpl` was changed.
 - Live test: an outbound call to a carrier that sends `Require: 100rel` on
   183; the PRACK must go through the edge and be answered 200.
 
+### H9 (signalling half): session timers: not reproduced
+
+- RFC 4028 is already implemented in the pinned rvoip: Session-Expires and
+  Min-SE negotiation, 422 with Min-SE, refresh by UPDATE or re-INVITE, and
+  BYE (`Reason: SIP;cause=408`) when the refresh fails or the peer, as
+  refresher, lets the session expire. It is off by default
+  (`Config::session_timer_secs = None`), and sudosip leaves it off
+  (`sudosip-sip/src/config.rs` default `session_timer_secs: None`), which is
+  why the audit saw no timer on the wire.
+- Evidence, existing tests, unchanged code, all pass:
+  `cargo test -p rvoip-sip --features test-hooks --test session_timer_failure_integration --test session_timer_integration --test session_timer_refresh_outcomes --test session_timer_rfc4028_uac --test session_timer_rfc4028_uas`
+  exit 0 (1 + 1 + 16 + 2 + 7 passed), and
+  `cargo test -p rvoip-sip --test session_422_retry` exit 0 (8 passed).
+  Named cases: `non_refresher_sends_408_bye_before_the_session_expires`,
+  `in_dialog_refresh_below_the_min_se_floor_gets_422`,
+  `supporting_caller_below_the_floor_gets_422_with_min_se_90`.
+- No rvoip change. The node has to turn it on: see "For builder D".
+
 ## For builder D
 
 ### S2: redirect event and switch
@@ -244,3 +262,13 @@ the same link). Nothing inside `dimpl` was changed.
   Nothing to set for the default. An un-ACKed answered call ends with
   `Event::CallFailed { status_code: 408, reason: "UAS accepted call did not receive ACK" }`
   after 32 s (was 120 s), and the peer is sent BYE.
+
+### H9: session timers are a node setting
+
+- `rvoip_sip::Config::session_timer_secs: Option<u32>` (default `None` = no
+  timer) and `session_timer_min_se: u32` (default 90). Setting
+  `session_timer_secs = Some(1800)` makes every call negotiate RFC 4028; a
+  dead peer is then ended with BYE cause 408 and the node sees
+  `Event::SessionRefreshFailed` / a normal call end. sudosip already carries
+  both fields in `sudosip-sip/src/config.rs` (`timers.session_timer_secs`);
+  only the default needs to change. Values below 90 are refused.
