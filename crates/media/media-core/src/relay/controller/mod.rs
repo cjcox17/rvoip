@@ -53,6 +53,12 @@ mod source_timeline;
 const RTP_REORDER_HOLD: Duration = Duration::from_millis(45);
 const RTP_REORDER_MAX_PACKETS: usize = 64;
 const RTP_MAX_CONCEALMENT_PACKETS: u16 = 8;
+/// How long a leg may send no RTP before a keepalive goes out (RFC 6263
+/// recommends 15 s).
+pub const DEFAULT_RTP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Payload type of the keepalive packet: a dynamic one this stack never
+/// offers.
+pub const RTP_KEEPALIVE_PAYLOAD_TYPE: u8 = 125;
 /// In-order packets behind the expected sequence number that show the
 /// sender restarted its numbering (RFC 3550 appendix A.1 uses two; the
 /// third is the first one delivered).
@@ -1612,6 +1618,9 @@ pub struct MediaSessionController {
     /// re-offer's new association run one after the other, so neither can
     /// steal the other's datagrams or record its result last.
     dtls_handshake_locks: Arc<DashMap<DialogId, Arc<tokio::sync::Mutex<()>>>>,
+    /// RFC 6263 keepalive interval in milliseconds; 0 turns it off
+    /// ([`Self::set_rtp_keepalive_interval`]).
+    rtp_keepalive_interval_ms: Arc<std::sync::atomic::AtomicU64>,
 
     /// Sprint 3.6 C1 follow-up — RFC 3389 comfort-noise gate state per
     /// dialog. Lazily populated on first audio frame for sessions
@@ -1765,6 +1774,9 @@ impl MediaSessionController {
             bridges: Arc::default(),
             dtls_status: Arc::new(DashMap::new()),
             dtls_handshake_locks: Arc::new(DashMap::new()),
+            rtp_keepalive_interval_ms: Arc::new(std::sync::atomic::AtomicU64::new(
+                DEFAULT_RTP_KEEPALIVE_INTERVAL.as_millis() as u64,
+            )),
             cn_gate_state: Arc::new(DashMap::with_capacity(capacity_hint)),
             comfort_noise_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             media_directions: Arc::new(DashMap::with_capacity(capacity_hint)),
@@ -2103,6 +2115,9 @@ impl MediaSessionController {
             bridges: Arc::default(),
             dtls_status: Arc::new(DashMap::new()),
             dtls_handshake_locks: Arc::new(DashMap::new()),
+            rtp_keepalive_interval_ms: Arc::new(std::sync::atomic::AtomicU64::new(
+                DEFAULT_RTP_KEEPALIVE_INTERVAL.as_millis() as u64,
+            )),
             cn_gate_state: Arc::new(DashMap::new()),
             comfort_noise_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             media_directions: Arc::new(DashMap::new()),
@@ -2337,6 +2352,7 @@ impl MediaSessionController {
             "media_core.media_session_info",
             std::mem::size_of::<MediaSessionInfo>(),
         );
+        self.spawn_rtp_keepalive(Arc::downgrade(&rtp_wrapper.session));
         self.sessions.insert(dialog_id.clone(), session_info);
         self.rtp_sessions.insert(dialog_id.clone(), rtp_wrapper);
         self.codec_runtimes.insert(dialog_id.clone(), codec_runtime);
@@ -3192,6 +3208,69 @@ impl MediaSessionController {
             );
         }
         Ok(())
+    }
+
+    /// Set how long a leg may send no RTP before a keepalive packet goes out
+    /// (RFC 6263); `None` turns keepalives off. Applies from each session's
+    /// next check. Default [`DEFAULT_RTP_KEEPALIVE_INTERVAL`].
+    pub fn set_rtp_keepalive_interval(&self, interval: Option<Duration>) {
+        self.rtp_keepalive_interval_ms.store(
+            interval.map_or(0, |interval| interval.as_millis().max(1) as u64),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// M8: keep the media path's NAT bindings and the peer's latch alive
+    /// while this side has nothing to send (it only listens, or the call is
+    /// held). RFC 6263 §4.6: an RTP packet with no payload on a payload type
+    /// that is not negotiated, which receivers discard. It is part of the
+    /// leg's one outgoing stream (its sequence numbers continue). Legs under
+    /// ICE are left alone: their connectivity checks keep the path open.
+    fn spawn_rtp_keepalive(&self, session: std::sync::Weak<tokio::sync::Mutex<RtpSession>>) {
+        let interval_ms = self.rtp_keepalive_interval_ms.clone();
+        tokio::spawn(async move {
+            let mut sent_at_last_check: Option<u64> = None;
+            loop {
+                let interval = interval_ms.load(std::sync::atomic::Ordering::Relaxed);
+                let wait = if interval == 0 {
+                    DEFAULT_RTP_KEEPALIVE_INTERVAL
+                } else {
+                    Duration::from_millis(interval)
+                };
+                tokio::time::sleep(wait).await;
+                let Some(session) = session.upgrade() else {
+                    return;
+                };
+                if interval == 0 {
+                    sent_at_last_check = None;
+                    continue;
+                }
+                let session = session.lock().await;
+                let sent = session.get_stats().packets_sent;
+                if sent_at_last_check != Some(sent) {
+                    sent_at_last_check = Some(sent);
+                    continue;
+                }
+                let transport = session.transport();
+                let under_ice = transport
+                    .as_any()
+                    .downcast_ref::<rtp_core::transport::UdpRtpTransport>()
+                    .is_some_and(|udp| udp.ice_selected_rtp_addr().is_some());
+                if !under_ice {
+                    // No destination yet, or no SRTP keys yet: nothing to
+                    // keep alive.
+                    let _ = session
+                        .send_packet_with_pt(
+                            session.current_timestamp(),
+                            bytes::Bytes::new(),
+                            false,
+                            RTP_KEEPALIVE_PAYLOAD_TYPE,
+                        )
+                        .await;
+                }
+                sent_at_last_check = Some(session.get_stats().packets_sent);
+            }
+        });
     }
 
     /// Spawn a task to handle RTP events and decode audio
