@@ -1097,6 +1097,26 @@ transitions:
       - type: "ArmSessionRefreshTimer"
     description: "UAS answers incoming re-INVITE (hold/resume/renegotiation)"
 
+  # RFC 3261 §14.2 — the ACK of a re-INVITE that carried no SDP holds the
+  # answer to the offer sent in its 200. NegotiateSDPAsUAC applies it only
+  # when such an answer is pending; any other ACK here is a no-op. No
+  # next_state: the call state and its timers are untouched.
+  - role: "Both"
+    state: "Active"
+    event:
+      type: "DialogACK"
+    actions:
+      - type: "NegotiateSDPAsUAC"
+    description: "Apply the SDP answer carried in the ACK of an offerless re-INVITE"
+
+  - role: "Both"
+    state: "OnHold"
+    event:
+      type: "DialogACK"
+    actions:
+      - type: "NegotiateSDPAsUAC"
+    description: "Apply the SDP answer carried in the ACK of an offerless re-INVITE while on hold"
+
   - role: "Both"
     state: "OnHold"
     event:

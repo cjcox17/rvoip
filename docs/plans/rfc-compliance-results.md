@@ -287,6 +287,32 @@ the same link). Nothing inside `dimpl` was changed.
   for builder D: do not install the dialog package handler, or reject the
   subscription in the application callback.
 
+### M10: SDP answer in the ACK ignored: fixed for re-INVITE; initial INVITE not reproduced
+
+- Initial INVITE without SDP: already handled (`handle_ack_received_session`
+  feeds the ACK body to `DialogACK`; a missing or bad answer ends the call
+  with BYE). Not reproduced, no change.
+- re-INVITE without SDP: failing test first,
+  `crates/sip/rvoip-sip/tests/ack_answer_m10.rs`
+  `m10_answer_in_the_ack_of_an_offerless_reinvite_is_applied`; on unchanged
+  code exit 101: `the SDP answer in the ACK of an offerless re-INVITE was ignored`.
+- Fix: answering a re-INVITE that has no SDP marks the session
+  (`SessionState::reinvite_ack_answer_pending`); the ACK's SDP is then
+  negotiated as the answer to the offer sent in the 200 (new `DialogACK` rows
+  for `Active` and `OnHold`, no state change) and the usual
+  `RemoteCallOnHold` / `RemoteCallResumed` events follow. A missing or
+  unusable answer leaves the call as it was and publishes the existing
+  renegotiation-failure event; it does not hang up.
+- Files: `rvoip-sip/src/session_store/state.rs`, `src/state_machine/actions.rs`,
+  `src/adapters/session_event_handler.rs`, `state_tables/default.yaml`, the test.
+- Commands after: `cargo test -p rvoip-sip --test ack_answer_m10 --test signaling_only_hold_resume --test state_machine_wiring_manifest --test state_table_validation_tests --test state_table_edge_cases`
+  exit 0 (1 + 1 + 13 + 12 + 11 passed).
+- Unverified: tested with signalling-only media. Whether a changed RTP
+  address in such an answer re-targets real media depends on
+  `negotiate_sdp_as_uac_lane_owned` in `media_adapter.rs` (builder B's file,
+  called, not changed). Live test: a hold or resume from a PBX that sends
+  re-INVITE without SDP.
+
 ## For builder D
 
 ### S2: redirect event and switch

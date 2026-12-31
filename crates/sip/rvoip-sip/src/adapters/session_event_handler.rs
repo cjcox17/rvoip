@@ -6638,6 +6638,40 @@ impl SessionCrossCrateEventHandler {
         }
 
         rvoip_sip_dialog::diagnostics::record_ack_event_delivered();
+        // RFC 3261 §14.2: the ACK of a re-INVITE that carried no SDP holds
+        // the answer to the offer we sent in its 200.
+        if let Ok(snapshot) = self.state_machine.store.get_session_snapshot_exact(handle) {
+            if snapshot.sdp_negotiated && snapshot.reinvite_ack_answer_pending {
+                let previous_remote_direction = Some(snapshot.remote_media_direction);
+                match self
+                    .state_machine
+                    .process_event_with_remote_sdp_exact(handle, EventType::DialogACK, sdp_answer)
+                    .await
+                {
+                    Ok(_) => {
+                        self.apply_inbound_reinvite_media_direction(
+                            handle,
+                            previous_remote_direction,
+                        )
+                        .await;
+                    }
+                    Err(error) => {
+                        // The call stays up on the session it already had.
+                        warn!(
+                            session_id = %session_id,
+                            error_class = %error,
+                            "ACK answer of an offerless re-INVITE was not applied"
+                        );
+                        self.publish_renegotiation_failure(
+                            handle,
+                            "ACK",
+                            "missing, invalid, or unacceptable ACK SDP answer",
+                        );
+                    }
+                }
+                return Ok(());
+            }
+        }
         let delayed_offer_answer = !self
             .state_machine
             .store
