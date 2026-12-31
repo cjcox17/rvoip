@@ -25,12 +25,65 @@
 //! its SDP `c=`, never sends from the signalled address and is learned as
 //! before.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long after the peer's address is signalled a stream from it may
 /// reclaim a latch learned from another source (see the module docs).
 pub const SIGNALLED_RECLAIM_WINDOW: Duration = Duration::from_secs(10);
+
+/// Which source may win the *initial* latch of a plain-RTP stream.
+///
+/// A packet that passed SRTP authentication is always eligible: the key
+/// exchange already bound it to the signalled peer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum InitialLatchPolicy {
+    /// Any source (the behaviour before the restriction existed). For
+    /// deployments whose peers send from addresses nobody can name.
+    AnySource,
+    /// Only the signalled peer's IP address (any port) or an IP address
+    /// supplied as edge-observed (`UdpRtpTransport::set_trusted_source_ips`).
+    /// One exception keeps NATed endpoints working when nobody supplied an
+    /// observed address: while the signalled address is not globally
+    /// routable (RFC 1918, CGNAT, loopback, link-local, unspecified) *and*
+    /// no observed address was supplied, any source may latch. Supplying an
+    /// observed address closes that exception for the leg.
+    #[default]
+    TrustedOrNatFallback,
+    /// Only the signalled or edge-observed IP address, with no exception.
+    TrustedOnly,
+}
+
+/// Whether `ip` can be the source of a packet that crossed the public
+/// internet. Private, shared (CGNAT), loopback, link-local, unspecified,
+/// multicast, broadcast and documentation-free unique-local addresses are
+/// not.
+pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (octets[0] == 100 && (octets[1] & 0xC0) == 64))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_globally_routable_ip(IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (first & 0xFE00) == 0xFC00
+                || (first & 0xFFC0) == 0xFE80)
+        }
+    }
+}
 
 /// Policy for learning and rebinding a symmetric-RTP destination.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,6 +102,8 @@ pub struct SymmetricRtpPolicy {
     pub rebind_window: Duration,
     /// Largest forward RTP sequence-number jump accepted during probation.
     pub max_sequence_jump: u16,
+    /// Which source may win the initial latch.
+    pub initial_latch: InitialLatchPolicy,
 }
 
 impl Default for SymmetricRtpPolicy {
@@ -60,6 +115,7 @@ impl Default for SymmetricRtpPolicy {
             max_rebindings: 2,
             rebind_window: Duration::from_secs(2),
             max_sequence_jump: 512,
+            initial_latch: InitialLatchPolicy::TrustedOrNatFallback,
         }
     }
 }
@@ -74,6 +130,7 @@ impl SymmetricRtpPolicy {
             max_rebindings: 0,
             rebind_window: Duration::from_secs(1),
             max_sequence_jump: 1,
+            initial_latch: InitialLatchPolicy::AnySource,
         }
     }
 
@@ -89,6 +146,12 @@ impl SymmetricRtpPolicy {
             return Err("symmetric RTP max_sequence_jump must be between 1 and 32767");
         }
         Ok(())
+    }
+
+    /// Choose which source may win the initial latch.
+    pub const fn with_initial_latch(mut self, initial_latch: InitialLatchPolicy) -> Self {
+        self.initial_latch = initial_latch;
+        self
     }
 
     /// Permit authenticated deployments to opt into bounded IP changes.
@@ -146,6 +209,10 @@ pub(crate) struct SymmetricRtpLearner {
     latched: Option<LatchedSource>,
     candidate: Option<RebindCandidate>,
     rebindings: u8,
+    /// IP addresses the signalling edge observed the peer at (its NAT's
+    /// public address). They may win the initial latch like the signalled
+    /// address.
+    trusted_ips: Arc<Vec<IpAddr>>,
 }
 
 impl SymmetricRtpLearner {
@@ -157,6 +224,42 @@ impl SymmetricRtpLearner {
             latched: None,
             candidate: None,
             rebindings: 0,
+            trusted_ips: Arc::new(Vec::new()),
+        }
+    }
+
+    /// Replace the edge-observed peer addresses.
+    pub(crate) fn set_trusted_ips(&mut self, trusted_ips: Arc<Vec<IpAddr>>) {
+        self.trusted_ips = trusted_ips;
+    }
+
+    /// Whether an unauthenticated packet from `source` may win the initial
+    /// latch (see [`InitialLatchPolicy`]).
+    pub(crate) fn initial_source_allowed(&self, source: SocketAddr) -> bool {
+        let strict = match self.policy.initial_latch {
+            InitialLatchPolicy::AnySource => return true,
+            InitialLatchPolicy::TrustedOrNatFallback => false,
+            InitialLatchPolicy::TrustedOnly => true,
+        };
+        let ip = source.ip().to_canonical();
+        if self
+            .trusted_ips
+            .iter()
+            .any(|trusted| trusted.to_canonical() == ip)
+        {
+            return true;
+        }
+        match self.signalled {
+            Some((signalled, _)) => {
+                let signalled_ip = signalled.ip().to_canonical();
+                signalled_ip == ip
+                    || (!strict
+                        && self.trusted_ips.is_empty()
+                        && !is_globally_routable_ip(signalled_ip))
+            }
+            // Nothing signalled yet: nothing to compare with. Signalling an
+            // address later starts a fresh latch.
+            None => !strict,
         }
     }
 
@@ -253,6 +356,8 @@ impl SymmetricRtpLearner {
         }
     }
 
+    /// [`Self::observe_packet`] for a packet that was not authenticated.
+    #[cfg(test)]
     pub(crate) fn observe(
         &mut self,
         source: SocketAddr,
@@ -260,11 +365,27 @@ impl SymmetricRtpLearner {
         sequence: u16,
         now: Instant,
     ) -> SymmetricRtpDecision {
+        self.observe_packet(source, ssrc, sequence, now, false)
+    }
+
+    /// Decide what one inbound RTP packet does to the latch. `authenticated`
+    /// is whether it passed SRTP authentication.
+    pub(crate) fn observe_packet(
+        &mut self,
+        source: SocketAddr,
+        ssrc: u32,
+        sequence: u16,
+        now: Instant,
+        authenticated: bool,
+    ) -> SymmetricRtpDecision {
         if !self.policy.enabled {
             return SymmetricRtpDecision::Accept;
         }
 
         let Some(mut latched) = self.latched else {
+            if !authenticated && !self.initial_source_allowed(source) {
+                return SymmetricRtpDecision::Reject;
+            }
             self.latched = Some(LatchedSource {
                 address: source,
                 ssrc,
@@ -375,6 +496,88 @@ mod tests {
         SocketAddr::from((ip, port))
     }
 
+    /// S3: with a signalled peer address known, the first packet from an
+    /// unrelated public address must not win the latch.
+    #[test]
+    fn s3_first_packet_from_an_unsignalled_address_does_not_latch() {
+        let now = Instant::now();
+        let mut learner = SymmetricRtpLearner::new(SymmetricRtpPolicy::default());
+        let signalled = addr([198, 51, 100, 7], 20_000);
+        learner.set_signalled(Some((signalled, now)));
+        assert_eq!(
+            learner.observe(addr([203, 0, 113, 66], 40_000), 9, 1, now),
+            SymmetricRtpDecision::Reject,
+            "a stranger's first packet latched the stream"
+        );
+        assert_eq!(learner.latched_address(), None);
+        // The signalled peer still gets in, from any port of its address.
+        assert_eq!(
+            learner.observe(addr([198, 51, 100, 7], 20_002), 7, 100, now),
+            SymmetricRtpDecision::LatchInitial
+        );
+    }
+
+    /// S3: a NATed phone signals a private address; the edge-observed
+    /// public address is what may latch, and nothing else.
+    #[test]
+    fn s3_edge_observed_address_latches_a_natted_peer() {
+        let now = Instant::now();
+        let mut learner = SymmetricRtpLearner::new(SymmetricRtpPolicy::default());
+        learner.set_signalled(Some((addr([192, 168, 1, 20], 16_384), now)));
+        learner.set_trusted_ips(Arc::new(vec![IpAddr::from([203, 0, 113, 9])]));
+        assert_eq!(
+            learner.observe(addr([203, 0, 113, 66], 40_000), 9, 1, now),
+            SymmetricRtpDecision::Reject
+        );
+        assert_eq!(
+            learner.observe(addr([203, 0, 113, 9], 51_000), 7, 100, now),
+            SymmetricRtpDecision::LatchInitial
+        );
+    }
+
+    /// S3: with no observed address supplied, a privately-addressed peer is
+    /// not locked out by default, and is under `TrustedOnly`.
+    #[test]
+    fn s3_nat_fallback_applies_only_without_an_observed_address() {
+        let now = Instant::now();
+        let private = addr([10, 0, 0, 5], 16_384);
+        let nat = addr([203, 0, 113, 9], 51_000);
+
+        let mut fallback = SymmetricRtpLearner::new(SymmetricRtpPolicy::default());
+        fallback.set_signalled(Some((private, now)));
+        assert_eq!(
+            fallback.observe(nat, 7, 100, now),
+            SymmetricRtpDecision::LatchInitial
+        );
+
+        let mut strict = SymmetricRtpLearner::new(
+            SymmetricRtpPolicy::default().with_initial_latch(InitialLatchPolicy::TrustedOnly),
+        );
+        strict.set_signalled(Some((private, now)));
+        assert_eq!(strict.observe(nat, 7, 100, now), SymmetricRtpDecision::Reject);
+
+        let mut legacy = SymmetricRtpLearner::new(
+            SymmetricRtpPolicy::default().with_initial_latch(InitialLatchPolicy::AnySource),
+        );
+        legacy.set_signalled(Some((addr([198, 51, 100, 7], 20_000), now)));
+        assert_eq!(
+            legacy.observe(nat, 7, 100, now),
+            SymmetricRtpDecision::LatchInitial
+        );
+    }
+
+    /// S3: an SRTP-authenticated packet is the peer wherever it comes from.
+    #[test]
+    fn s3_authenticated_packets_latch_from_any_address() {
+        let now = Instant::now();
+        let mut learner = SymmetricRtpLearner::new(SymmetricRtpPolicy::default());
+        learner.set_signalled(Some((addr([198, 51, 100, 7], 20_000), now)));
+        assert_eq!(
+            learner.observe_packet(addr([203, 0, 113, 66], 40_000), 9, 1, now, true),
+            SymmetricRtpDecision::LatchInitial
+        );
+    }
+
     #[test]
     fn rebind_requires_probation_and_preserves_same_ip_by_default() {
         let now = Instant::now();
@@ -451,8 +654,15 @@ mod tests {
 
     /// A learner whose peer signalled `203.0.113.5:44276` at `now`, latched
     /// onto a stale stream from `stale` that arrived first.
+    ///
+    /// The initial latch is left open to any source: these tests are about
+    /// reclaiming a latch once it is held, and a stale stream from another
+    /// IP address only gets that far under `AnySource` (the default refuses
+    /// it at the first packet, see the `s3_` tests).
     fn latched_to_stale(now: Instant, stale: SocketAddr) -> (SymmetricRtpLearner, SocketAddr) {
-        let mut learner = SymmetricRtpLearner::new(SymmetricRtpPolicy::default());
+        let mut learner = SymmetricRtpLearner::new(
+            SymmetricRtpPolicy::default().with_initial_latch(InitialLatchPolicy::AnySource),
+        );
         let signalled = addr(SIGNALLED, 44_276);
         learner.set_signalled(Some((signalled, now)));
         assert_eq!(
@@ -551,9 +761,18 @@ mod tests {
     #[test]
     fn a_relay_sending_from_another_address_than_c_latches_and_stays() {
         let now = Instant::now();
+        let relay = addr([198, 51, 100, 20], 30_000);
+        // By default such a relay must be named (S3)...
+        let mut unnamed = SymmetricRtpLearner::new(SymmetricRtpPolicy::default());
+        unnamed.set_signalled(Some((addr(SIGNALLED, 44_276), now)));
+        assert_eq!(
+            unnamed.observe(relay, 7, 100, now),
+            SymmetricRtpDecision::Reject
+        );
+        // ...as an observed address of the peer.
         let mut learner = SymmetricRtpLearner::new(SymmetricRtpPolicy::default());
         learner.set_signalled(Some((addr(SIGNALLED, 44_276), now)));
-        let relay = addr([198, 51, 100, 20], 30_000);
+        learner.set_trusted_ips(Arc::new(vec![relay.ip()]));
         assert_eq!(
             learner.observe(relay, 7, 100, now),
             SymmetricRtpDecision::LatchInitial

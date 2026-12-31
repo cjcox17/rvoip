@@ -479,6 +479,10 @@ pub struct UdpRtpTransport {
     /// packet from it outrank a learned source (see `symmetric.rs`).
     signalled_rtp_addr: Arc<ArcSwapOption<(SocketAddr, Instant)>>,
 
+    /// IP addresses the signalling edge observed the peer at
+    /// ([`Self::set_trusted_source_ips`]).
+    trusted_source_ips: Arc<arc_swap::ArcSwap<Vec<std::net::IpAddr>>>,
+
     /// The peer address ICE nominated, while the session's ICE agent is
     /// active ([`Self::set_ice_selected_rtp_addr`]). While it is set, an SDP
     /// commit ([`Self::set_remote_rtp_addr`]) only records the SDP address
@@ -760,6 +764,7 @@ impl UdpRtpTransport {
             symmetric_rtp_generation: Arc::new(AtomicU64::new(0)),
             remote_rtp_addr: Arc::new(ArcSwapOption::from(None)),
             signalled_rtp_addr: Arc::new(ArcSwapOption::from(None)),
+            trusted_source_ips: Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
             ice_selected_rtp_addr: ArcSwapOption::from(None),
             sdp_rtp_addr: ArcSwapOption::from(None),
             destination_writer: parking_lot::Mutex::new(()),
@@ -834,6 +839,7 @@ impl UdpRtpTransport {
         let symmetric_rtp_generation = self.symmetric_rtp_generation.clone();
         let remote_rtp_addr = self.remote_rtp_addr.clone();
         let signalled_rtp_addr = self.signalled_rtp_addr.clone();
+        let trusted_source_ips = self.trusted_source_ips.clone();
         let counters = self.receive_counters.clone();
         let remote_rtcp_addr = self.remote_rtcp_addr.clone();
         let rtcp_mux = self.rtcp_mux.clone();
@@ -1146,11 +1152,16 @@ impl UdpRtpTransport {
                                             }
                                             continue;
                                         }
-                                        let decision = symmetric_rtp.observe(
+                                        if symmetric_rtp.latched_address().is_none() {
+                                            symmetric_rtp
+                                                .set_trusted_ips(trusted_source_ips.load_full());
+                                        }
+                                        let decision = symmetric_rtp.observe_packet(
                                             addr,
                                             packet.header.ssrc,
                                             packet.header.sequence_number,
                                             Instant::now(),
+                                            authenticated,
                                         );
                                         if matches!(
                                             decision,
@@ -1554,8 +1565,31 @@ impl UdpRtpTransport {
         let _writer = self.destination_writer.lock();
         self.sdp_rtp_addr.store(Some(Arc::new(addr)));
         if self.ice_selected_rtp_addr.load().is_none() {
+            // An unchanged signalled address (a re-INVITE that did not move
+            // media) keeps the latch: reopening it would let the next
+            // sender, whoever it is, take the stream over.
+            if self.signalled_rtp_addr() == Some(addr)
+                && self.symmetric_rtp_latched.load(Ordering::Acquire)
+            {
+                return;
+            }
             self.retarget(addr);
         }
+    }
+
+    /// Name the IP addresses the signalling edge observed this peer at (the
+    /// public address of its NAT, as seen on its REGISTER or INVITE). With
+    /// the default [`InitialLatchPolicy`](super::symmetric::InitialLatchPolicy)
+    /// a plain-RTP stream latches only to the signalled address or one of
+    /// these; without them a privately-addressed peer falls back to
+    /// first-sender latching. Takes effect for the next initial latch.
+    pub fn set_trusted_source_ips(&self, ips: Vec<std::net::IpAddr>) {
+        self.trusted_source_ips.store(Arc::new(ips));
+    }
+
+    /// The addresses given to [`Self::set_trusted_source_ips`].
+    pub fn trusted_source_ips(&self) -> Vec<std::net::IpAddr> {
+        self.trusted_source_ips.load().as_ref().clone()
     }
 
     /// Point RTP (and anything sharing its socket, such as DTLS) at the
@@ -2603,6 +2637,50 @@ mod tests {
         let rendered = format!("{diagnostics:?}");
         assert!(!rendered.contains("127.0.0.1"));
         assert!(!rendered.contains("10203040"));
+    }
+
+    /// S3: signalling the same address again (a hold/resume re-INVITE whose
+    /// SDP did not move) must not reopen the latch for the next sender.
+    #[tokio::test]
+    async fn s3_resignalling_an_unchanged_address_keeps_the_latch() {
+        let config = RtpTransportConfig {
+            local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+            local_rtcp_addr: None,
+            symmetric_rtp: true,
+            rtcp_mux: true,
+            session_id: Some("s3-keep-latch".to_string()),
+            use_port_allocator: false,
+            buffer_config: Default::default(),
+        };
+        let transport = UdpRtpTransport::new(config).await.unwrap();
+        let destination = transport.local_rtp_addr().unwrap();
+        let signalled_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let signalled = signalled_socket.local_addr().unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let mut events = transport.subscribe();
+
+        transport.set_remote_rtp_addr(signalled).await;
+        let packet = RtpPacket::new(
+            RtpHeader::new(0, 1, 160, 0x0102_0304),
+            Bytes::from_static(b"audio"),
+        )
+        .serialize()
+        .unwrap();
+        peer.send_to(&packet, destination).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("first packet delivered")
+            .unwrap();
+        assert_eq!(transport.remote_rtp_addr().await, Some(peer_addr));
+
+        transport.set_remote_rtp_addr(signalled).await;
+        assert_eq!(
+            transport.remote_rtp_addr().await,
+            Some(peer_addr),
+            "an unchanged signalled address dropped the learned destination"
+        );
+        assert!(transport.symmetric_rtp_latched.load(Ordering::Acquire));
     }
 
     #[tokio::test]

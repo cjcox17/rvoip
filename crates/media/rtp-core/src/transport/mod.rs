@@ -159,7 +159,9 @@ pub use allocator::{
     PortAllocatorDiagnostics, DEFAULT_RTP_PORT_RANGE_END, DEFAULT_RTP_PORT_RANGE_START, MIN_PORT,
 };
 pub use security_transport::SecurityRtpTransport;
-pub use symmetric::{SymmetricRtpDiagnostics, SymmetricRtpPolicy};
+pub use symmetric::{
+    is_globally_routable_ip, InitialLatchPolicy, SymmetricRtpDiagnostics, SymmetricRtpPolicy,
+};
 pub use tcp::TcpRtpTransport;
 pub use udp::{
     set_diagnostics as set_udp_diagnostics, ExtraMediaPacket, SrtpContextRollback,

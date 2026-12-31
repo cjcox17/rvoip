@@ -1856,6 +1856,9 @@ impl MediaSessionController {
         // Not from the bottom of the range on every start: a restarted
         // process must not hand its first calls its predecessor's ports.
         config.randomize_start_cursor = true;
+        // And not the previous call's port plus one either: an attacker who
+        // learns one call's port must not know the next (S3).
+        config.randomize_each_allocation = true;
         config.prefer_port_reuse = false;
         config.allocation_retries = configured_port_range_len(base_port, max_port) as u32;
 
@@ -1946,6 +1949,7 @@ impl MediaSessionController {
         port_config.allocation_strategy = AllocationStrategy::Incremental;
         // See `with_port_range`: no fixed starting port across restarts.
         port_config.randomize_start_cursor = true;
+        port_config.randomize_each_allocation = true;
         port_config.prefer_port_reuse = false;
         port_config.allocation_retries = configured_port_range_len(base_port, max_port) as u32;
         let port_allocator = Some(Arc::new(PortAllocator::with_config(port_config)));

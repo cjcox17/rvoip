@@ -192,6 +192,31 @@ mod tests {
         assert_eq!(controller.allocated_port_count().await, 0, "ports leaked");
     }
 
+    /// S3: the local RTP port of the next call cannot be worked out from
+    /// the previous call's port.
+    #[tokio::test]
+    async fn s3_local_rtp_ports_are_not_handed_out_in_sequence() {
+        let controller = MediaSessionController::with_port_range(26_000, 26_399);
+        let mut ports = Vec::new();
+        for index in 0..24 {
+            let dialog = DialogId::new(format!("s3-random-port-{index}"));
+            controller
+                .start_media(dialog.clone(), loopback_config())
+                .await
+                .expect("start media");
+            let info = controller.get_session_info(&dialog).await.unwrap();
+            ports.push(info.rtp_port.expect("rtp port"));
+        }
+        let steps: std::collections::HashSet<i32> = ports
+            .windows(2)
+            .map(|pair| i32::from(pair[1]) - i32::from(pair[0]))
+            .collect();
+        assert!(
+            steps.len() > 4,
+            "local RTP ports advance by a fixed step: {ports:?}"
+        );
+    }
+
     #[tokio::test]
     async fn separate_rtcp_bind_failure_moves_to_the_next_pair_and_leaks_nothing() {
         let controller = MediaSessionController::with_port_range(24_200, 24_203);
@@ -294,6 +319,7 @@ mod tests {
             validate_ports: false,
             capacity_hint: 1,
             randomize_start_cursor: false,
+            randomize_each_allocation: false,
         }));
         let session_id = "cancelled-dialog".to_string();
         allocator

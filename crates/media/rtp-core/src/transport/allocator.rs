@@ -97,6 +97,12 @@ pub struct PortAllocatorConfig {
     /// not hand its first calls exactly the ports its predecessor's calls
     /// used, which their far ends may still be streaming to.
     pub randomize_start_cursor: bool,
+
+    /// Indexed pools only: start every allocation's scan at a fresh random
+    /// port of the range, so the port a call gets cannot be predicted from
+    /// the previous call's. The scan still covers the whole range, and
+    /// RTP-even/RTCP-odd pairing is kept.
+    pub randomize_each_allocation: bool,
 }
 
 impl Default for PortAllocatorConfig {
@@ -116,6 +122,7 @@ impl Default for PortAllocatorConfig {
             validate_ports: true,
             capacity_hint: 0,
             randomize_start_cursor: false,
+            randomize_each_allocation: false,
         }
     }
 }
@@ -291,6 +298,14 @@ impl PortAllocator {
     fn initial_cursor_for(config: &PortAllocatorConfig) -> u16 {
         let (start, end) = (config.port_range_start, config.port_range_end);
         if !config.randomize_start_cursor || end <= start {
+            return start;
+        }
+        use rand::Rng;
+        rand::thread_rng().gen_range(start..=end)
+    }
+
+    fn random_port_in(start: u16, end: u16) -> u16 {
+        if end <= start {
             return start;
         }
         use rand::Rng;
@@ -584,6 +599,9 @@ impl PortAllocator {
         } else {
             usize::from((end - first_even - 1) / 2) + 1
         };
+        if self.config.randomize_each_allocation {
+            pool.last_port = Self::random_port_in(start, end);
+        }
         let cursor = pool.last_port.clamp(first_even.min(end), end);
         // A cursor on 65535 cannot round up to an even port; it saturates
         // and the loop below wraps it to `first_even`.
@@ -950,6 +968,10 @@ impl PortAllocator {
         ip: IpAddr,
     ) -> Result<u16> {
         self.release_expired_indexed_quarantine(state);
+        if self.config.randomize_each_allocation {
+            state.last_port =
+                Self::random_port_in(self.config.port_range_start, self.config.port_range_end);
+        }
         let mut scan_cursor = state.last_port;
         let mut process_conflicts = 0usize;
         for _ in 0..state.available_ports.len() {
@@ -1589,6 +1611,7 @@ mod tests {
             validate_ports: false,
             capacity_hint: usize::from(port_range_end - port_range_start) + 1,
             randomize_start_cursor: false,
+            randomize_each_allocation: false,
         }
     }
 
@@ -1676,6 +1699,44 @@ mod tests {
                 first_ports.len() > 1,
                 "16 fresh allocators all started at the same offset: {first_ports:?}"
             );
+        });
+    }
+
+    /// S3: with `randomize_each_allocation` the next port is not the
+    /// previous one plus a constant, and the whole range is still usable.
+    #[test]
+    fn s3_each_allocation_starts_at_a_random_port_and_still_fills_the_range() {
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+            let (start, end) = (27_000u16, 27_199u16);
+            let mut config = indexed_test_config(start, end, PairingStrategy::Muxed, ip);
+            config.randomize_each_allocation = true;
+            let allocator = PortAllocator::with_config(config);
+            let mut ports = Vec::new();
+            for index in 0..100 {
+                let (rtp, rtcp) = allocator
+                    .allocate_rtp_rtcp_pair(&format!("s3-{index}"), Some(ip))
+                    .await
+                    .expect("every pair of the range is allocatable");
+                assert_eq!(rtp.port() % 2, 0);
+                assert_eq!(rtcp.port(), rtp.port() + 1);
+                ports.push(rtp.port());
+            }
+            let sequential = ports
+                .windows(2)
+                .filter(|pair| pair[1] == pair[0].wrapping_add(2))
+                .count();
+            assert!(
+                sequential < 50,
+                "{sequential} of 99 allocations followed the previous port"
+            );
+            let unique: HashSet<_> = ports.iter().copied().collect();
+            assert_eq!(unique.len(), 100, "no pair handed out twice");
+            assert!(allocator
+                .allocate_rtp_rtcp_pair("s3-overflow", Some(ip))
+                .await
+                .is_err());
         });
     }
 
@@ -1801,6 +1862,7 @@ mod tests {
                 validate_ports: true,
                 capacity_hint: 0,
                 randomize_start_cursor: false,
+                randomize_each_allocation: false,
             });
             let mut seen = HashSet::new();
             for index in 0..8 {
@@ -1846,6 +1908,7 @@ mod tests {
             validate_ports: false,
             capacity_hint: 0,
             randomize_start_cursor: false,
+            randomize_each_allocation: false,
         };
 
         let allocator = PortAllocator::with_config(config.clone());
@@ -1873,6 +1936,7 @@ mod tests {
                 validate_ports: false,
                 capacity_hint: 128,
                 randomize_start_cursor: false,
+                randomize_each_allocation: false,
             };
             let allocator = PortAllocator::with_config(config);
             let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
@@ -1913,6 +1977,7 @@ mod tests {
                 validate_ports: false,
                 capacity_hint: 61,
                 randomize_start_cursor: false,
+                randomize_each_allocation: false,
             };
             let allocator = PortAllocator::with_config(config);
             let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
@@ -1959,6 +2024,7 @@ mod tests {
                 validate_ports: false,
                 capacity_hint: 3,
                 randomize_start_cursor: false,
+                randomize_each_allocation: false,
             };
             let allocator = PortAllocator::with_config(config);
             let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
@@ -1996,6 +2062,7 @@ mod tests {
                 validate_ports: false,
                 capacity_hint: 2,
                 randomize_start_cursor: false,
+                randomize_each_allocation: false,
             });
             let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 
@@ -2052,6 +2119,7 @@ mod tests {
                 validate_ports: false,
                 capacity_hint: 2,
                 randomize_start_cursor: false,
+                randomize_each_allocation: false,
             };
             let first_allocator = PortAllocator::with_config(config.clone());
             let second_allocator = PortAllocator::with_config(config.clone());
@@ -2335,6 +2403,7 @@ mod tests {
                 validate_ports: false,
                 capacity_hint: ACTIVE_PER_ALLOCATOR,
                 randomize_start_cursor: false,
+                randomize_each_allocation: false,
             };
             let first_allocator = Arc::new(PortAllocator::with_config(config.clone()));
             let second_allocator = Arc::new(PortAllocator::with_config(config));
@@ -2447,6 +2516,7 @@ mod tests {
                 validate_ports: false,
                 capacity_hint: 2,
                 randomize_start_cursor: false,
+                randomize_each_allocation: false,
             };
             let rejected_allocator = PortAllocator::with_config(config.clone());
             let retry_allocator = PortAllocator::with_config(config.clone());
@@ -2508,6 +2578,7 @@ mod tests {
                 validate_ports: true,
                 capacity_hint: 1,
                 randomize_start_cursor: false,
+                randomize_each_allocation: false,
             });
 
             let error = allocator
