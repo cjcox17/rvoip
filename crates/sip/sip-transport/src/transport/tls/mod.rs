@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::{Buf, Bytes, BytesMut};
-use rvoip_sip_core::framing::{inspect_sip_frame_with_policy, SipFrameStatus, SipFramingPolicy};
+use rvoip_sip_core::framing::{
+    inspect_sip_frame_with_policy, recover_stream_frame_after_syntax_error, SipFrameStatus,
+    SipFramingPolicy,
+};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -970,6 +973,7 @@ impl TlsTransport {
         let mut tmp = vec![0u8; 8192];
         let tx_for_pong = tx.clone();
         let established_at = tokio::time::Instant::now();
+        let mut consecutive_rejected = 0u32;
         'connection: loop {
             let deadline = lifecycle.next_deadline(*activity_rx.borrow(), established_at);
             let read = tokio::select! {
@@ -1030,7 +1034,29 @@ impl TlsTransport {
                             None => {}
                         }
                         match try_parse_one(&mut buffer) {
-                            Ok(Some((message, raw_bytes))) => {
+                            Ok(Some(TlsInboundFrame::Rejected(raw_bytes))) => {
+                                consecutive_rejected += 1;
+                                if consecutive_rejected
+                                    > crate::transport::stream_reject::MAX_CONSECUTIVE_REJECTED_MESSAGES
+                                {
+                                    warn!(
+                                        source = %remote_addr,
+                                        "TLS peer sent only malformed SIP messages; closing flow"
+                                    );
+                                    break 'connection;
+                                }
+                                if let Some(response) =
+                                    crate::transport::stream_reject::bad_request_for_unparsed(
+                                        &raw_bytes,
+                                    )
+                                {
+                                    // Best effort: a full writer queue drops
+                                    // the 400, never the connection.
+                                    let _ = tx_for_pong.try_send(response);
+                                }
+                            }
+                            Ok(Some(TlsInboundFrame::Message(message, raw_bytes))) => {
+                                consecutive_rejected = 0;
                                 if event_tx
                                     .try_send(TransportEvent::MessageReceived {
                                         message,
@@ -2664,7 +2690,7 @@ pub(crate) fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
 /// over-limit framing. Mirrors
 /// `transport::tcp::connection::TcpConnection::try_parse_message` so TLS
 /// framing matches TCP's behaviour exactly.
-fn try_parse_one(buffer: &mut BytesMut) -> Result<Option<(rvoip_sip_core::Message, bytes::Bytes)>> {
+fn try_parse_one(buffer: &mut BytesMut) -> Result<Option<TlsInboundFrame>> {
     if buffer.is_empty() {
         return Ok(None);
     }
@@ -2673,11 +2699,28 @@ fn try_parse_one(buffer: &mut BytesMut) -> Result<Option<(rvoip_sip_core::Messag
         Ok(SipFrameStatus::Incomplete { .. }) => return Ok(None),
         Ok(SipFrameStatus::Complete(frame)) => frame,
         Err(error) => {
-            warn!(
-                error_class = error.class(),
-                "Rejecting malformed SIP TLS frame"
-            );
-            return Err(Error::ParseError(error.to_string()));
+            match recover_stream_frame_after_syntax_error(buffer, error) {
+                // A bad header line, but exactly one sound Content-Length:
+                // the message end is known. Consume this one message and
+                // report it as rejected; the stream stays in sync.
+                Some(SipFrameStatus::Complete(frame)) => {
+                    warn!(
+                        error_class = error.class(),
+                        "Rejecting malformed SIP TLS message"
+                    );
+                    let raw_bytes = bytes::Bytes::copy_from_slice(&buffer[..frame.total_bytes]);
+                    buffer.advance(frame.total_bytes);
+                    return Ok(Some(TlsInboundFrame::Rejected(raw_bytes)));
+                }
+                Some(SipFrameStatus::Incomplete { .. }) => return Ok(None),
+                None => {
+                    warn!(
+                        error_class = error.class(),
+                        "Rejecting malformed SIP TLS frame"
+                    );
+                    return Err(Error::ParseError(error.to_string()));
+                }
+            }
         }
     };
 
@@ -2688,18 +2731,30 @@ fn try_parse_one(buffer: &mut BytesMut) -> Result<Option<(rvoip_sip_core::Messag
     match rvoip_sip_core::parse_message(&raw_bytes) {
         Ok(message) => {
             buffer.advance(frame.total_bytes);
-            Ok(Some((message, raw_bytes)))
+            Ok(Some(TlsInboundFrame::Message(message, raw_bytes)))
         }
         Err(_) => {
+            // The frame is intact, so the end of this message is known and
+            // the stream is still in sync: consume exactly this message and
+            // let the caller answer 400 instead of closing the connection.
             warn!(
                 error_class = "sip-syntax",
                 "Rejecting malformed SIP TLS message"
             );
-            Err(Error::ParseError(
-                "SIP parser rejected framed TLS message".to_string(),
-            ))
+            buffer.advance(frame.total_bytes);
+            Ok(Some(TlsInboundFrame::Rejected(raw_bytes)))
         }
     }
+}
+
+/// One complete frame taken off a TLS stream.
+#[derive(Debug)]
+enum TlsInboundFrame {
+    /// A parsed SIP message and its exact wire bytes.
+    Message(rvoip_sip_core::Message, bytes::Bytes),
+    /// A message whose framing was intact but which the SIP parser
+    /// rejected. Its bytes are already consumed.
+    Rejected(bytes::Bytes),
 }
 
 #[cfg(test)]
@@ -2720,9 +2775,10 @@ mod inbound_framing_tests {
         for header in [b"l: 4".as_slice(), b"Content-Length \t : 4".as_slice()] {
             let message = minimal_request(header, b"body");
             let mut buffer = BytesMut::from(message.as_slice());
-            let (parsed, raw) = try_parse_one(&mut buffer)
-                .unwrap()
-                .expect("Content-Length frame");
+            let Some(TlsInboundFrame::Message(parsed, raw)) = try_parse_one(&mut buffer).unwrap()
+            else {
+                panic!("Content-Length frame");
+            };
             assert!(buffer.is_empty());
             assert_eq!(raw.as_ref(), message);
             let rvoip_sip_core::Message::Request(request) = parsed else {
@@ -2772,6 +2828,40 @@ mod inbound_framing_tests {
             );
             assert_eq!(buffer.as_ref(), original);
         }
+    }
+
+    /// S6: a message whose end is known (framing intact) but which the SIP
+    /// parser rejects must not be a connection-fatal error, and the next
+    /// message on the stream must still parse.
+    #[test]
+    fn s6_tls_framed_but_unparseable_message_does_not_poison_the_stream() {
+        use crate::transport::stream_reject::fixtures::{BAD_REQUEST, VALID_REQUEST};
+        let mut bytes = BAD_REQUEST.to_vec();
+        bytes.extend_from_slice(VALID_REQUEST);
+        let mut buffer = BytesMut::from(bytes.as_slice());
+
+        let first = try_parse_one(&mut buffer);
+        assert!(
+            first.is_ok(),
+            "a framed but unparseable message must not close the connection: {first:?}"
+        );
+        let Ok(Some(TlsInboundFrame::Rejected(rejected))) = first else {
+            panic!("the bad message is reported as rejected");
+        };
+        assert_eq!(rejected.as_ref(), BAD_REQUEST);
+        let reply = crate::transport::stream_reject::bad_request_for_unparsed(&rejected)
+            .expect("400 for the rejected request");
+        assert!(reply.starts_with(b"SIP/2.0 400 "));
+        assert_eq!(
+            buffer.as_ref(),
+            VALID_REQUEST,
+            "exactly the bad message is consumed"
+        );
+        assert!(matches!(
+            try_parse_one(&mut buffer),
+            Ok(Some(TlsInboundFrame::Message(..)))
+        ));
+        assert!(buffer.is_empty());
     }
 
     #[test]

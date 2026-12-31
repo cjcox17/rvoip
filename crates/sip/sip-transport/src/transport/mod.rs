@@ -13,6 +13,7 @@ use rvoip_sip_core::{
 };
 
 mod runtime;
+pub(crate) mod stream_reject;
 pub mod tcp;
 pub mod tls;
 pub mod udp;
