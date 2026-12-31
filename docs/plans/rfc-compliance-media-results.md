@@ -16,7 +16,7 @@ outside the repository for the build and removed at the end.
 
 | ID | Status | Commit |
 |---|---|---|
-| S3 | fixed | 7ec3f1a0, 79246ef8, 1d80332a |
+| S3 | fixed for a peer that signals a public address; **open for NATed phones** (a privately addressed peer with no edge-observed address still latches to the first sender; the edge passes no observed address) | 7ec3f1a0, 79246ef8, 1d80332a |
 | S4 | fixed | c1cdeb16 |
 | S7 | fixed | 79246ef8, 1d80332a |
 | S8 | fixed (needs the node to flag public legs) | 1d80332a |
@@ -69,7 +69,16 @@ outside the repository for the build and removed at the end.
   Supplying the phone's observed IP closes that gap. SRTP-authenticated
   packets latch from any address.
 - Carriers whose media relay sends from another IP than its `c=` line are now
-  refused unless that IP is supplied as observed. Live test with FlowRoute.
+  refused unless that IP is supplied as observed, or the application opens
+  the leg to any source (`LegPeerPolicy::latch_any_source`, added after the
+  verifier's review; the node's `SUDOSIP_CARRIER_MEDIA_ANY_SOURCE`). Live
+  test with FlowRoute.
+- What is and is not fixed: a leg whose SDP names a public address takes its
+  first plain-RTP packet only from that address, so S3 is closed there. A
+  NATed phone names a private address; the node has no observed address to
+  give (the edge does not pass one), so the NAT fallback applies and the
+  first sender still wins. S3 stays open for those legs until the edge
+  passes the observed address.
 - Files: `rtp-core/src/transport/{symmetric,udp,allocator,mod}.rs`,
   `media-core/src/relay/controller/{mod,rtp_management,tests}.rs`,
   `rvoip-sip/src/adapters/media_adapter.rs`.
@@ -233,10 +242,17 @@ latch policy, S4, S7 and the M-level fixes.
 pub struct LegPeerPolicy {
     pub public_leg: bool,             // default false
     pub observed_peer_ips: Vec<IpAddr>, // default empty
+    pub latch_any_source: bool,       // default false (added after review)
 }
 pub fn set_leg_peer_policy(session_id: &SessionId, policy: LegPeerPolicy);
 pub fn leg_peer_policy(session_id: &SessionId) -> Option<LegPeerPolicy>;
-pub fn clear_leg_peer_policy(session_id: &SessionId); // also done at session cleanup
+pub fn clear_leg_peer_policy(session_id: &SessionId);
+// The entry is also dropped when its session is removed from the session
+// store (`SessionStore::remove_quiesced_session_exact`, the one place every
+// session lifetime ends; test `removing_a_session_forgets_its_leg_peer_policy`).
+// Before the verifier's review nothing outside tests cleared it.
+// An inbound leg can be given its policy by the stack itself, before the
+// session exists: `Config::inbound_leg_peer_policy`.
 ```
 
 Set it before the leg's SDP is negotiated: before accepting an inbound call,
