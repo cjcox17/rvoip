@@ -799,24 +799,55 @@ async fn forward_rtp(
                         "bridge forward {}->{} dropped PT {} the destination did not negotiate",
                         src, dst, header.payload_type
                     );
+                    skip_relayed_sequence(
+                        &dst_send_handle,
+                        &dst_session,
+                        origin.with_stream(header.ssrc),
+                        header.sequence_number,
+                    )
+                    .await;
                     continue;
                 };
                 let payload = packet.payload.clone();
                 let source = origin.with_stream(header.ssrc);
                 let (ts, marker) = (header.timestamp, header.marker);
+                let sequence = header.sequence_number;
                 let send_result = if let Some(handle) = &dst_send_handle {
                     handle
-                        .send_packet_from(source, ts, payload, marker, pt)
+                        .send_relayed_packet_from(source, sequence, ts, payload, marker, pt)
                         .await
                 } else {
                     let dst_guard = dst_session.lock().await;
                     dst_guard
-                        .send_packet_from(source, ts, payload, marker, pt)
+                        .send_relayed_packet_from(source, sequence, ts, payload, marker, pt)
                         .await
                 };
                 if let Err(e) = send_result {
                     warn!("bridge forward {}->{} send_packet failed: {}", src, dst, e);
                 }
+            }
+            // A telephone-event packet used a sequence number of the source
+            // stream and is not relayed: the application sends the digit on
+            // the destination leg as that leg's own packets.
+            Ok(
+                RtpSessionEvent::DtmfReceived {
+                    ssrc,
+                    sequence_number,
+                    ..
+                }
+                | RtpSessionEvent::DtmfRetransmit {
+                    ssrc,
+                    sequence_number,
+                    ..
+                },
+            ) => {
+                skip_relayed_sequence(
+                    &dst_send_handle,
+                    &dst_session,
+                    origin.with_stream(ssrc),
+                    sequence_number,
+                )
+                .await;
             }
             Ok(_) => {
                 // Non-data events (BYE, NewStreamDetected, RTCP SR/RR, Error)
@@ -832,6 +863,23 @@ async fn forward_rtp(
         }
     }
     debug!("🔗 bridge forwarder exited: {} -> {}", src, dst);
+}
+
+/// Tell the destination session a packet of the relayed stream is not
+/// relayed, so the numbers after it close up.
+async fn skip_relayed_sequence(
+    handle: &Option<rvoip_rtp_core::RtpSendHandle>,
+    session: &Arc<Mutex<RtpSession>>,
+    source: TimelineSource,
+    sequence_number: u16,
+) {
+    match handle {
+        Some(handle) => handle.skip_relayed_sequence(source, sequence_number),
+        None => session
+            .lock()
+            .await
+            .skip_relayed_sequence(source, sequence_number),
+    }
 }
 
 /// The payload type a relayed packet is sent with on the destination leg, or

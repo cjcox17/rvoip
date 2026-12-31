@@ -4,6 +4,7 @@
 //! configuration, packet sending/receiving, and jitter buffer management.
 
 mod admission;
+mod relay_sequence;
 mod scheduling;
 mod stream;
 mod timeline;
@@ -32,7 +33,7 @@ use crate::packet::{RtpHeader, RtpPacket};
 use crate::transport::{
     RtpTransport, RtpTransportBufferConfig, RtpTransportConfig, SymmetricRtpPolicy, UdpRtpTransport,
 };
-use crate::{Result, RtpSsrc, RtpTimestamp};
+use crate::{Result, RtpSequenceNumber, RtpSsrc, RtpTimestamp};
 
 #[cfg(feature = "memory-diagnostics")]
 fn spawn_memory_tracked<F>(kind: &'static str, future: F) -> JoinHandle<F::Output>
@@ -590,6 +591,8 @@ struct RtpPacketSender {
     send_clock: parking_lot::Mutex<Option<SendClockAnchor>>,
     /// The one timeline every producer on this SSRC is rebased onto.
     timeline: parking_lot::Mutex<OutgoingTimeline>,
+    /// Keeps a relayed source's sequence gaps and order on this SSRC.
+    relay_sequence: parking_lot::Mutex<relay_sequence::RelaySequence>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -638,6 +641,7 @@ impl RtpPacketSender {
             clock_rate,
             send_clock: parking_lot::Mutex::new(None),
             timeline: parking_lot::Mutex::new(OutgoingTimeline::default()),
+            relay_sequence: parking_lot::Mutex::new(relay_sequence::RelaySequence::default()),
         }
     }
 
@@ -688,6 +692,30 @@ impl RtpPacketSender {
         marker: bool,
         payload_type: u8,
     ) -> Result<()> {
+        self.send_payload_sequenced(source, None, timestamp, payload, marker, payload_type)
+            .await
+    }
+
+    /// A packet of `source` with this sequence number arrived and is not
+    /// relayed (see [`RtpSendHandle::skip_relayed_sequence`]).
+    fn skip_relayed_sequence(&self, source: TimelineSource, source_sequence: RtpSequenceNumber) {
+        self.relay_sequence.lock().skip(source, source_sequence);
+    }
+
+    /// Send one payload stamped by `source`. With `source_sequence`, the
+    /// number the packet arrived with, the packet keeps its place among the
+    /// source's packets: a gap or reordering in the source shows in what is
+    /// sent (see [`relay_sequence`]). Without it the packet takes the next
+    /// number.
+    async fn send_payload_sequenced(
+        &self,
+        source: TimelineSource,
+        source_sequence: Option<RtpSequenceNumber>,
+        timestamp: RtpTimestamp,
+        payload: Bytes,
+        marker: bool,
+        payload_type: u8,
+    ) -> Result<()> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::SessionError("RTP session is closed".to_string()));
         }
@@ -733,7 +761,19 @@ impl RtpPacketSender {
             Instant::now(),
         );
         let timestamp = mapped.timestamp;
-        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let sequence = match source_sequence {
+            None => self.sequence.fetch_add(1, Ordering::Relaxed),
+            Some(source_sequence) => {
+                let (sequence, next) = self.relay_sequence.lock().assign(
+                    self.sequence.load(Ordering::Relaxed),
+                    source,
+                    source_sequence,
+                    mapped.reanchored,
+                );
+                self.sequence.store(next, Ordering::Relaxed);
+                sequence
+            }
+        };
         let mut header = RtpHeader::new(payload_type, sequence, timestamp, self.ssrc);
         header.marker = marker || mapped.marker;
         let packet = RtpPacket::new(header, payload);
@@ -982,6 +1022,52 @@ impl RtpSendHandle {
         self.packet_sender
             .send_payload_from(source, timestamp, payload, marker, payload_type)
             .await
+    }
+
+    /// Relay a packet of another stream onto this session, keeping its
+    /// place in that stream.
+    ///
+    /// Like [`Self::send_packet_from`], and in addition the packet's
+    /// sequence number keeps its distance from the source's other packets:
+    /// a packet the source stream lost is missing from what this session
+    /// sends as well, and a reordered packet leaves reordered. The far
+    /// end's jitter buffer, loss concealment and RTCP loss figures then see
+    /// what really happened (RFC 3550 §7.1 has a translator keep them). The
+    /// numbers continue with the session's next one when the source
+    /// changes, restarts, or jumps further than loss explains.
+    pub async fn send_relayed_packet_from(
+        &self,
+        source: TimelineSource,
+        source_sequence: RtpSequenceNumber,
+        timestamp: RtpTimestamp,
+        payload: Bytes,
+        marker: bool,
+        payload_type: u8,
+    ) -> Result<()> {
+        self.packet_sender
+            .send_payload_sequenced(
+                source,
+                Some(source_sequence),
+                timestamp,
+                payload,
+                marker,
+                payload_type,
+            )
+            .await
+    }
+
+    /// Tell the relay that a packet of `source` with this sequence number
+    /// arrived and is deliberately not relayed (a telephone-event the
+    /// application re-sends as its own, a payload type the destination did
+    /// not negotiate). The relayed numbers close up over it, so it does not
+    /// show as loss at the far end.
+    pub fn skip_relayed_sequence(
+        &self,
+        source: TimelineSource,
+        source_sequence: RtpSequenceNumber,
+    ) {
+        self.packet_sender
+            .skip_relayed_sequence(source, source_sequence);
     }
 
     /// The RTP timestamp a producer starting now would be sent with: just
@@ -2037,6 +2123,40 @@ impl RtpSession {
         self.packet_sender
             .send_payload_from(source, timestamp, payload, marker, payload_type)
             .await
+    }
+
+    /// Relay a packet of another stream, keeping its place in that stream;
+    /// see [`RtpSendHandle::send_relayed_packet_from`].
+    pub async fn send_relayed_packet_from(
+        &self,
+        source: TimelineSource,
+        source_sequence: RtpSequenceNumber,
+        timestamp: RtpTimestamp,
+        payload: Bytes,
+        marker: bool,
+        payload_type: u8,
+    ) -> Result<()> {
+        self.packet_sender
+            .send_payload_sequenced(
+                source,
+                Some(source_sequence),
+                timestamp,
+                payload,
+                marker,
+                payload_type,
+            )
+            .await
+    }
+
+    /// A packet of a relayed stream is not relayed; see
+    /// [`RtpSendHandle::skip_relayed_sequence`].
+    pub fn skip_relayed_sequence(
+        &self,
+        source: TimelineSource,
+        source_sequence: RtpSequenceNumber,
+    ) {
+        self.packet_sender
+            .skip_relayed_sequence(source, source_sequence);
     }
 
     /// The RTP timestamp a producer starting now would be sent with; see

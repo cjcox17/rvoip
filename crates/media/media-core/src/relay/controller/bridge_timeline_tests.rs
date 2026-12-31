@@ -157,17 +157,32 @@ fn at_or_after(a: u32, b: u32) -> bool {
 /// an event's later packets are exempt, but its start may not be before
 /// anything sent earlier, and audio after it may not be before its start.
 fn assert_one_timeline(packets: &[RtpPacket]) {
+    assert_one_timeline_with_loss(packets, 0);
+}
+
+/// [`assert_one_timeline`] for a stream that relays a party who lost
+/// `lost` single packets on the way in: each shows as one missing sequence
+/// number, exactly where the timestamps step over a frame, and nowhere else.
+fn assert_one_timeline_with_loss(packets: &[RtpPacket], lost: usize) {
     assert!(!packets.is_empty());
     let mut newest: Option<u32> = None;
     let mut events_started: Vec<u32> = Vec::new();
+    let mut gaps = 0;
     for (index, packet) in packets.iter().enumerate() {
         let header = &packet.header;
         if let Some(before) = index.checked_sub(1).map(|i| &packets[i].header) {
-            assert_eq!(
-                header.sequence_number,
-                before.sequence_number.wrapping_add(1),
-                "sequence gap"
-            );
+            let step = header.sequence_number.wrapping_sub(before.sequence_number);
+            if step == 2 && gaps < lost {
+                gaps += 1;
+                assert_eq!(
+                    header.timestamp.wrapping_sub(before.timestamp),
+                    2 * FRAME,
+                    "a sequence gap that is not the lost frame: {:?}",
+                    summary(packets)
+                );
+            } else {
+                assert_eq!(step, 1, "sequence gap: {:?}", summary(packets));
+            }
             assert_eq!(header.ssrc, before.ssrc, "one outgoing SSRC");
         }
         let repeat =
@@ -191,6 +206,7 @@ fn assert_one_timeline(packets: &[RtpPacket]) {
         }
         newest = Some(header.timestamp);
     }
+    assert_eq!(gaps, lost, "lost packets must show as sequence gaps");
 }
 
 fn summary(packets: &[RtpPacket]) -> Vec<(u8, u32, bool, u8)> {
@@ -267,7 +283,9 @@ async fn app_audio_then_relayed_audio_then_app_audio_stay_on_one_timeline() {
     app_audio(&controller, &observed, 1_000_000 + 8 * FRAME, 8).await;
 
     let packets = finish(observer).await;
-    assert_one_timeline(&packets);
+    // The frame the far party lost is missing here too (item 5): one
+    // sequence number is skipped, where the timestamps step over it.
+    assert_one_timeline_with_loss(&packets, 1);
     let runs = runs(&packets);
     let shape: Vec<u8> = runs.iter().map(|(who, _)| *who).collect();
     assert_eq!(shape, vec![0, FAR_A, 0], "{:?}", summary(&packets));
@@ -488,4 +506,105 @@ async fn audio_stamped_from_next_rtp_timestamp_is_sent_as_stamped() {
     // The 100 ms pause after the bridge is in the timeline.
     let gap = next.wrapping_sub(runs[0].1.last().unwrap().header.timestamp);
     assert!(gap >= 800, "gap {gap}");
+}
+
+/// Item 5: a relay does not renumber. What the source leg lost is missing
+/// on the destination leg, what arrived out of order leaves out of order,
+/// and telephone-event packets the relay consumed leave no hole.
+#[tokio::test]
+async fn relayed_audio_keeps_the_sources_sequence_gaps_and_order() {
+    let controller = MediaSessionController::new();
+    let observed = leg(&controller, "sequence-observed", "PCMU").await;
+    let far = leg(&controller, "sequence-far", "PCMU").await;
+    let observer = observe(&observed, &[PCMU, TELEPHONE_EVENT]);
+    let bridge = controller
+        .bridge_sessions(far.id.clone(), observed.id.clone())
+        .await
+        .unwrap();
+
+    // Source sequence numbers as they arrive, across the 16-bit wrap:
+    // 65533 is lost, 2 and 3 arrive swapped, 5..=7 are one telephone-event
+    // (three packets), then audio goes on.
+    let first = 65_530u16;
+    let arrivals: [(u16, bool); 13] = [
+        (0, false),
+        (1, false),
+        (2, false),
+        // 3 lost
+        (4, false),
+        (5, false),
+        (6, false),
+        (8, false),
+        (7, false),
+        (9, false),
+        (10, true),
+        (11, true),
+        (12, true),
+        (13, false),
+    ];
+    let mut event_start = 0;
+    for (offset, event) in arrivals {
+        let sequence = first.wrapping_add(offset);
+        let timestamp = 3_000_000_000u32.wrapping_add(u32::from(offset) * FRAME);
+        let packet = if event {
+            if event_start == 0 {
+                event_start = timestamp;
+            }
+            // Digit 5, end bit set, 800 ticks: three copies of the end.
+            RtpPacket::new_with_payload(
+                TELEPHONE_EVENT,
+                sequence,
+                event_start,
+                0x5E90_0005,
+                Bytes::from_static(&[5, 0x8A, 0x03, 0x20]),
+            )
+        } else {
+            RtpPacket::new_with_payload(
+                PCMU,
+                sequence,
+                timestamp,
+                0x5E90_0005,
+                Bytes::from(vec![offset as u8; FRAME as usize]),
+            )
+        };
+        far.peer
+            .send_to(&packet.serialize().unwrap(), ("127.0.0.1", far.port))
+            .await
+            .unwrap();
+        tokio::time::sleep(PACE).await;
+    }
+    let packets = finish(observer).await;
+    drop(bridge);
+
+    assert!(
+        packets.iter().all(|p| p.header.payload_type == PCMU),
+        "telephone-events are not relayed as packets: {:?}",
+        summary(&packets)
+    );
+    // Which source packet each relayed packet is, by its payload fill, and
+    // the sequence number it left with relative to the first.
+    let base = packets[0].header.sequence_number;
+    let sent: Vec<(u8, u16)> = packets
+        .iter()
+        .map(|p| (p.payload[0], p.header.sequence_number.wrapping_sub(base)))
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            // The lost packet's number is not reused.
+            (4, 4),
+            (5, 5),
+            (6, 6),
+            // Reordered packets keep the numbers that say so.
+            (8, 8),
+            (7, 7),
+            (9, 9),
+            // The three event packets the relay consumed leave no hole.
+            (13, 10),
+        ],
+        "relayed sequence numbers"
+    );
 }
