@@ -226,6 +226,18 @@ impl RtcpReportGenerator {
         }
     }
 
+    /// Report as a new SSRC from now on (RFC 3550 §8.2: the session changed
+    /// its SSRC after a collision). The new source has sent nothing yet.
+    pub fn set_local_ssrc(&mut self, local_ssrc: RtpSsrc) {
+        self.local_ssrc = local_ssrc;
+        self.packets_sent = 0;
+        self.octets_sent = 0;
+        self.packets_sent_at_reports = [0, 0];
+        self.last_sr_time = None;
+        self.last_sr_ntp = None;
+        self.last_rtp_timestamp = None;
+    }
+
     /// Set the session bandwidth
     pub fn set_bandwidth(&mut self, bandwidth_bps: u32) {
         self.session_bandwidth = bandwidth_bps;

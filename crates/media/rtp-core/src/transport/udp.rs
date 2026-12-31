@@ -2848,6 +2848,69 @@ mod tests {
         assert!(!rendered.contains("10203040"));
     }
 
+    /// RFC 3550 §8.2, third-party collision: a second source that sends
+    /// with an SSRC the leg's peer already uses is not a second stream. The
+    /// first source keeps the SSRC and the second's packets are dropped, for
+    /// as long as the first keeps sending (the default policy: a source has
+    /// to send alone, in sequence, to take the leg over).
+    #[tokio::test]
+    async fn low3_a_second_source_with_the_peers_ssrc_is_dropped() {
+        let transport = UdpRtpTransport::new(RtpTransportConfig {
+            local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+            local_rtcp_addr: None,
+            symmetric_rtp: true,
+            rtcp_mux: true,
+            session_id: Some("ssrc-third-party".to_string()),
+            use_port_allocator: false,
+            buffer_config: Default::default(),
+        })
+        .await
+        .unwrap();
+        let destination = transport.local_rtp_addr().unwrap();
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first_addr = first.local_addr().unwrap();
+        transport.set_remote_rtp_addr(first_addr).await;
+        let mut events = transport.subscribe();
+
+        let ssrc = 0x5A5A_0003;
+        for round in 0..12u16 {
+            for (socket, sequence, fill) in [
+                (&first, 100 + round, 0xA1u8),
+                (&second, 9_000 + round, 0xB2u8),
+            ] {
+                let packet = RtpPacket::new(
+                    RtpHeader::new(0, sequence, u32::from(sequence) * 160, ssrc),
+                    Bytes::from(vec![fill; 160]),
+                )
+                .serialize()
+                .unwrap();
+                socket.send_to(&packet, destination).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+
+        let mut delivered = Vec::new();
+        while let Ok(Ok(event)) =
+            tokio::time::timeout(Duration::from_millis(150), events.recv()).await
+        {
+            if let RtpEvent::MediaReceived {
+                source, payload, ..
+            } = event
+            {
+                delivered.push((source, payload[0]));
+            }
+        }
+        assert_eq!(delivered.len(), 12, "{delivered:?}");
+        assert!(
+            delivered
+                .iter()
+                .all(|(source, fill)| *source == first_addr && *fill == 0xA1),
+            "the second source's packets were delivered: {delivered:?}"
+        );
+        assert_eq!(transport.remote_rtp_addr().await, Some(first_addr));
+    }
+
     /// S3: signalling the same address again (a hold/resume re-INVITE whose
     /// SDP did not move) must not reopen the latch for the next sender.
     #[tokio::test]
