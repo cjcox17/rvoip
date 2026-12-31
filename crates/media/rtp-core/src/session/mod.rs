@@ -434,6 +434,29 @@ pub struct PeerRtcpBye {
     pub received_at: Instant,
 }
 
+/// M4: a telephone-event packet used a sequence number of its stream
+/// without being delivered as media. Count it as received on a stream that
+/// already exists, so it is not reported as lost.
+fn note_non_media_sequence(
+    streams: &DashMap<RtpSsrc, RtpStream>,
+    stats: &parking_lot::Mutex<RtpSessionStats>,
+    ssrc: RtpSsrc,
+    sequence_number: crate::RtpSequenceNumber,
+) {
+    let Some(mut stream) = streams.get_mut(&ssrc) else {
+        return;
+    };
+    let before = stream.get_stats();
+    stream.note_received_sequence(sequence_number);
+    let after = stream.get_stats();
+    drop(stream);
+    let mut stats = stats.lock();
+    stats.packets_lost = stats
+        .packets_lost
+        .saturating_sub(before.packets_lost)
+        .saturating_add(after.packets_lost);
+}
+
 /// Retain a report block about our own SSRC and its RTT measurement.
 fn record_peer_reception_report(
     stats: &parking_lot::Mutex<RtpSessionStats>,
@@ -1852,6 +1875,7 @@ impl RtpSession {
                         sequence_number,
                         ..
                     }) => {
+                        note_non_media_sequence(&streams_map, &stats_recv, ssrc, sequence_number);
                         // RFC 4733: forward as a typed session event so
                         // media-core's RTP handler can bubble the digit
                         // up to session-core without re-parsing the
@@ -1872,6 +1896,7 @@ impl RtpSession {
                         ssrc,
                         ..
                     }) => {
+                        note_non_media_sequence(&streams_map, &stats_recv, ssrc, sequence_number);
                         let _ = event_tx_recv.send(RtpSessionEvent::DtmfRetransmit {
                             sequence_number,
                             timestamp,
@@ -3159,6 +3184,49 @@ mod tests {
         assert_eq!(stats.packets_lost, 0);
         assert_eq!(stats.packets_duplicated, 1);
         assert_eq!(stats.packets_out_of_order, 1);
+    }
+
+    /// M4: telephone-event packets (RFC 4733) share the audio stream's
+    /// sequence numbers. They are handed up as DTMF, not as media, but they
+    /// were received: the stream must not count them as lost.
+    #[tokio::test]
+    async fn m4_dtmf_packets_are_not_counted_as_lost() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote_ssrc = 0xd1d2_d3d4;
+        let session = RtpSession::new(RtpSessionConfig {
+            local_addr: "127.0.0.1:0".parse().unwrap(),
+            ssrc: Some(0x0102_0304),
+            ..RtpSessionConfig::default()
+        })
+        .await
+        .unwrap();
+        let destination = session.local_addr().unwrap();
+        let mut events = session.subscribe();
+
+        send_raw_rtp(&peer, destination, 1, 160, remote_ssrc).await;
+        send_raw_rtp(&peer, destination, 2, 320, remote_ssrc).await;
+        // One digit: a start packet, then the end packet sent three times.
+        for (sequence, end) in [(3u16, false), (4, true), (5, true), (6, true)] {
+            let body = [5u8, if end { 0x8A } else { 0x0A }, 0x03, 0x20];
+            let packet = RtpPacket::new(
+                RtpHeader::new(101, sequence, 480, remote_ssrc),
+                Bytes::copy_from_slice(&body),
+            );
+            peer.send_to(&packet.serialize().unwrap(), destination)
+                .await
+                .unwrap();
+        }
+        send_raw_rtp(&peer, destination, 7, 1_120, remote_ssrc).await;
+        for expected in [1u16, 2, 7] {
+            assert_eq!(
+                next_packet_event(&mut events).await.header.sequence_number,
+                expected
+            );
+        }
+
+        let stream = session.get_stream(remote_ssrc).await.unwrap();
+        assert_eq!(stream.packets_lost, 0, "DTMF packets were counted as lost");
+        assert_eq!(session.get_stats().packets_lost, 0);
     }
 
     /// S4: a peer (or whoever holds the latched tuple) cycling through SSRCs
