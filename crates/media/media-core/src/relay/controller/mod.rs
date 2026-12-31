@@ -53,6 +53,18 @@ mod source_timeline;
 const RTP_REORDER_HOLD: Duration = Duration::from_millis(45);
 const RTP_REORDER_MAX_PACKETS: usize = 64;
 const RTP_MAX_CONCEALMENT_PACKETS: u16 = 8;
+/// In-order packets behind the expected sequence number that show the
+/// sender restarted its numbering (RFC 3550 appendix A.1 uses two; the
+/// third is the first one delivered).
+const RTP_RESTART_PACKETS: u8 = 3;
+/// Decoded frames queued for playout that count as a backlog, how long the
+/// backlog may stand before it is dropped, and what is kept. A burst that
+/// drains by itself (its source went quiet) never stands that long; a
+/// backlog behind a source that keeps sending would otherwise delay the
+/// audio for the rest of the call.
+const PLAYOUT_BACKLOG_FRAMES: usize = 8;
+const PLAYOUT_BACKLOG_PATIENCE: Duration = Duration::from_millis(1_500);
+const PLAYOUT_BACKLOG_KEEP_FRAMES: usize = 2;
 
 /// One sequence number held in the reorder window.
 #[derive(Debug)]
@@ -104,6 +116,9 @@ struct RtpPlayoutBuffer {
     /// the next audio timestamp delta may span a pause and is not a frame
     /// size.
     non_audio_since_last_audio: bool,
+    /// A run of in-order packets behind `expected_sequence`: the sequence
+    /// number that would continue it, and its length so far.
+    restart_run: Option<(u16, u8)>,
 }
 
 impl RtpPlayoutBuffer {
@@ -117,6 +132,7 @@ impl RtpPlayoutBuffer {
             last_timestamp: None,
             timestamp_step: None,
             non_audio_since_last_audio: false,
+            restart_run: None,
         }
     }
 
@@ -155,14 +171,32 @@ impl RtpPlayoutBuffer {
             self.last_timestamp = None;
             self.timestamp_step = None;
             self.non_audio_since_last_audio = false;
+            self.restart_run = None;
         }
         self.active_ssrc = Some(ssrc);
         let sequence = packet.header.sequence_number;
         if self.expected_sequence.is_some_and(|expected| {
             sequence != expected && sequence.wrapping_sub(expected) >= 32_768
         }) {
-            return Vec::new();
+            // Behind the window: late, unless it continues a run of such
+            // packets, which is a sender that restarted its numbering.
+            let run = match self.restart_run {
+                Some((next, run)) if next == sequence => run + 1,
+                _ => 1,
+            };
+            if run < RTP_RESTART_PACKETS {
+                self.restart_run = Some((sequence.wrapping_add(1), run));
+                return Vec::new();
+            }
+            self.pending.clear();
+            self.expected_sequence = None;
+            self.startup_started_at = None;
+            self.gap_started_at = None;
+            self.last_timestamp = None;
+            self.timestamp_step = None;
+            self.non_audio_since_last_audio = false;
         }
+        self.restart_run = None;
         self.pending
             .entry(sequence)
             .or_insert(PendingRtpPacket::Audio(packet));
@@ -334,6 +368,12 @@ struct DecodedPlayoutQueue {
     /// Frames dropped on overflow. The first drop is logged; the rest are
     /// counted so a burst does not flood the log.
     dropped_frames: u64,
+    /// Since when the queue has held a backlog without a break.
+    backlog_since: Option<Instant>,
+    /// Frames dropped to catch up with a live source.
+    caught_up_frames: u64,
+    /// The next frame follows dropped ones: it starts a new talkspurt.
+    mark_next: bool,
 }
 
 impl DecodedPlayoutQueue {
@@ -343,6 +383,9 @@ impl DecodedPlayoutQueue {
             pending: VecDeque::new(),
             next_delivery_at: None,
             dropped_frames: 0,
+            backlog_since: None,
+            caught_up_frames: 0,
+            mark_next: false,
         }
     }
 
@@ -373,7 +416,26 @@ impl DecodedPlayoutQueue {
         if now < deadline {
             return None;
         }
-        let frame = self.pending.pop_front()?;
+        if self.pending.len() >= PLAYOUT_BACKLOG_FRAMES {
+            let since = *self.backlog_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= PLAYOUT_BACKLOG_PATIENCE {
+                let excess = self.pending.len() - PLAYOUT_BACKLOG_KEEP_FRAMES;
+                self.pending.drain(..excess);
+                self.caught_up_frames += excess as u64;
+                self.backlog_since = None;
+                self.mark_next = true;
+                tracing::debug!(
+                    dropped_frames = excess,
+                    "playout backlog behind a live source dropped to catch up"
+                );
+            }
+        } else {
+            self.backlog_since = None;
+        }
+        let mut frame = self.pending.pop_front()?;
+        if std::mem::take(&mut self.mark_next) {
+            frame.marker = true;
+        }
         self.next_delivery_at = Some({
             let duration = frame.audio.duration.max(Duration::from_millis(1));
             // Preserve the packet cadence through ordinary scheduler jitter,
@@ -819,6 +881,64 @@ mod rtp_playout_tests {
                 n as u32 * 160
             );
         }
+    }
+
+    /// M6: a network stall delivers its backlog in one burst. If the source
+    /// then keeps sending in real time, pacing every queued frame would keep
+    /// the whole backlog as delay for the rest of the call.
+    #[test]
+    fn m6_a_backlog_behind_a_live_source_is_dropped_to_catch_up() {
+        let start = Instant::now();
+        let mut playout = DecodedPlayoutQueue::new();
+        let frame = |n: u32| AudioFrame::new(vec![0; 160], 8_000, 1, n * 160);
+        for n in 0..40 {
+            assert!(playout.push(frame(n), false, 8_000, start));
+        }
+        let mut delivered = 0u32;
+        for tick in 0..200u32 {
+            let now = start + Duration::from_millis(20 * u64::from(tick));
+            playout.push(frame(40 + tick), false, 8_000, now);
+            if playout.pop_due(now).is_some() {
+                delivered += 1;
+            }
+        }
+        assert!(delivered > 150, "audio stopped: {delivered} frames in 4 s");
+        assert!(
+            playout.pending.len() <= 8,
+            "{} frames ({} ms) of standing delay after 4 s",
+            playout.pending.len(),
+            playout.pending.len() * 20
+        );
+    }
+
+    /// M7: a sender that restarts its sequence numbers on the same SSRC
+    /// (RFC 3550 appendix A.1) is followed after a few in-order packets, not
+    /// discarded as late until the numbers catch up.
+    #[test]
+    fn m7_a_sequence_restart_is_followed() {
+        let start = Instant::now();
+        let mut buffer = RtpPlayoutBuffer::new();
+        let mut released = Vec::new();
+        for (index, sequence) in (30_000u16..30_005).enumerate() {
+            let now = start + Duration::from_millis(20 * index as u64);
+            released.extend(buffer.push(audio(sequence, u32::from(sequence) * 160), now));
+        }
+        assert_eq!(released.len(), 5);
+
+        let mut after_restart = Vec::new();
+        for (index, sequence) in (100u16..110).enumerate() {
+            let now = start + Duration::from_millis(100 + 20 * index as u64);
+            after_restart.extend(buffer.push(audio(sequence, u32::from(sequence) * 160), now));
+        }
+        assert!(
+            after_restart.len() >= 7,
+            "{} of 10 packets delivered after the sender restarted at 100",
+            after_restart.len()
+        );
+        // One stray late packet is still just late.
+        assert!(buffer
+            .push(audio(50, 8_000), start + Duration::from_millis(400))
+            .is_empty());
     }
 
     #[test]
