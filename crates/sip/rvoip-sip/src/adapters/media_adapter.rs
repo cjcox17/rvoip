@@ -72,8 +72,9 @@ static LEG_PEER_POLICIES: std::sync::LazyLock<DashMap<SessionId, LegPeerPolicy>>
 
 /// Set the peer policy of a leg. Call it before the leg's SDP is
 /// negotiated: for an inbound call before accepting it, for an outbound
-/// call as soon as the session exists. The entry is dropped with the
-/// session's media.
+/// call as soon as the session exists. The entry is dropped when the
+/// session is removed from the session store (every way a session ends),
+/// not with its media: a leg that is renegotiated keeps its policy.
 pub fn set_leg_peer_policy(session_id: &SessionId, policy: LegPeerPolicy) {
     LEG_PEER_POLICIES.insert(session_id.clone(), policy);
 }

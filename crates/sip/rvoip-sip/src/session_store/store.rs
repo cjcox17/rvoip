@@ -938,6 +938,13 @@ impl SessionStore {
             "sip.session_store.session",
             std::mem::size_of::<SessionState>(),
         );
+        // The application's peer policy for the leg goes with the session:
+        // this is the one place every session lifetime ends, whether or not
+        // it ever had media. A newer lifetime under the same id keeps its
+        // own policy.
+        if self.lifecycle_handle(handle.session_id()).is_none() {
+            crate::adapters::media_adapter::clear_leg_peer_policy(handle.session_id());
+        }
         guard.finish_success();
         info!(session_id = %handle.session_id(), "removed exact SIP session lifetime");
         Ok(())
@@ -1157,6 +1164,41 @@ mod tests {
         ] {
             assert!(capacity < LOGICAL_CAPACITY);
         }
+    }
+
+    #[tokio::test]
+    async fn removing_a_session_forgets_its_leg_peer_policy() {
+        use crate::adapters::media_adapter::{leg_peer_policy, set_leg_peer_policy, LegPeerPolicy};
+        let store = SessionStore::new();
+        let session_id = SessionId::new();
+        let other = SessionId::new();
+        store
+            .create_session(session_id.clone(), Role::UAS, false)
+            .await
+            .expect("create session");
+        let policy = LegPeerPolicy {
+            public_leg: true,
+            ..LegPeerPolicy::default()
+        };
+        set_leg_peer_policy(&session_id, policy.clone());
+        set_leg_peer_policy(&other, policy.clone());
+
+        store
+            .remove_session(&session_id)
+            .await
+            .expect("remove session");
+
+        assert_eq!(
+            leg_peer_policy(&session_id),
+            None,
+            "the policy of a removed session is forgotten"
+        );
+        assert_eq!(
+            leg_peer_policy(&other),
+            Some(policy),
+            "another session's policy is kept"
+        );
+        crate::adapters::media_adapter::clear_leg_peer_policy(&other);
     }
 
     #[tokio::test]
