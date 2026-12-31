@@ -310,6 +310,11 @@ impl RtpStream {
         }
     }
 
+    /// When this stream last received a packet.
+    pub(crate) fn last_packet_time(&self) -> Instant {
+        self.last_packet_time
+    }
+
     /// Update the last SR information
     pub fn update_last_sr_info(&mut self, sr_timestamp: u32, time: Instant) {
         self.last_sr_timestamp = Some(sr_timestamp);

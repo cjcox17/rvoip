@@ -3,10 +3,12 @@
 //! This module provides functionality for managing RTP sessions, including
 //! configuration, packet sending/receiving, and jitter buffer management.
 
+mod admission;
 mod scheduling;
 mod stream;
 mod timeline;
 
+pub use admission::{MAX_REMOTE_SSRCS, NEW_SSRC_PROBATION_PACKETS, SSRC_IDLE_EXPIRY};
 pub use scheduling::{RtpScheduler, RtpSchedulerStats};
 pub use stream::{RtpStream, RtpStreamStats};
 pub use timeline::TimelineSource;
@@ -1462,6 +1464,7 @@ impl RtpSession {
         let recv_task = spawn_memory_tracked("rtp_core.rtp_session.recv_task", async move {
             // IMPORTANT: Only handle events from transport, no direct packet reception
             // to avoid race conditions where two tasks read from the same socket
+            let mut ssrc_admission = admission::SsrcAdmission::default();
             loop {
                 match transport_events.recv().await {
                     // STUN belongs to the ICE agent subscribed on the same
@@ -1543,8 +1546,28 @@ impl RtpSession {
                                                 lsr: sr.ntp_timestamp.to_u32(),
                                                 received_at: Instant::now(),
                                             };
-                                            received_sender_reports
-                                                .insert(report_ssrc, sender_report);
+                                            // Retained for a stream whose RTP has not
+                                            // arrived yet; bounded like the stream
+                                            // table itself (S4).
+                                            if !received_sender_reports.contains_key(&report_ssrc)
+                                                && received_sender_reports.len()
+                                                    >= MAX_REMOTE_SSRCS
+                                            {
+                                                let now = Instant::now();
+                                                received_sender_reports.retain(|ssrc, report| {
+                                                    streams_map.contains_key(ssrc)
+                                                        || now.saturating_duration_since(
+                                                            report.received_at,
+                                                        ) < SSRC_IDLE_EXPIRY
+                                                });
+                                            }
+                                            if received_sender_reports.contains_key(&report_ssrc)
+                                                || streams_map.contains_key(&report_ssrc)
+                                                || received_sender_reports.len() < MAX_REMOTE_SSRCS
+                                            {
+                                                received_sender_reports
+                                                    .insert(report_ssrc, sender_report);
+                                            }
 
                                             // Update stream statistics if RTP for this source
                                             // has already created the stream. The retained map
@@ -1698,6 +1721,37 @@ impl RtpSession {
 
                         // Use the SSRC from the event
                         let packet_ssrc = ssrc_from_event;
+
+                        // An SSRC without a record earns one (S4): at once
+                        // when the session has no live stream, after a short
+                        // in-order probation otherwise. Records are capped
+                        // and idle ones expire.
+                        if !streams_map.contains_key(&packet_ssrc) {
+                            let now = Instant::now();
+                            let records: Vec<(RtpSsrc, Instant)> = streams_map
+                                .iter()
+                                .map(|entry| (*entry.key(), entry.value().last_packet_time()))
+                                .collect();
+                            let no_live_stream = records.iter().all(|(_, last)| {
+                                now.saturating_duration_since(*last) >= SSRC_IDLE_EXPIRY
+                            });
+                            if !ssrc_admission.admits(
+                                packet_ssrc,
+                                sequence_number,
+                                now,
+                                no_live_stream,
+                            ) {
+                                trace!(
+                                    "RTP packet of an SSRC still in probation dropped (SSRC={:08x})",
+                                    packet_ssrc
+                                );
+                                continue;
+                            }
+                            for expired in admission::records_to_drop(&records, now) {
+                                streams_map.remove(&expired);
+                                received_sender_reports.remove(&expired);
+                            }
+                        }
 
                         // Get or create the stream for this SSRC. The
                         // `entry` runs the closure exactly once per
@@ -3106,6 +3160,62 @@ mod tests {
         assert_eq!(stats.packets_lost, 0);
         assert_eq!(stats.packets_duplicated, 1);
         assert_eq!(stats.packets_out_of_order, 1);
+    }
+
+    /// S4: a peer (or whoever holds the latched tuple) cycling through SSRCs
+    /// must not grow the per-leg stream table without bound, and a single
+    /// packet must not be enough to create a record next to a live stream.
+    #[tokio::test]
+    async fn s4_ssrc_records_are_capped_and_need_in_order_packets() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let session = RtpSession::new(RtpSessionConfig {
+            local_addr: "127.0.0.1:0".parse().unwrap(),
+            ssrc: Some(0x0102_0304),
+            ..RtpSessionConfig::default()
+        })
+        .await
+        .unwrap();
+        let destination = session.local_addr().unwrap();
+        let mut events = session.subscribe();
+
+        // The call's own stream is delivered from its first packet.
+        send_raw_rtp(&peer, destination, 1, 160, 0xAAAA_0001).await;
+        assert_eq!(next_packet_event(&mut events).await.header.ssrc, 0xAAAA_0001);
+
+        // One packet each from 40 other SSRCs: no record for any of them.
+        for index in 0..40u32 {
+            send_raw_rtp(&peer, destination, 7, 160, 0xBBBB_0000 + index).await;
+        }
+        // A marker on the live stream proves the 40 were processed.
+        send_raw_rtp(&peer, destination, 2, 320, 0xAAAA_0001).await;
+        assert_eq!(next_packet_event(&mut events).await.header.ssrc, 0xAAAA_0001);
+        assert_eq!(
+            session.stream_count().await,
+            1,
+            "single packets created SSRC records"
+        );
+
+        // 20 SSRCs that each pass probation: the table stays at the cap.
+        for index in 0..20u32 {
+            for sequence in 100..103u16 {
+                send_raw_rtp(
+                    &peer,
+                    destination,
+                    sequence,
+                    u32::from(sequence) * 160,
+                    0xCCCC_0000 + index,
+                )
+                .await;
+            }
+            let admitted = next_packet_event(&mut events).await;
+            assert_eq!(admitted.header.ssrc, 0xCCCC_0000 + index);
+            assert_eq!(admitted.header.sequence_number, 102);
+        }
+        assert!(
+            session.stream_count().await <= 8,
+            "{} SSRC records on one leg",
+            session.stream_count().await
+        );
     }
 
     #[tokio::test]
