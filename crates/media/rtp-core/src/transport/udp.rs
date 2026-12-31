@@ -3068,7 +3068,9 @@ mod tests {
             RtpHeader::new(96, 1, 160, 0x5151_5151),
             Bytes::from_static(&[7, 0x0A, 0x00, 0xA0]),
         );
-        peer.send_to(&digit.serialize().unwrap(), ours).await.unwrap();
+        peer.send_to(&digit.serialize().unwrap(), ours)
+            .await
+            .unwrap();
         let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
             .await
             .unwrap()

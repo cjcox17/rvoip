@@ -1309,18 +1309,34 @@ mod tests {
         let timestamps: Vec<u32> = packets.iter().map(|packet| packet.timestamp).collect();
         assert_eq!(timestamps, [0, 960, 1_920, 2_880, 3_840, 4_800]);
         for packet in &packets {
-            let decoded = runtime.decode(&packet.payload, packet.timestamp).await.unwrap();
+            let decoded = runtime
+                .decode(&packet.payload, packet.timestamp)
+                .await
+                .unwrap();
             assert_eq!(decoded.samples.len(), 960 * channels);
         }
 
         // 10 ms frames are joined; a jump in the clock starts afresh.
-        let ten = |timestamp| AudioFrame::new(vec![0; 480 * channels], 48_000, channels as u8, timestamp);
-        assert!(runtime.encode_packets(&ten(100_000)).await.unwrap().is_empty());
+        let ten =
+            |timestamp| AudioFrame::new(vec![0; 480 * channels], 48_000, channels as u8, timestamp);
+        assert!(runtime
+            .encode_packets(&ten(100_000))
+            .await
+            .unwrap()
+            .is_empty());
         let joined = runtime.encode_packets(&ten(100_480)).await.unwrap();
         assert_eq!(joined.len(), 1);
         assert_eq!(joined[0].timestamp, 100_000);
-        assert!(runtime.encode_packets(&ten(100_960)).await.unwrap().is_empty());
-        assert!(runtime.encode_packets(&ten(500_000)).await.unwrap().is_empty());
+        assert!(runtime
+            .encode_packets(&ten(100_960))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(runtime
+            .encode_packets(&ten(500_000))
+            .await
+            .unwrap()
+            .is_empty());
         let after_jump = runtime.encode_packets(&ten(500_480)).await.unwrap();
         assert_eq!(after_jump[0].timestamp, 500_000);
     }

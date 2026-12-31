@@ -202,7 +202,10 @@ mod tests {
         let dialog = DialogId::new("m8-keepalive");
         let mut config = loopback_config();
         config.remote_addr = Some(peer.local_addr().unwrap());
-        controller.start_media(dialog.clone(), config).await.unwrap();
+        controller
+            .start_media(dialog.clone(), config)
+            .await
+            .unwrap();
 
         let mut buf = [0u8; 1500];
         let mut keepalives = Vec::new();

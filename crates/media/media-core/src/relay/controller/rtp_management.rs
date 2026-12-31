@@ -473,7 +473,9 @@ impl MediaSessionController {
         let udp = transport
             .as_any()
             .downcast_ref::<rvoip_rtp_core::transport::UdpRtpTransport>()
-            .ok_or_else(|| Error::config("telephone-event needs a UDP RTP transport".to_string()))?;
+            .ok_or_else(|| {
+                Error::config("telephone-event needs a UDP RTP transport".to_string())
+            })?;
         udp.set_telephone_event_payload_type(payload_type);
         Ok(())
     }

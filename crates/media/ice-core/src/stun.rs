@@ -409,7 +409,12 @@ pub fn parse(data: &[u8]) -> Result<ParsedMessage<'_>, StunError> {
             }
             // Comprehension-required attributes of STUN and its classic
             // version that carry nothing an ICE agent acts on.
-            0x0002..=0x0005 | 0x0007 | ATTR_UNKNOWN_ATTRIBUTES | 0x000B | 0x0014 | 0x0015
+            0x0002..=0x0005
+            | 0x0007
+            | ATTR_UNKNOWN_ATTRIBUTES
+            | 0x000B
+            | 0x0014
+            | 0x0015
             | 0x001C..=0x001E => {}
             unknown if unknown < 0x8000 => message.unknown_required.push(unknown),
             _ => {}

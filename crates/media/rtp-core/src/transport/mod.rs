@@ -163,9 +163,9 @@ pub use symmetric::{
     is_globally_routable_ip, InitialLatchPolicy, SymmetricRtpDiagnostics, SymmetricRtpPolicy,
 };
 pub use tcp::TcpRtpTransport;
-pub use udp::{DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE, 
+pub use udp::{
     set_diagnostics as set_udp_diagnostics, ExtraMediaPacket, SrtpContextRollback,
-    TransportReceiveDiagnostics, UdpRtpTransport,
+    TransportReceiveDiagnostics, UdpRtpTransport, DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE,
 };
 pub use validation::{PlatformSocketStrategy, PlatformType, RtpSocketValidator};
 

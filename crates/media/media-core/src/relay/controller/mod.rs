@@ -3388,15 +3388,15 @@ impl MediaSessionController {
                                     // not this leg's audio, such as an RFC 6263
                                     // keepalive on an unnegotiated payload type.
                                     if skip_non_audio_sequence(
-                                            &mut rtp_playout,
-                                            packet.header.ssrc,
-                                            packet.header.sequence_number,
-                                            receive_codec.as_ref(),
-                                            &dialog_id,
-                                            &mut decoded_playout,
-                                            &mut source_timeline,
-                                        )
-                                        .await
+                                        &mut rtp_playout,
+                                        packet.header.ssrc,
+                                        packet.header.sequence_number,
+                                        receive_codec.as_ref(),
+                                        &dialog_id,
+                                        &mut decoded_playout,
+                                        &mut source_timeline,
+                                    )
+                                    .await
                                     {
                                         break 'events;
                                     }
