@@ -3627,14 +3627,16 @@ impl MediaSessionController {
                                     dtmf_callbacks.get(&dialog_id).map(|r| r.value().clone());
                                 if let Some(sender) = sender {
                                     match sender.try_send(notification) {
-                                        Ok(_) => info!(
-                                            "☎️  Delivered DTMF '{}' (duration={}ms) for dialog {}",
-                                            digit, duration_ms, dialog_id
+                                        // The digit itself is never logged: digits
+                                        // are PINs and card numbers.
+                                        Ok(_) => debug!(
+                                            "Delivered a DTMF digit (duration={}ms) for dialog {}",
+                                            duration_ms, dialog_id
                                         ),
                                         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                                             warn!(
-                                                "DTMF callback buffer full for dialog {}; dropping '{}'",
-                                                dialog_id, digit
+                                                "DTMF callback buffer full for dialog {}; dropping a digit",
+                                                dialog_id
                                             );
                                         }
                                         Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {

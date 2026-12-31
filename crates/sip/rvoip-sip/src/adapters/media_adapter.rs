@@ -4350,17 +4350,19 @@ impl MediaAdapter {
         let Some(diagnostics) = self.controller.media_diagnostics(dialog_id).await else {
             return;
         };
-        let Some(failure) = diagnostics.dtls.and_then(|dtls| dtls.failure) else {
-            return;
-        };
         use crate::api::events::MediaSecurityFailure;
-        let reason = match failure {
-            rvoip_media_core::relay::DtlsFailure::Timeout => MediaSecurityFailure::Timeout,
-            rvoip_media_core::relay::DtlsFailure::Handshake => MediaSecurityFailure::Handshake,
-            rvoip_media_core::relay::DtlsFailure::FingerprintMismatch => {
+        // H8: a handshake that failed before the transport recorded why
+        // (no usable role or profile) still left the call without keys, so
+        // it is reported too.
+        let reason = match diagnostics.dtls.and_then(|dtls| dtls.failure) {
+            Some(rvoip_media_core::relay::DtlsFailure::Timeout) => MediaSecurityFailure::Timeout,
+            Some(rvoip_media_core::relay::DtlsFailure::Handshake) => {
+                MediaSecurityFailure::Handshake
+            }
+            Some(rvoip_media_core::relay::DtlsFailure::FingerprintMismatch) => {
                 MediaSecurityFailure::FingerprintMismatch
             }
-            rvoip_media_core::relay::DtlsFailure::Setup => MediaSecurityFailure::Setup,
+            Some(rvoip_media_core::relay::DtlsFailure::Setup) | None => MediaSecurityFailure::Setup,
         };
         tracing::warn!(
             session = %handle.session_id().0,
@@ -6235,11 +6237,9 @@ impl MediaAdapter {
                         );
                     }
                 }
-                tracing::info!(
-                    "📢 Published DtmfReceived digit='{}' for session {}",
-                    notification.digit,
-                    sid.0
-                );
+                // The digit itself is never logged: digits are PINs and
+                // card numbers.
+                tracing::debug!("Published DtmfReceived for session {}", sid.0);
             }
             tracing::debug!(
                 "DTMF bridge task exited for session {} (dialog {})",
@@ -6570,9 +6570,8 @@ impl MediaAdapter {
             ));
         }
 
-        tracing::info!(
-            "☎️  Queued DTMF '{}' for session {} (dialog {}, duration={}ms)",
-            digit,
+        tracing::debug!(
+            "Queued a DTMF digit for session {} (dialog {}, duration={}ms)",
             handle.session_id().0,
             exact.dialog_id,
             duration_ms
