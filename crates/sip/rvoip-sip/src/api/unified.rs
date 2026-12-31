@@ -2139,6 +2139,14 @@ pub struct Config {
     /// `422 Session Interval Too Small` with this value.
     pub session_timer_min_se: u32,
 
+    /// Event packages (RFC 6665) this endpoint does not answer although the
+    /// stack registers them by default (`presence`, `dialog`,
+    /// `message-summary`, `refer`): a SUBSCRIBE for one is refused with
+    /// `489 Bad Event`, and it is left out of `Allow-Events`. For an
+    /// application that would accept such a subscription and never send its
+    /// notifications. Default: empty.
+    pub disabled_event_packages: Vec<String>,
+
     /// Test-only escape hatch: accept `session_timer_secs` and
     /// `session_timer_min_se` below the RFC 4028 §5 floor of 90 seconds so
     /// refresh and expiry behavior can be exercised in seconds. Exists only
@@ -3356,6 +3364,7 @@ impl std::fmt::Debug for Config {
             .field("ack_timeout_secs", &self.ack_timeout_secs)
             .field("session_timer_secs", &self.session_timer_secs)
             .field("session_timer_min_se", &self.session_timer_min_se)
+            .field("disabled_event_packages", &self.disabled_event_packages)
             .field("credentials_configured", &self.credentials.is_some())
             .field("auth_configured", &self.auth.is_some())
             .field("pai_configured", &self.pai_uri.is_some())
@@ -3574,6 +3583,7 @@ impl Config {
             active_call_rtcp_counts_as_media: false,
             session_timer_secs: None,
             session_timer_min_se: 90,
+            disabled_event_packages: Vec::new(),
             #[cfg(feature = "test-hooks")]
             session_timer_allow_short_intervals_for_testing: false,
             credentials: None,
@@ -3719,6 +3729,7 @@ impl Config {
             active_call_rtcp_counts_as_media: false,
             session_timer_secs: None,
             session_timer_min_se: 90,
+            disabled_event_packages: Vec::new(),
             #[cfg(feature = "test-hooks")]
             session_timer_allow_short_intervals_for_testing: false,
             credentials: None,
@@ -13850,6 +13861,12 @@ impl UnifiedCoordinator {
         dialog_api.start().await.map_err(|e| {
             SessionError::InternalError(format!("Failed to start dialog API: {}", e))
         })?;
+
+        if let Some(subscriptions) = dialog_api.subscription_manager() {
+            for package in &config.disabled_event_packages {
+                subscriptions.unregister_event_package(package);
+            }
+        }
 
         Ok(dialog_api)
     }
