@@ -7484,7 +7484,22 @@ impl DialogManager {
             // For provisional responses with to-tag, create early dialog
             if let Some(to_header) = response.to() {
                 if let Some(to_tag) = to_header.tag() {
-                    if dialog.remote_tag.is_none() {
+                    // RFC 3261 §12.1.2 / §13.2.2.4: a provisional with another
+                    // To tag comes from another fork of the INVITE and is its
+                    // own early dialog. This stack keeps one early dialog per
+                    // INVITE, so it follows the newest fork as a whole (tag,
+                    // route set, target, RSeq space) instead of mixing that
+                    // fork's answer into the first fork's dialog.
+                    let other_fork = dialog.state != crate::dialog::DialogState::Confirmed
+                        && dialog
+                            .remote_tag
+                            .as_deref()
+                            .is_some_and(|known| known != to_tag);
+                    if other_fork {
+                        dialog.last_rseq_acked = None;
+                        dialog.route_set.clear();
+                    }
+                    if dialog.remote_tag.is_none() || other_fork {
                         dialog.set_remote_tag(to_tag.to_string());
                         // RFC 3261 §12.1.2: the response that creates the
                         // early dialog also fixes its route set. Without it

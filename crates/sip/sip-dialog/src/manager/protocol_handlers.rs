@@ -22,7 +22,7 @@ use crate::errors::{DialogError, DialogResult};
 use crate::transaction::TransactionKey;
 use rvoip_sip_core::types::header::{HeaderName, TypedHeader};
 use rvoip_sip_core::types::refer_to::ReferTo;
-use rvoip_sip_core::{Method, Request, Response, StatusCode};
+use rvoip_sip_core::{Request, Response, StatusCode};
 
 // Import all the specialized protocol handlers
 use crate::protocol::{
@@ -882,20 +882,9 @@ impl DialogManager {
         request: &Request,
     ) -> DialogResult<()> {
         // Use transaction-core helper for OPTIONS response with Allow header
-        let allowed_methods = vec![
-            Method::Invite,
-            Method::Bye,
-            Method::Cancel,
-            Method::Ack,
-            Method::Options,
-            Method::Update,
-            Method::Info,
-            Method::Refer,
-        ];
-
         let response = crate::transaction::utils::response_builders::create_ok_response_for_options(
             request,
-            &allowed_methods,
+            crate::transaction::utils::response_builders::ALLOWED_METHODS,
         );
 
         self.transaction_manager

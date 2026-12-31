@@ -355,6 +355,37 @@ the same link). Nothing inside `dimpl` was changed.
   the ACK on every transport, as RFC 3261 section 13.3.1.4 requires.
 - After: `cargo test -p rvoip-sip-dialog --lib transaction::server` exit 0 (26 passed).
 
+### LOW signalling (one commit; the items share files)
+
+Failing tests first: `crates/sip/rvoip-sip/tests/low_signalling.rs` on
+unchanged code, `cargo test -p rvoip-sip --test low_signalling`, exit 101,
+0 passed 7 failed (the eighth test was added after and checked against the
+code without its fix, see Allow). After: exit 0, 8 passed.
+`cargo test -p rvoip-sip-dialog --lib` exit 0 (719 passed).
+
+| Item | Status | Failing line on unchanged code | Fix |
+|---|---|---|---|
+| Max-Forwards 70 | not reproduced | (passes) `low_outgoing_invite_carries_max_forwards_70_and_allow` | every client builder already defaults to 70 |
+| Allow in INVITE | fixed | `Allow in the INVITE` (run with the builder change reverted) | `InviteBuilder` adds `Allow` (`client/builders.rs`) |
+| Allow in 2xx | fixed | `Allow in the 2xx to INVITE` | `response_lifecycle.rs` and `manager/unified.rs::build_response` add `Allow` to a 2xx for INVITE |
+| Allow in 405 | fixed with M1 | | |
+| Full OPTIONS answer | fixed | `Allow lacks NOTIFY: INVITE, BYE, CANCEL, ACK, OPTIONS, UPDATE, INFO, REFER` | answer uses `ALLOWED_METHODS`, adds `Accept: application/sdp` and `Supported: 100rel, timer` |
+| 482 merged request | fixed (while the first INVITE is still being set up) | `left: 500 right: 482` | `DialogManager::refuse_initial_invite`: an INVITE without To tag with the Call-ID, From tag and CSeq of an early dialog, on another transaction, gets 482 |
+| 415 | fixed | `INVITE answered` (no final answer at all) | INVITE without To tag whose body has a Content-Type other than `application/sdp` or `multipart/*` gets 415 with `Accept` |
+| 416 | fixed | `left: 200 right: 416` | INVITE without To tag whose Request-URI is not sip, sips or tel gets 416 |
+| One To tag for 487 | fixed | `left: Some("rvoip-<32 hex>") right: Some("<8 hex>")` | the 487 after CANCEL is stamped with the dialog's tag (the one the 180 carried) |
+| Longer dialog tags | fixed | `a dialog tag needs at least 64 bits of randomness, got 8 hex characters` | `Dialog::generate_local_tag` and the subscription manager use 64 random bits (16 hex) |
+| INVITE with Replaces | partly fixed | `left: 200 right: 481` | a `Replaces` header naming no dialog gets 481. One that names a live dialog is still passed up as an ordinary new call: replacing the dialog and authorising it is not implemented. `Require: replaces` gets 420 (M2) |
+| Forked early dialogs | partly fixed | `sip-dialog` lib test `low_provisional_from_a_second_fork_is_acknowledged_on_that_fork`: `each fork's reliable provisional is acknowledged left: 1 right: 2` | a provisional with another To tag switches the one early dialog to that fork as a whole (tag, route set, target, RSeq space), so PRACK and early media belong to the same fork. Parallel early dialogs (one per fork) are not implemented |
+| Privacy header | not fixed in rvoip (node work) | no test | rvoip never forwards identity headers by itself; the application reads them from the incoming call and decides what goes on the other leg. Honouring `Privacy: id` is in sudosip (builder D) |
+| "Call completed elsewhere" | not reproduced in rvoip (node work) | no test | the API exists: `coordinator.cancel(&call_id).with_reason(..).send()` (`api/send/cancel.rs`). The node has to pass the Reason when it cancels the losing ring-group legs (builder D) |
+
+Limits, not verified beyond the tests above:
+- 482 is detected only while the first INVITE's dialog is early; a merged
+  copy that arrives after the call was answered is still a new call.
+- 415/416/481/482 are checked on INVITEs without a To tag only.
+- A body with no Content-Type is passed on as before.
+
 ## For builder D
 
 ### S2: redirect event and switch

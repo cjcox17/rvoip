@@ -282,9 +282,11 @@ impl Dialog {
 
     /// Generate a local tag for this dialog
     pub fn generate_local_tag(&self) -> String {
+        // RFC 3261 section 19.3: at least 32 bits of randomness are
+        // required; 64 keeps a tag unguessable for the life of a dialog.
         use rand::Rng;
         let mut rng = rand::thread_rng();
-        format!("{:08x}", rng.gen::<u32>())
+        format!("{:016x}", rng.gen::<u64>())
     }
 
     /// Confirm the dialog with a local tag

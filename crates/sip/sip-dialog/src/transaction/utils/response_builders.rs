@@ -285,6 +285,85 @@ pub fn create_out_of_order_response(request: &Request) -> Response {
     response
 }
 
+/// `Accept: application/sdp`, the one body type this stack reads.
+pub fn accept_sdp_header() -> TypedHeader {
+    TypedHeader::Other(
+        HeaderName::Accept,
+        HeaderValue::Raw(b"application/sdp".to_vec()),
+    )
+}
+
+/// `Supported` listing [`SUPPORTED_EXTENSIONS`].
+pub fn supported_header() -> TypedHeader {
+    TypedHeader::Supported(rvoip_sip_core::types::supported::Supported::new(
+        SUPPORTED_EXTENSIONS
+            .iter()
+            .map(|tag| tag.to_string())
+            .collect(),
+    ))
+}
+
+/// Whether the Request-URI uses a scheme this stack can route
+/// (RFC 3261 section 8.2.2.1; otherwise 416).
+pub fn request_uri_scheme_is_supported(request: &Request) -> bool {
+    use rvoip_sip_core::types::uri::Scheme;
+    matches!(request.uri().scheme, Scheme::Sip | Scheme::Sips | Scheme::Tel)
+}
+
+/// Whether the body of `request` is one this stack can read: no body, a
+/// session description, or a multipart body (whose parts the session layer
+/// picks apart). RFC 3261 section 8.2.3; otherwise 415.
+pub fn request_body_type_is_supported(request: &Request) -> bool {
+    if request.body().is_empty() {
+        return true;
+    }
+    let content_type = request.headers.iter().find_map(|header| match header {
+        TypedHeader::ContentType(content_type) => Some(content_type.to_string()),
+        _ => None,
+    });
+    match content_type {
+        // No Content-Type: leave the decision to the session layer, as before.
+        None => true,
+        Some(content_type) => {
+            let content_type = content_type.trim().to_ascii_lowercase();
+            content_type.starts_with("application/sdp") || content_type.starts_with("multipart/")
+        }
+    }
+}
+
+/// 415 Unsupported Media Type with the `Accept` list.
+pub fn create_unsupported_media_type_response(request: &Request) -> Response {
+    let mut response = create_response(request, StatusCode::UnsupportedMediaType);
+    response.headers.push(accept_sdp_header());
+    response
+}
+
+/// The dialog an INVITE's `Replaces` header (RFC 3891) names:
+/// `(call_id, to_tag, from_tag)`. `None` when the header is absent.
+pub fn replaces_target(request: &Request) -> Option<(String, String, String)> {
+    let value = request.headers.iter().find_map(|header| {
+        let line = header.to_string();
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("Replaces")
+            .then(|| value.trim().to_string())
+    })?;
+    let mut parts = value.split(';');
+    let call_id = parts.next().unwrap_or_default().trim().to_string();
+    let mut to_tag = String::new();
+    let mut from_tag = String::new();
+    for part in parts {
+        if let Some((key, value)) = part.split_once('=') {
+            match key.trim().to_ascii_lowercase().as_str() {
+                "to-tag" => to_tag = value.trim().to_string(),
+                "from-tag" => from_tag = value.trim().to_string(),
+                _ => {}
+            }
+        }
+    }
+    Some((call_id, to_tag, from_tag))
+}
+
 pub fn create_ok_response_for_options(request: &Request, allowed_methods: &[Method]) -> Response {
     let mut response = create_response(request, StatusCode::Ok);
 
@@ -300,6 +379,10 @@ pub fn create_ok_response_for_options(request: &Request, allowed_methods: &[Meth
         .unwrap_or_else(|_| rvoip_sip_core::types::allow::Allow::new());
 
     response.headers.push(TypedHeader::Allow(allow));
+    // RFC 3261 section 11.2: an OPTIONS answer also says which bodies and
+    // extensions are understood.
+    response.headers.push(accept_sdp_header());
+    response.headers.push(supported_header());
 
     response
 }

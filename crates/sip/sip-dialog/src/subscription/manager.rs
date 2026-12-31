@@ -462,7 +462,7 @@ impl SubscriptionManager {
 
         // Create subscription dialog
         let dialog_id = DialogId::new();
-        let local_tag = format!("{:08x}", rand::random::<u32>());
+        let local_tag = format!("{:016x}", rand::random::<u64>());
 
         // Extract dialog information from request
         let call_id = request
