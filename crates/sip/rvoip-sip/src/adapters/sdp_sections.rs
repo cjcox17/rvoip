@@ -194,6 +194,14 @@ pub(super) fn answer_sections(
 ) -> String {
     let (offer_session, offered) = split(offer);
     let (session, mut built) = split(answer);
+    if offered.len() == 1 && built.len() == 1 && offered[0].is_audio() && built[0].is_audio() {
+        // One stream: nothing to decline or bundle, but the section keeps
+        // the name the offer gave it (`a=mid`, RFC 5888 §9.1).
+        return match (offered[0].mid(), built[0].mid()) {
+            (Some(mid), None) => join(&session, vec![negotiated_lines(&built[0], Some(mid))]),
+            _ => answer.to_string(),
+        };
+    }
     if offered.len() < 2 || built.len() != 1 {
         return answer.to_string();
     }
@@ -443,6 +451,20 @@ a=sendrecv\r\n";
 
     fn m_lines(sdp: &str) -> Vec<&str> {
         sdp.lines().filter(|line| line.starts_with("m=")).collect()
+    }
+
+    /// LOW (media setup): `a=mid` of a single-section offer is kept in the
+    /// answer (RFC 8843 §9.1 / JSEP: the answer identifies the section).
+    #[test]
+    fn low_a_single_section_offer_keeps_its_mid_in_the_answer() {
+        let offer = "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\n\
+m=audio 4000 UDP/TLS/RTP/SAVP 111\r\na=mid:audio0\r\n";
+        let answer = answer_every_offered_section(offer, AUDIO_ANSWER);
+        assert!(
+            answer.contains("a=mid:audio0\r\n"),
+            "the answer dropped a=mid: {answer}"
+        );
+        assert_eq!(m_lines(&answer).len(), 1);
     }
 
     #[test]
