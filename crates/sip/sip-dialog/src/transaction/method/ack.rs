@@ -77,6 +77,10 @@ pub(crate) struct Invite2xxAckTemplate {
     call_id: Option<CallId>,
     cseq_num: Option<u32>,
     via_transport: String,
+    /// `Some` for an in-dialog INVITE (To tag present): the Route headers it
+    /// was sent with, which are the dialog's route set. `None` for an
+    /// initial INVITE, whose route set comes from the 2xx Record-Route.
+    dialog_routes: Option<Vec<Route>>,
 }
 
 impl Invite2xxAckTemplate {
@@ -87,6 +91,16 @@ impl Invite2xxAckTemplate {
             call_id: request.call_id().cloned(),
             cseq_num: request.cseq().map(|cseq| cseq.seq),
             via_transport: request.first_via_transport().unwrap_or("UDP").to_owned(),
+            dialog_routes: request.to().and_then(|to| to.tag()).map(|_| {
+                request
+                    .headers
+                    .iter()
+                    .filter_map(|header| match header {
+                        TypedHeader::Route(route) => Some(route.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            }),
         }
     }
 }
@@ -241,6 +255,16 @@ pub(crate) fn create_ack_for_2xx_from_template(
         )
         .header(TypedHeader::MaxForwards(MaxForwards::new(70)))
         .header(TypedHeader::ContentLength(ContentLength::new(0)));
+
+    // A re-INVITE does not change the dialog's route set (RFC 3261 §12.2),
+    // whatever Record-Route its 2xx carries or omits. Its ACK takes the same
+    // route as the re-INVITE itself.
+    if let Some(dialog_routes) = &template.dialog_routes {
+        for route in dialog_routes {
+            builder = builder.header(TypedHeader::Route(route.clone()));
+        }
+        return Ok(builder.build());
+    }
 
     // Build the ACK route set from Record-Route. For a UAC-created dialog,
     // the route set is the response Record-Route values in reverse order
@@ -469,7 +493,7 @@ mod tests {
                 TypedHeader::Route(route) => Some(route),
                 _ => None,
             })
-            .flat_map(|route| route.iter().map(|entry| entry.address().uri.to_string()))
+            .flat_map(|route| route.iter().map(|entry| entry.0.uri.to_string()))
             .collect()
     }
 
@@ -519,9 +543,7 @@ mod tests {
                 .contact("sip:bob@192.0.2.20:5060", Some("Bob"))
                 .build();
         ok.headers.push(TypedHeader::RecordRoute(
-            rvoip_sip_core::types::record_route::RecordRoute::with_uri(
-                Uri::from_str("sip:other.example.com;lr").unwrap(),
-            ),
+            RecordRoute::from_str("<sip:other.example.com;lr>").unwrap(),
         ));
         let local_addr = SocketAddr::from_str("127.0.0.1:5060").unwrap();
 

@@ -131,6 +131,26 @@ the same link). Nothing inside `dimpl` was changed.
 - Live test: answer a call from a client that drops the ACK; the node should
   send BYE about 32 s later.
 
+### H3: re-INVITE ACK ignores the stored route: fixed
+
+- Failing tests first (`sip-dialog/src/transaction/method/ack.rs`):
+  `h3_ack_for_reinvite_2xx_follows_the_dialog_route_set`
+  (`the ACK for a re-INVITE 2xx must carry the dialog route set left: [] right: ["sip:edge-a.example.com;lr", "sip:edge-b.example.com;lr"]`)
+  and `h3_ack_for_reinvite_2xx_ignores_record_route_in_the_response`.
+- Fix: the 2xx ACK template keeps the Route headers of an in-dialog INVITE
+  (To tag present) and the ACK is built with exactly those, so it takes the
+  same path as the re-INVITE; a Record-Route in or missing from the re-INVITE
+  2xx no longer decides the route. Initial INVITEs are unchanged
+  (Record-Route reversed). The next hop is still the top Route.
+- Files: `sip-dialog/src/transaction/method/ack.rs`.
+- Commands: `cargo test -p rvoip-sip-dialog --lib h3_` before: exit 101
+  (0 passed, 2 failed); `cargo test -p rvoip-sip-dialog --lib ack` after:
+  exit 0 (71 passed).
+- The two tests were committed one commit early, inside the H2 commit
+  (`da06f057`), by mistake; they fail there and pass from the H3 commit on.
+- Live test: hold and resume a call through the edge; the ACK must reach the
+  edge and the far end (no repeated 200 OK in the edge trace).
+
 ## For builder D
 
 ### S2: redirect event and switch
