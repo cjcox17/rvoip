@@ -229,8 +229,14 @@ impl DialogManager {
         // creating the dialog. A UAC that advertised `timer` but proposed an
         // interval below our Min-SE gets 422 Session Interval Too Small with
         // our Min-SE so it can retry (§6/§7.3).
-        let session_timer =
-            negotiate_uas_session_timer(&request, self.config_session_timer_settings());
+        let session_timer = negotiate_uas_session_timer(
+            &request,
+            crate::manager::transaction_integration::uas_session_timer_settings_for(
+                &request,
+                self.config_session_timer_settings(),
+                self.config_session_timer_requires_peer(),
+            ),
+        );
         if let UasSessionTimerDecision::Reject422 { min_se } = session_timer {
             warn!(
                 "Peer's Session-Expires is below our Min-SE {} — rejecting with 422",

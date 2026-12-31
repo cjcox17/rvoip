@@ -6557,6 +6557,26 @@ pub fn negotiate_uas_session_timer(
     }
 }
 
+/// The local session-timer settings to negotiate an inbound initial INVITE
+/// with. With `requires_peer`
+/// ([`DialogConfig::session_timer_requires_peer`](crate::api::config::DialogConfig::session_timer_requires_peer)),
+/// a caller whose INVITE neither lists `timer` in `Supported`/`Require` nor
+/// carries `Session-Expires` gets none: no timer runs against it.
+pub fn uas_session_timer_settings_for(
+    request: &Request,
+    local: Option<(u32, u32)>,
+    requires_peer: bool,
+) -> Option<(u32, u32)> {
+    let in_play = || {
+        detect_peer_timer_support(request)
+            || request
+                .headers
+                .iter()
+                .any(|h| matches!(h, TypedHeader::SessionExpires(_)))
+    };
+    local.filter(|_| !requires_peer || in_play())
+}
+
 /// UAS-side RFC 4028 §9 decision for an in-dialog session refresh
 /// (re-INVITE or UPDATE) received on a dialog whose current timer is
 /// `current` (`(interval, this side refreshes)`).
@@ -8228,6 +8248,18 @@ impl DialogManager {
         })
     }
 
+    /// [`DialogConfig::session_timer_requires_peer`](crate::api::config::DialogConfig::session_timer_requires_peer).
+    pub fn config_session_timer_requires_peer(&self) -> bool {
+        self.config
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|c| c.dialog_config().session_timer_requires_peer)
+            })
+            .unwrap_or_default()
+    }
+
     /// Send a PRACK request acknowledging a reliable provisional (RFC 3262 §7.2).
     ///
     /// Builds a PRACK within the given dialog whose `RAck` header references the
@@ -8422,6 +8454,42 @@ mod rfc4028_uas_session_timer_tests {
         assert!(!detect_peer_timer_support(&invite(vec![
             TypedHeader::Supported(Supported::new(vec!["100rel".to_string()]))
         ])));
+    }
+
+    #[test]
+    fn a_caller_without_the_extension_gets_no_timer_when_peer_support_is_required() {
+        use super::uas_session_timer_settings_for;
+        let none = UasSessionTimerDecision::Accept {
+            session_secs: None,
+            uas_refreshes: false,
+        };
+        let decide = |request: &Request, requires_peer| {
+            negotiate_uas_session_timer(
+                request,
+                uas_session_timer_settings_for(request, LOCAL, requires_peer),
+            )
+        };
+        // Neither `timer` nor Session-Expires: no timer.
+        assert_eq!(decide(&invite(vec![]), true), none);
+        // Without the requirement the UAS still runs it alone (§9).
+        assert_eq!(decide(&invite(vec![]), false), accept(1800, true));
+        // `timer` in Supported or Require, or a Session-Expires (a proxy's
+        // included), puts the extension in play.
+        assert_eq!(
+            decide(&invite(vec![supported_timer()]), true),
+            accept(1800, true)
+        );
+        assert_eq!(
+            decide(
+                &invite(vec![TypedHeader::Require(Require::with_tag("timer"))]),
+                true
+            ),
+            accept(1800, true)
+        );
+        assert_eq!(
+            decide(&invite(vec![se(600, Some(Refresher::Uac))]), true),
+            accept(600, true)
+        );
     }
 
     #[test]

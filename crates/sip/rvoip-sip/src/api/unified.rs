@@ -2139,6 +2139,14 @@ pub struct Config {
     /// `422 Session Interval Too Small` with this value.
     pub session_timer_min_se: u32,
 
+    /// Run a session timer on an inbound call only when the caller's INVITE
+    /// lists `timer` in `Supported`/`Require` or carries `Session-Expires`;
+    /// a caller without either gets no timer. Default `false`: the endpoint
+    /// runs the timer alone against such a caller, as RFC 4028 §9 allows.
+    /// (An outbound call only ever has a timer when the 2xx carries
+    /// `Session-Expires`.)
+    pub session_timer_requires_peer: bool,
+
     /// Event packages (RFC 6665) this endpoint does not answer although the
     /// stack registers them by default (`presence`, `dialog`,
     /// `message-summary`, `refer`): a SUBSCRIBE for one is refused with
@@ -3370,6 +3378,10 @@ impl std::fmt::Debug for Config {
             .field("ack_timeout_secs", &self.ack_timeout_secs)
             .field("session_timer_secs", &self.session_timer_secs)
             .field("session_timer_min_se", &self.session_timer_min_se)
+            .field(
+                "session_timer_requires_peer",
+                &self.session_timer_requires_peer,
+            )
             .field("disabled_event_packages", &self.disabled_event_packages)
             .field("credentials_configured", &self.credentials.is_some())
             .field("auth_configured", &self.auth.is_some())
@@ -3589,6 +3601,7 @@ impl Config {
             active_call_rtcp_counts_as_media: false,
             session_timer_secs: None,
             session_timer_min_se: 90,
+            session_timer_requires_peer: false,
             disabled_event_packages: Vec::new(),
             #[cfg(feature = "test-hooks")]
             session_timer_allow_short_intervals_for_testing: false,
@@ -3736,6 +3749,7 @@ impl Config {
             active_call_rtcp_counts_as_media: false,
             session_timer_secs: None,
             session_timer_min_se: 90,
+            session_timer_requires_peer: false,
             disabled_event_packages: Vec::new(),
             #[cfg(feature = "test-hooks")]
             session_timer_allow_short_intervals_for_testing: false,
@@ -13842,6 +13856,7 @@ impl UnifiedCoordinator {
             .with_min_se(config.session_timer_min_se)
             .with_dialog_config(|mut dialog| {
                 dialog.advertised_local_address = config.sip_advertised_addr;
+                dialog.session_timer_requires_peer = config.session_timer_requires_peer;
                 dialog.local_contact_uri = config.contact_uri.clone();
                 dialog.allow_tls_contact_on_sips = config.sip_allow_tls_contact_on_sips;
                 dialog.tls_local_address = dialog_tls_local_address;

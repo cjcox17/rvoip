@@ -291,6 +291,14 @@ pub struct DialogConfig {
     /// Default is 90 s (the RFC's recommended minimum).
     #[serde(default = "default_min_se")]
     pub session_timer_min_se: u32,
+
+    /// Run a session timer on an inbound call only when the caller's INVITE
+    /// shows the extension is in play: it lists `timer` in `Supported` or
+    /// `Require`, or carries `Session-Expires`. Off (the default), RFC 4028
+    /// §9 lets the UAS run the timer alone against a caller without it, as
+    /// the only refresher; on, such a caller gets no timer.
+    #[serde(default)]
+    pub session_timer_requires_peer: bool,
 }
 
 fn default_min_se() -> u32 {
@@ -316,6 +324,7 @@ impl Default for DialogConfig {
             use_100rel: RelUsage::default(),
             session_timer_secs: None,
             session_timer_min_se: default_min_se(),
+            session_timer_requires_peer: false,
         }
     }
 }
