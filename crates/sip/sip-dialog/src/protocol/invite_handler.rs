@@ -186,6 +186,17 @@ impl DialogManager {
         );
         debug!("Processing initial INVITE request");
 
+        // RFC 3261 §8.2.2.3: an extension we do not implement cannot be
+        // required of us. Checked before anything is created.
+        let unsupported = response_builders::unsupported_required_extensions(&request);
+        if !unsupported.is_empty() {
+            warn!("initial INVITE requires an unsupported extension — rejecting with 420");
+            let response = response_builders::create_bad_extension_response(&request, unsupported);
+            self.send_unowned_final_response_classified(&transaction_id, response)
+                .await?;
+            return Ok(None);
+        }
+
         // RFC 3262 §4: enforce our 100rel policy before creating a dialog.
         // A mismatch short-circuits with 420 Bad Extension + `Unsupported:
         // 100rel`. Performed here (not in `handle_invite_method`) because
@@ -366,6 +377,17 @@ impl DialogManager {
 
         // Associate transaction with dialog
         self.associate_transaction_with_dialog(&transaction_id, &dialog_id);
+
+        // RFC 3261 §8.2.2.3 applies to in-dialog requests as well.
+        let unsupported = response_builders::unsupported_required_extensions(&request);
+        if !unsupported.is_empty() {
+            warn!("re-INVITE requires an unsupported extension — rejecting with 420");
+            let response = response_builders::create_bad_extension_response(&request, unsupported);
+            self.send_unowned_final_response_classified(&transaction_id, response)
+                .await?;
+            self.retire_unowned_response_indexes(&dialog_id, &transaction_id);
+            return Ok(None);
+        }
 
         // Update dialog sequence number
         let current_session_timer = {

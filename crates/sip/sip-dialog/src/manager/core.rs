@@ -3150,6 +3150,8 @@ impl DialogManager {
     /// Give a final answer to a non-INVITE request this stack can never
     /// process, instead of leaving its server transaction to time out:
     ///
+    /// - a `Require` naming an extension this stack does not implement: 420
+    ///   with `Unsupported` (RFC 3261 section 8.2.2.3);
     /// - a method with no handler: 405 with `Allow` (RFC 3261 section 8.2.1);
     /// - an in-dialog request whose CSeq is lower than the dialog's remote
     ///   sequence number: 500 with `Retry-After` (section 12.2.2);
@@ -3166,7 +3168,13 @@ impl DialogManager {
         use rvoip_sip_core::StatusCode;
 
         let method = request.method();
-        let response = if !response_builders::ALLOWED_METHODS.contains(&method)
+        let unsupported = response_builders::unsupported_required_extensions(request);
+        let response = if !unsupported.is_empty() {
+            Some(response_builders::create_bad_extension_response(
+                request,
+                unsupported,
+            ))
+        } else if !response_builders::ALLOWED_METHODS.contains(&method)
             && !matches!(method, Method::Register | Method::Subscribe)
         {
             let mut response =

@@ -214,6 +214,39 @@ pub fn create_ok_response_for_cancel(request: &Request) -> Response {
 ///
 /// # Returns
 /// A 200 OK response with Allow header for OPTIONS capability query
+/// Option tags (RFC 3261 section 19.2) this stack implements as a UAS.
+pub const SUPPORTED_EXTENSIONS: &[&str] = &["100rel", "timer"];
+
+/// The option tags in the request's `Require` headers that this stack does
+/// not implement, in request order without repeats.
+pub fn unsupported_required_extensions(request: &Request) -> Vec<String> {
+    let mut unsupported: Vec<String> = Vec::new();
+    for header in &request.headers {
+        let TypedHeader::Require(require) = header else {
+            continue;
+        };
+        for tag in &require.option_tags {
+            let known = SUPPORTED_EXTENSIONS
+                .iter()
+                .any(|supported| supported.eq_ignore_ascii_case(tag));
+            if !known && !unsupported.iter().any(|seen| seen.eq_ignore_ascii_case(tag)) {
+                unsupported.push(tag.clone());
+            }
+        }
+    }
+    unsupported
+}
+
+/// 420 Bad Extension naming `unsupported` in `Unsupported`
+/// (RFC 3261 section 8.2.2.3).
+pub fn create_bad_extension_response(request: &Request, unsupported: Vec<String>) -> Response {
+    let mut response = create_response(request, StatusCode::BadExtension);
+    response.headers.push(TypedHeader::Unsupported(
+        rvoip_sip_core::types::unsupported::Unsupported::with_tags(unsupported),
+    ));
+    response
+}
+
 /// Methods this stack accepts, as advertised in `Allow`.
 pub const ALLOWED_METHODS: &[Method] = &[
     Method::Invite,

@@ -254,6 +254,23 @@ the same link). Nothing inside `dimpl` was changed.
   CSeq (not RFC-legal, but seen in the field) would now have that BYE
   refused; watch the first calls for a 500 on BYE.
 
+### M2: unknown Require: fixed
+
+- Failing tests first: `crates/sip/rvoip-sip/tests/require_m2.rs`, on
+  unchanged code exit 101 (1 passed, 2 failed): INVITE and OPTIONS with
+  `Require: frobnicate` were both answered 200 (`left: 200 right: 420`).
+- Fix: `response_builders::unsupported_required_extensions` compares every
+  `Require` tag with `SUPPORTED_EXTENSIONS` (`100rel`, `timer`); an initial
+  INVITE, a re-INVITE and every non-INVITE request except BYE and CANCEL get
+  420 with `Unsupported: <tags>` before anything is created.
+  `Require: replaces` is refused too, because inbound Replaces is not
+  implemented (see the LOW list).
+- Files: `sip-dialog/src/transaction/utils/response_builders.rs`,
+  `protocol/invite_handler.rs`, `manager/core.rs`, the test.
+- Commands after: `cargo test -p rvoip-sip --test require_m2` exit 0 (3 passed).
+- Not covered: BYE and CANCEL with an unknown Require are still processed
+  (refusing a hangup helps nobody).
+
 ## For builder D
 
 ### S2: redirect event and switch
