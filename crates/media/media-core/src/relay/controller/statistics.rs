@@ -122,6 +122,20 @@ pub struct MediaDiagnostics {
     /// telephone-event: RFC 4733 digits cannot be sent to or received from
     /// this leg, and the application uses SIP INFO instead.
     pub telephone_event: Option<rvoip_rtp_core::transport::TelephoneEventFormat>,
+    /// The RTCP CNAME this leg's endpoint reports (RFC 7022: random,
+    /// fixed for the call). Every SSRC the endpoint sends with on the call
+    /// uses it (RFC 3550 6.5.1): the audio stream's reports carry it, a
+    /// video section's `a=ssrc ... cname:` announces it, and an application
+    /// that writes its own video RTCP must put it in its SDES.
+    pub rtcp_cname: String,
+    /// The SSRC this leg sends with.
+    pub local_ssrc: u32,
+    /// The SSRC the peer is sending with (that of the stream a packet was
+    /// last received on); `None` until one arrives.
+    pub remote_ssrc: Option<u32>,
+    /// LOW-6: the contributing sources named in the audio sent on this leg
+    /// ([`MediaSessionController::set_contributing_sources`]).
+    pub contributing_sources: Vec<u32>,
     /// Receive-loop outcome counters.
     pub receive: rvoip_rtp_core::transport::TransportReceiveDiagnostics,
     /// Symmetric-RTP learning counters.
@@ -146,6 +160,10 @@ impl MediaSessionController {
         let session = rtp_session.lock().await;
         let stats = session.get_stats();
         let session_receiving = session.is_receiving();
+        let local_ssrc = session.get_ssrc();
+        let rtcp_cname = session.cname();
+        let remote_ssrc = session.remote_ssrc();
+        let contributing_sources = session.contributing_sources();
         let local_addr = session.local_addr().ok();
         let transport = session.transport();
         drop(session);
@@ -191,6 +209,10 @@ impl MediaSessionController {
             rtp_silent_for: udp.map(|udp| udp.rtp_silent_for()).unwrap_or_default(),
             rtp_ever_received: udp.is_some_and(|udp| udp.rtp_ever_received()),
             telephone_event: udp.and_then(|udp| udp.telephone_event()),
+            rtcp_cname,
+            local_ssrc,
+            remote_ssrc,
+            contributing_sources,
             receive,
             symmetric_rtp,
             bridged_to: bridge.as_ref().map(|(peer, _)| peer.clone()),

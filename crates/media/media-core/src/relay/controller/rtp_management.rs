@@ -532,6 +532,37 @@ impl MediaSessionController {
         Ok(())
     }
 
+    /// The RTCP CNAME of a dialog's endpoint
+    /// ([`MediaDiagnostics::rtcp_cname`](super::MediaDiagnostics::rtcp_cname)).
+    /// `None` when the dialog has no media session.
+    pub async fn rtcp_cname(&self, dialog_id: &DialogId) -> Option<String> {
+        let session = self.get_rtp_session(dialog_id).await?;
+        let cname = session.lock().await.cname();
+        Some(cname)
+    }
+
+    /// LOW-6: name the sources mixed into the audio this dialog is sent: a
+    /// conference lists, for each participant, the SSRCs of the *other*
+    /// participants whose audio is in the mix it gets
+    /// ([`MediaDiagnostics::remote_ssrc`](super::MediaDiagnostics::remote_ssrc)
+    /// of their legs). They go out as the CSRC list (RFC 3550 5.1) of the
+    /// audio the application sends on the dialog, under the dialog's own
+    /// SSRC, until set again; an empty list sends none. At most 15 are
+    /// named. Bridged (relayed) packets, telephone-events and comfort noise
+    /// carry no list.
+    pub async fn set_contributing_sources(
+        &self,
+        dialog_id: &DialogId,
+        sources: &[u32],
+    ) -> Result<()> {
+        let session = self
+            .get_rtp_session(dialog_id)
+            .await
+            .ok_or_else(|| Error::session_not_found(dialog_id.as_str()))?;
+        session.lock().await.set_contributing_sources(sources);
+        Ok(())
+    }
+
     /// M5: the telephone-event mapping of a dialog: `Some(None)` when its
     /// SDP agreed none, `None` when the dialog has no media session.
     pub async fn telephone_event(

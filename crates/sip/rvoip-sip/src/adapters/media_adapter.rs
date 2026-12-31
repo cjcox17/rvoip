@@ -2244,6 +2244,40 @@ impl MediaAdapter {
         diagnostics
     }
 
+    /// The RTCP CNAME of this endpoint on the session's call: the one its
+    /// audio stream reports (random per call, RFC 7022). Every SSRC the
+    /// endpoint announces on the call uses it (RFC 3550 6.5.1). A session
+    /// without a media session (signalling only) sends no RTCP and gets a
+    /// fixed placeholder.
+    async fn session_rtcp_cname(&self, session: &SessionState) -> String {
+        let dialog_id = self
+            .current_media(&session.session_id)
+            .map(|media| media.dialog_id)
+            .or_else(|| session.media_session_id.clone());
+        match dialog_id {
+            Some(dialog_id) => self.controller.rtcp_cname(&dialog_id).await,
+            None => None,
+        }
+        .unwrap_or_else(|| "rvoip".to_string())
+    }
+
+    /// LOW-6: see [`UnifiedCoordinator::set_contributing_sources`](crate::api::unified::UnifiedCoordinator::set_contributing_sources).
+    pub(crate) async fn set_contributing_sources(
+        &self,
+        session_id: &SessionId,
+        sources: &[u32],
+    ) -> Result<()> {
+        let exact = self
+            .current_media(session_id)
+            .ok_or_else(|| SessionError::MediaError("the call has no media session".to_string()))?;
+        self.controller
+            .set_contributing_sources(&exact.dialog_id, sources)
+            .await
+            .map_err(|error| {
+                SessionError::MediaError(format!("contributing sources not set: {error}"))
+            })
+    }
+
     async fn media_quality_of(
         &self,
         exact: ExactMediaSession,

@@ -803,3 +803,107 @@ async fn the_silence_gate_sends_no_comfort_noise_to_a_leg_that_did_not_negotiate
         }
     }
 }
+
+/// LOW-6 (RFC 3550 5.1, 7.1): a conference mixer's output on a leg names
+/// the other participants as contributing sources, under the leg's own
+/// SSRC. Each leg reports the SSRC its participant sends with, which is
+/// what the mixer lists on the other legs.
+#[tokio::test]
+async fn low6_a_mixed_leg_names_the_other_participants() {
+    let controller = MediaSessionController::new();
+    let alice = leg(&controller, "low6-alice", "PCMU").await;
+    let bob = leg(&controller, "low6-bob", "PCMU").await;
+    let carol = leg(&controller, "low6-carol", "PCMA").await;
+
+    // Bob and Carol talk; the node learns their SSRCs from their legs.
+    let mut from_bob = Far {
+        ssrc: 0x0B0B_0001,
+        sequence: 1,
+        timestamp: 1_000,
+        pt: PCMU,
+        fill: FAR_A,
+    };
+    let mut from_carol = Far {
+        ssrc: 0x0CA4_0002,
+        sequence: 1,
+        timestamp: 9_000,
+        pt: PCMA,
+        fill: FAR_B,
+    };
+    from_bob.send(&bob, 4, &[]).await;
+    from_carol.send(&carol, 4, &[]).await;
+    let ssrc_of = |dialog: DialogId| {
+        let controller = &controller;
+        async move {
+            controller
+                .media_diagnostics(&dialog)
+                .await
+                .unwrap()
+                .remote_ssrc
+        }
+    };
+    assert_eq!(ssrc_of(bob.id.clone()).await, Some(0x0B0B_0001));
+    assert_eq!(ssrc_of(carol.id.clone()).await, Some(0x0CA4_0002));
+    assert_eq!(ssrc_of(alice.id.clone()).await, None, "alice sent nothing");
+
+    // Alice hears Bob and Carol mixed.
+    let observer = observe(&alice, &[PCMU, TELEPHONE_EVENT]);
+    app_audio(&controller, &alice, 50_000, 3).await;
+    controller
+        .set_contributing_sources(&alice.id, &[0x0B0B_0001, 0x0CA4_0002])
+        .await
+        .unwrap();
+    app_audio(&controller, &alice, 50_000 + 3 * FRAME, 3).await;
+    controller
+        .send_dtmf_packet(&alice.id, '1', 60)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Carol leaves the mix, then everybody does.
+    controller
+        .set_contributing_sources(&alice.id, &[0x0B0B_0001])
+        .await
+        .unwrap();
+    app_audio(&controller, &alice, 50_000 + 20 * FRAME, 3).await;
+    controller
+        .set_contributing_sources(&alice.id, &[])
+        .await
+        .unwrap();
+    app_audio(&controller, &alice, 50_000 + 23 * FRAME, 3).await;
+    let packets = finish(observer).await;
+
+    let diagnostics = controller.media_diagnostics(&alice.id).await.unwrap();
+    assert!(packets
+        .iter()
+        .all(|packet| packet.header.ssrc == diagnostics.local_ssrc));
+    assert!(diagnostics.contributing_sources.is_empty());
+    let audio: Vec<&RtpPacket> = packets
+        .iter()
+        .filter(|packet| packet.header.payload_type == PCMU)
+        .collect();
+    assert_eq!(audio.len(), 12, "{:?}", summary(&packets));
+    let lists: Vec<Vec<u32>> = audio.iter().map(|p| p.header.csrc.clone()).collect();
+    let both = vec![0x0B0B_0001, 0x0CA4_0002];
+    let expected: Vec<Vec<u32>> = [vec![], both, vec![0x0B0B_0001], vec![]]
+        .into_iter()
+        .flat_map(|list| std::iter::repeat_n(list, 3))
+        .collect();
+    assert_eq!(lists, expected);
+    assert!(audio.iter().all(
+        |packet| usize::from(packet.header.cc) == packet.header.csrc.len()
+            && packet.payload.len() == FRAME as usize
+    ));
+    let events: Vec<&RtpPacket> = packets
+        .iter()
+        .filter(|packet| packet.header.payload_type == TELEPHONE_EVENT)
+        .collect();
+    assert!(!events.is_empty());
+    assert!(
+        events.iter().all(|packet| packet.header.cc == 0),
+        "a telephone-event is not a mix"
+    );
+    assert!(controller
+        .set_contributing_sources(&DialogId::new("low6-unknown"), &[1])
+        .await
+        .is_err());
+}

@@ -595,6 +595,9 @@ struct RtpPacketSender {
     timeline: parking_lot::Mutex<OutgoingTimeline>,
     /// Keeps a relayed source's sequence gaps and order on this SSRC.
     relay_sequence: parking_lot::Mutex<relay_sequence::RelaySequence>,
+    /// The sources mixed into the media this session produces itself: the
+    /// CSRC list of its media packets (RFC 3550 section 5.1).
+    contributing: parking_lot::RwLock<Vec<RtpSsrc>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -606,6 +609,9 @@ struct SendClockAnchor {
 
 /// Static comfort-noise payload type (RFC 3389); it shares the media clock.
 const COMFORT_NOISE_PAYLOAD_TYPE: u8 = 13;
+
+/// The most contributing sources one RTP header names (RFC 3550 5.1).
+const MAX_CONTRIBUTING: usize = crate::csrc::MAX_CSRC_COUNT as usize;
 
 struct RtpPacketSenderState {
     send_buffer: BytesMut,
@@ -644,7 +650,27 @@ impl RtpPacketSender {
             send_clock: parking_lot::Mutex::new(None),
             timeline: parking_lot::Mutex::new(OutgoingTimeline::default()),
             relay_sequence: parking_lot::Mutex::new(relay_sequence::RelaySequence::default()),
+            contributing: parking_lot::RwLock::new(Vec::new()),
         }
+    }
+
+    /// See [`RtpSendHandle::set_contributing_sources`].
+    fn set_contributing_sources(&self, sources: &[RtpSsrc]) {
+        let own = self.ssrc();
+        let mut list: Vec<RtpSsrc> = Vec::with_capacity(sources.len().min(MAX_CONTRIBUTING));
+        for source in sources {
+            if list.len() == MAX_CONTRIBUTING {
+                break;
+            }
+            if *source != own && !list.contains(source) {
+                list.push(*source);
+            }
+        }
+        *self.contributing.write() = list;
+    }
+
+    fn contributing_sources(&self) -> Vec<RtpSsrc> {
+        self.contributing.read().clone()
     }
 
     /// The timestamp a new producer starting now would be sent with; see
@@ -783,6 +809,18 @@ impl RtpPacketSender {
         };
         let mut header = RtpHeader::new(payload_type, sequence, timestamp, self.ssrc());
         header.marker = marker || mapped.marker;
+        // A mixer names the sources in its mix (RFC 3550 section 5.1). That
+        // is media this session produced itself: a relayed packet is one
+        // source's own stream, and an event or comfort noise is not a mix.
+        if source_sequence.is_none()
+            && payload_type == self.media_payload_type.load(Ordering::Relaxed)
+        {
+            let contributing = self.contributing.read();
+            if !contributing.is_empty() {
+                header.csrc.clone_from(&contributing);
+                header.cc = contributing.len() as u8;
+            }
+        }
         let packet = RtpPacket::new(header, payload);
 
         debug!(
@@ -1211,6 +1249,23 @@ impl RtpSendHandle {
     /// stamped, on the same timeline as anything else the session sends.
     pub fn next_timestamp(&self) -> Option<RtpTimestamp> {
         self.packet_sender.next_timestamp()
+    }
+
+    /// Name the sources mixed into the media this session sends: a mixer
+    /// (a conference bridge) lists the SSRCs of the participants whose
+    /// audio is in the mix, as it received them (RFC 3550 sections 5.1 and
+    /// 7.1). They go out as the CSRC list of every media packet the session
+    /// produces itself, under the session's own SSRC, until the list is set
+    /// again; an empty list sends none. At most 15 are named (the first 15
+    /// given); duplicates and the session's own SSRC are left out. Relayed
+    /// packets, telephone-events and comfort noise carry no list.
+    pub fn set_contributing_sources(&self, sources: &[RtpSsrc]) {
+        self.packet_sender.set_contributing_sources(sources);
+    }
+
+    /// The CSRC list set by [`Self::set_contributing_sources`].
+    pub fn contributing_sources(&self) -> Vec<RtpSsrc> {
+        self.packet_sender.contributing_sources()
     }
 
     /// The SSRC the session sends with now. It changes only when the
@@ -2585,6 +2640,35 @@ impl RtpSession {
         self.packet_sender.ssrc()
     }
 
+    /// Name the sources mixed into the media this session sends: a mixer
+    /// (a conference bridge) lists the SSRCs of the participants whose
+    /// audio is in the mix, as it received them (RFC 3550 sections 5.1 and
+    /// 7.1). They go out as the CSRC list of every media packet the session
+    /// produces itself, under the session's own SSRC, until the list is set
+    /// again; an empty list sends none. At most 15 are named (the first 15
+    /// given); duplicates and the session's own SSRC are left out. Relayed
+    /// packets, telephone-events and comfort noise carry no list.
+    pub fn set_contributing_sources(&self, sources: &[RtpSsrc]) {
+        self.packet_sender.set_contributing_sources(sources);
+    }
+
+    /// The CSRC list set by [`Self::set_contributing_sources`].
+    pub fn contributing_sources(&self) -> Vec<RtpSsrc> {
+        self.packet_sender.contributing_sources()
+    }
+
+    /// The SSRC the peer is sending with: that of the stream a packet was
+    /// last received on. `None` until a packet arrives. This is what a
+    /// mixer lists for this participant in the CSRC of what it sends the
+    /// others ([`Self::set_contributing_sources`]).
+    pub fn remote_ssrc(&self) -> Option<RtpSsrc> {
+        self.streams
+            .iter()
+            .filter(|entry| entry.value().get_stats().packets_received > 0)
+            .max_by_key(|entry| entry.value().last_packet_time())
+            .map(|entry| *entry.key())
+    }
+
     /// SSRC collisions this session resolved and looped packets it dropped
     /// (RFC 3550 §8.2).
     ///
@@ -3180,6 +3264,129 @@ mod tests {
     fn fast_rtcp(session: &mut RtpSession) {
         session.set_bandwidth(2_000_000);
         session.set_rtcp_reduced_minimum(true);
+    }
+
+    /// LOW-6 (RFC 3550 5.1, 7.1): what a mixer sends carries the sources in
+    /// the mix as its CSRC list, at most 15, under the mixer's own SSRC.
+    /// Relayed packets and telephone-events carry none.
+    #[tokio::test]
+    async fn low6_mixed_media_names_its_contributing_sources() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ours: RtpSsrc = 0x0C5C_0001;
+        let session = RtpSession::new(RtpSessionConfig {
+            local_addr: "127.0.0.1:0".parse().unwrap(),
+            remote_addr: Some(peer.local_addr().unwrap()),
+            ssrc: Some(ours),
+            ..RtpSessionConfig::default()
+        })
+        .await
+        .unwrap();
+        let handle = session.send_handle().expect("send handle");
+        let next = || async {
+            let mut bytes = [0u8; 2048];
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut bytes))
+                .await
+                .expect("RTP from the session")
+                .unwrap();
+            RtpPacket::parse(&bytes[..n]).unwrap()
+        };
+        let audio = || Bytes::from_static(&[0x55; 160]);
+
+        // No list set: an ordinary endpoint.
+        session.send_packet(0, audio(), false).await.unwrap();
+        let plain = next().await;
+        assert_eq!((plain.header.cc, plain.header.csrc.len()), (0, 0));
+
+        // Two participants in the mix.
+        session.set_contributing_sources(&[0xAAAA_0001, 0xBBBB_0002]);
+        session.send_packet(160, audio(), false).await.unwrap();
+        let mixed = next().await;
+        assert_eq!(
+            mixed.header.ssrc, ours,
+            "the mixer sends under its own SSRC"
+        );
+        assert_eq!(mixed.header.cc, 2);
+        assert_eq!(mixed.header.csrc, vec![0xAAAA_0001, 0xBBBB_0002]);
+        assert_eq!(mixed.payload, audio(), "the payload follows the CSRC list");
+
+        // The same through the send handle, which media-core uses.
+        handle
+            .send_packet_with_pt(320, audio(), false, 0)
+            .await
+            .unwrap();
+        assert_eq!(next().await.header.csrc, vec![0xAAAA_0001, 0xBBBB_0002]);
+
+        // A telephone-event and a relayed packet are not a mix.
+        handle
+            .send_packet_with_pt(480, Bytes::from_static(&[5, 0x0A, 0, 160]), true, 101)
+            .await
+            .unwrap();
+        assert_eq!(next().await.header.cc, 0, "telephone-event");
+        handle
+            .send_relayed_packet_from(TimelineSource::new_origin(), 900, 640, audio(), false, 0)
+            .await
+            .unwrap();
+        assert_eq!(next().await.header.cc, 0, "relayed packet");
+
+        // Twenty sources, one twice and the session's own among them: the
+        // first fifteen others are named.
+        let many: Vec<RtpSsrc> = [0x1000_0001, ours, 0x1000_0001]
+            .into_iter()
+            .chain((2..20).map(|index| 0x1000_0000 + index))
+            .collect();
+        handle.set_contributing_sources(&many);
+        assert_eq!(
+            handle.contributing_sources(),
+            session.contributing_sources()
+        );
+        session.send_packet(800, audio(), false).await.unwrap();
+        let full = next().await;
+        assert_eq!(full.header.cc, 15);
+        assert_eq!(
+            full.header.csrc,
+            (1..=15)
+                .map(|index| 0x1000_0000 + index)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(full.payload, audio());
+
+        // Alone again.
+        session.set_contributing_sources(&[]);
+        session.send_packet(960, audio(), false).await.unwrap();
+        assert_eq!(next().await.header.cc, 0);
+    }
+
+    /// LOW-6: the SSRC a mixer lists for a participant is the one that
+    /// participant is sending with now.
+    #[tokio::test]
+    async fn low6_the_peers_current_ssrc_is_reported() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut session = RtpSession::new(RtpSessionConfig {
+            local_addr: "127.0.0.1:0".parse().unwrap(),
+            remote_addr: Some(peer.local_addr().unwrap()),
+            ..RtpSessionConfig::default()
+        })
+        .await
+        .unwrap();
+        let to = session.local_addr().unwrap();
+        assert_eq!(session.remote_ssrc(), None);
+        let mut events = session.subscribe();
+        for (sequence, ssrc) in [(1u16, 0x0BEE_0001u32), (2, 0x0BEE_0001), (3, 0x0BEE_0001)] {
+            let packet = RtpPacket::new(
+                RtpHeader::new(0, sequence, u32::from(sequence) * 160, ssrc),
+                Bytes::from_static(&[0x55; 160]),
+            );
+            peer.send_to(&packet.serialize().unwrap(), to)
+                .await
+                .unwrap();
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while session.remote_ssrc().is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "no stream recorded");
+            let _ = tokio::time::timeout(Duration::from_millis(50), events.recv()).await;
+        }
+        assert_eq!(session.remote_ssrc(), Some(0x0BEE_0001));
+        let _ = session.close().await;
     }
 
     /// RFC 3550 §8.2: a peer that sends with this session's own SSRC is a
