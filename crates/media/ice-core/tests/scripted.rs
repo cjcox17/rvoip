@@ -922,3 +922,154 @@ fn low_an_unknown_required_attribute_is_answered_420() {
         MessageClass::SuccessResponse
     );
 }
+
+/// Item 8a: every STUN message an agent sends ends with a FINGERPRINT that
+/// verifies, and every connectivity check and its success response carries
+/// a MESSAGE-INTEGRITY made with the right password (RFC 8445 §7.1, §7.3).
+#[test]
+fn low8a_everything_an_agent_sends_carries_fingerprint_and_integrity() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut a = Host::new(
+        "a",
+        "198.51.100.1:5004",
+        full(IceRole::Controlling, "aaaa", 10),
+    );
+    let mut b = Host::new(
+        "b",
+        "198.51.100.2:5004",
+        full(IceRole::Controlled, "bbbb", 5),
+    );
+    signal(&mut a, &mut b);
+    let passwords = [
+        ("a", a.agent.local_credentials().pwd.clone()),
+        ("b", b.agent.local_credentials().pwd.clone()),
+    ];
+    let mut sim = Sim::new(a, b);
+    // (requests, success responses, others) seen on the wire.
+    let seen = Rc::new(RefCell::new((0usize, 0usize, 0usize)));
+    let counted = Rc::clone(&seen);
+    sim.filter = Box::new(move |sender, transmit| {
+        let message = parse(&transmit.payload).expect("the agent sent valid STUN");
+        assert!(
+            message.has_fingerprint,
+            "{sender} sent a {:?} without FINGERPRINT",
+            message.class
+        );
+        let n = transmit.payload.len();
+        assert_eq!(
+            &transmit.payload[n - 8..n - 4],
+            &[0x80, 0x28, 0x00, 0x04],
+            "FINGERPRINT is the last attribute"
+        );
+        let own = &passwords
+            .iter()
+            .find(|(name, _)| *name == sender)
+            .unwrap()
+            .1;
+        let peer = &passwords
+            .iter()
+            .find(|(name, _)| *name != sender)
+            .unwrap()
+            .1;
+        let mut seen = counted.borrow_mut();
+        match message.class {
+            // A check is keyed with the password of the agent it goes to.
+            MessageClass::Request => {
+                assert!(
+                    message.verify_integrity(peer.as_bytes()),
+                    "check from {sender}"
+                );
+                seen.0 += 1;
+            }
+            // Its answer with the same key: the answering agent's own.
+            MessageClass::SuccessResponse => {
+                assert!(
+                    message.verify_integrity(own.as_bytes()),
+                    "answer from {sender}"
+                );
+                seen.1 += 1;
+            }
+            _ => seen.2 += 1,
+        }
+        true
+    });
+    assert!(
+        sim.run_until(Duration::from_secs(5), |sim| {
+            sim.a.agent.state() == IceState::Completed && sim.b.agent.state() == IceState::Completed
+        }),
+        "both agents complete"
+    );
+    // Keepalives and consent checks after completion are covered too.
+    sim.run_until(Duration::from_secs(20), |_| false);
+    let seen = seen.borrow();
+    assert!(
+        seen.0 >= 4 && seen.1 >= 4,
+        "too little traffic checked: {seen:?}"
+    );
+}
+
+/// Item 8a: a STUN message whose FINGERPRINT does not verify is dropped
+/// before anything acts on it, and so is one with anything after its
+/// FINGERPRINT. Neither is answered.
+#[test]
+fn low8a_a_bad_fingerprint_is_dropped_unanswered() {
+    use rvoip_ice_core::stun::{Attribute, StunError, StunMessage, TransactionId};
+    let local: SocketAddr = "198.51.100.5:5004".parse().unwrap();
+    let source: SocketAddr = "203.0.113.9:40000".parse().unwrap();
+    let server = creds("srvr", "server-password-of-22char");
+    let mut agent = IceAgent::new(AgentConfig::lite(server.clone()));
+    agent.add_local_candidate(Candidate::host(local, 1, 65_535));
+    let check = || {
+        StunMessage::binding(MessageClass::Request, TransactionId::random())
+            .with(Attribute::Username(format!("{}:peer", server.ufrag)))
+            .with(Attribute::Priority(1_845_501_695))
+            .with(Attribute::IceControlling(42))
+            .with(Attribute::UseCandidate)
+            .encode(Some(server.pwd.as_bytes()), true)
+    };
+
+    // The CRC itself is wrong.
+    let mut bad_crc = check();
+    let last = bad_crc.len() - 1;
+    bad_crc[last] ^= 0x01;
+    // The CRC is intact but a byte it covers changed (the HMAC value, so
+    // only the fingerprint can tell at parse time).
+    let mut bad_body = check();
+    let inside_hmac = bad_body.len() - 8 - 10;
+    bad_body[inside_hmac] ^= 0x80;
+    for (what, datagram) in [("CRC", bad_crc), ("covered byte", bad_body)] {
+        assert!(
+            matches!(
+                agent.handle_packet(Instant::now(), local, source, &datagram),
+                Err(StunError::FingerprintMismatch)
+            ),
+            "{what}"
+        );
+        assert!(agent.poll_transmit().is_none(), "{what}: it was answered");
+        assert_eq!(agent.selected_pair(), None, "{what}");
+    }
+
+    // An attribute behind FINGERPRINT: the header length says it is part of
+    // the message, so the message is not one FINGERPRINT ends.
+    let mut trailing = check();
+    trailing.extend_from_slice(&[0x00, 0x25, 0x00, 0x00]);
+    let length = (trailing.len() - 20) as u16;
+    trailing[2..4].copy_from_slice(&length.to_be_bytes());
+    assert!(agent
+        .handle_packet(Instant::now(), local, source, &trailing)
+        .is_err());
+    assert!(agent.poll_transmit().is_none());
+    assert_eq!(agent.selected_pair(), None);
+
+    // The untouched check is accepted, so the drops above were the damage.
+    agent
+        .handle_packet(Instant::now(), local, source, &check())
+        .expect("valid STUN");
+    let reply = agent.poll_transmit().expect("a reply");
+    let parsed = parse(&reply.payload).expect("reply parses");
+    assert_eq!(parsed.class, MessageClass::SuccessResponse);
+    assert!(parsed.has_fingerprint && parsed.verify_integrity(server.pwd.as_bytes()));
+    assert_eq!(agent.selected_pair(), Some((local, source)));
+}
