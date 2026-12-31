@@ -1900,6 +1900,11 @@ pub struct MediaAdapter {
     fail_media_rollback: Arc<AtomicBool>,
     #[cfg(test)]
     fail_staged_media_commit: Arc<AtomicBool>,
+    /// Every media-security failure this adapter reported, for tests that
+    /// run without an event publisher.
+    #[cfg(all(test, feature = "dtls-srtp"))]
+    media_security_failures:
+        Arc<std::sync::Mutex<Vec<(SessionId, crate::api::events::MediaSecurityFailure)>>>,
 }
 
 impl MediaAdapter {
@@ -2033,6 +2038,8 @@ impl MediaAdapter {
             fail_media_rollback: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             fail_staged_media_commit: Arc::new(AtomicBool::new(false)),
+            #[cfg(all(test, feature = "dtls-srtp"))]
+            media_security_failures: Arc::default(),
         }
     }
 
@@ -3597,6 +3604,8 @@ impl MediaAdapter {
                     &parsed_answer,
                     clock_rate,
                 ),
+                comfort_noise: audio_lists_comfort_noise(&parsed_offer)
+                    && audio_lists_comfort_noise(&parsed_answer),
                 #[cfg(feature = "dtls-srtp")]
                 dtls: staged_dtls,
                 ice: staged_ice,
@@ -3604,8 +3613,6 @@ impl MediaAdapter {
         );
 
         // Event publishing will be handled by SessionCrossCrateEventHandler
-                comfort_noise: audio_lists_comfort_noise(&parsed_offer)
-                    && audio_lists_comfort_noise(&parsed_answer),
 
         Ok(config)
     }
@@ -4090,6 +4097,7 @@ impl MediaAdapter {
                     rtcp_xr: false,
                     remote_rtcp_addr: None,
                     telephone_event: None,
+                    comfort_noise: false,
                     #[cfg(feature = "dtls-srtp")]
                     dtls: None,
                     ice: None,
@@ -4097,7 +4105,6 @@ impl MediaAdapter {
             );
             return Ok((sdp_answer, config));
         }
-                    comfort_noise: false,
 
         let signaling_only_port = self.signaling_only_local_port();
         let local_port = match signaling_only_port {
@@ -4390,6 +4397,8 @@ impl MediaAdapter {
                 rtcp_xr: sdp_requests_voip_metrics_xr(&parsed_offer),
                 remote_rtcp_addr: audio_rtcp_address(&parsed_offer, remote_ip),
                 telephone_event: select_telephone_event(&parsed_offer, &formats, clock_rate),
+                comfort_noise: audio_lists_comfort_noise(&parsed_offer)
+                    && formats.iter().any(|format| format == "13"),
                 #[cfg(feature = "dtls-srtp")]
                 dtls: staged_dtls,
                 ice: staged_ice,
@@ -4397,8 +4406,6 @@ impl MediaAdapter {
         );
 
         // Event publishing will be handled by SessionCrossCrateEventHandler
-                comfort_noise: audio_lists_comfort_noise(&parsed_offer)
-                    && formats.iter().any(|format| format == "13"),
 
         // Media flow is already represented by MediaStreamStarted above
 
@@ -4462,7 +4469,7 @@ impl MediaAdapter {
                     "DTLS-SRTP handshake failed after signaling commit: {error}"
                 );
                 adapter
-                    .publish_media_security_failure(&handle, &dialog_id)
+                    .publish_media_security_failure(&handle, &dialog_id, false)
                     .await;
             }
         });
@@ -4533,9 +4540,11 @@ impl MediaAdapter {
                     role: SetupRole::Passive,
                     expected_remote_fingerprint_sha256: established.remote_fingerprint_sha256,
                 };
-                // A failed re-handshake changes nothing: the keys of the
-                // kept association still carry the call, so it is neither
-                // reported as a security failure nor marked failed.
+                // A failed re-handshake changes nothing on this side: the
+                // keys of the kept association still carry the call. The
+                // peer may have dropped them when it started over, so the
+                // application is told (H8), with a reason that says the
+                // call was keyed before.
                 if let Err(error) = adapter
                     .run_committed_dtls_handshake(
                         &handle,
@@ -4551,6 +4560,9 @@ impl MediaAdapter {
                         session = %handle.session_id().0,
                         "the peer's new DTLS handshake did not complete; the call keeps its keys: {error}"
                     );
+                    adapter
+                        .publish_media_security_failure(&handle, &dialog_id, true)
+                        .await;
                 }
                 client_hellos.borrow_and_update();
             }
@@ -4564,6 +4576,7 @@ impl MediaAdapter {
         &self,
         handle: &SessionRegistryHandle,
         dialog_id: &DialogId,
+        rehandshake: bool,
     ) {
         let Some(diagnostics) = self.controller.media_diagnostics(dialog_id).await else {
             return;
@@ -4573,6 +4586,7 @@ impl MediaAdapter {
         // (no usable role or profile) still left the call without keys, so
         // it is reported too.
         let reason = match diagnostics.dtls.and_then(|dtls| dtls.failure) {
+            _ if rehandshake => MediaSecurityFailure::Rehandshake,
             Some(rvoip_media_core::relay::DtlsFailure::Timeout) => MediaSecurityFailure::Timeout,
             Some(rvoip_media_core::relay::DtlsFailure::Handshake) => {
                 MediaSecurityFailure::Handshake
@@ -4595,8 +4609,13 @@ impl MediaAdapter {
                 .map_or("none", crate::adapters::ice_adapter::address_kind),
             dtls_before_handshake = diagnostics.dtls_datagrams_before_handshake.unwrap_or(0),
             dtls_forwarded = diagnostics.receive.dtls_forwarded,
-            "DTLS-SRTP keying failed after the offer/answer committed; the call has no media"
+            "DTLS-SRTP keying failed after the offer/answer committed"
         );
+        #[cfg(all(test, feature = "dtls-srtp"))]
+        self.media_security_failures
+            .lock()
+            .expect("media security failure log")
+            .push((handle.session_id().clone(), reason));
         let event = Event::MediaSecurityFailed {
             call_id: handle.session_id().clone(),
             reason,
@@ -4777,6 +4796,7 @@ impl MediaAdapter {
             exact_media,
             previous_config,
             previous_telephone_event: self.controller.telephone_event(&dialog_id).await,
+            previous_comfort_noise: self.controller.comfort_noise_negotiated(&dialog_id),
             srtp_rollback: None,
             stable_local_direction: staged.stable_local_direction,
         };
@@ -4796,7 +4816,6 @@ impl MediaAdapter {
                 &dialog_id,
                 &staged.config,
                 staged.rtcp_mux,
-            previous_comfort_noise: self.controller.comfort_noise_negotiated(&dialog_id),
                 staged.rtcp_xr,
                 staged.remote_rtcp_addr,
             )
@@ -4811,6 +4830,9 @@ impl MediaAdapter {
                         "Failed to apply the negotiated telephone-event mapping: {error}"
                     ))
                 })?;
+            // Comfort noise goes only to a peer that listed it.
+            self.controller
+                .set_comfort_noise_negotiated(&dialog_id, staged.comfort_noise);
 
             if let Some((_, pair)) = self.negotiated_srtp.remove(&negotiation_key) {
                 let suite = pair.suite;
@@ -4830,9 +4852,6 @@ impl MediaAdapter {
                 }
             }
 
-            // Comfort noise goes only to a peer that listed it.
-            self.controller
-                .set_comfort_noise_negotiated(&dialog_id, staged.comfort_noise);
             #[cfg(test)]
             if lower.srtp_rollback.is_some()
                 && self
@@ -5142,6 +5161,10 @@ impl MediaAdapter {
                 rollback_failures.push("telephone-event");
             }
         }
+        if let Some(previous) = lower.previous_comfort_noise {
+            self.controller
+                .set_comfort_noise_negotiated(&dialog_id, previous);
+        }
         let stable_direction = match lower.stable_local_direction {
             crate::types::MediaDirection::SendRecv => {
                 rvoip_media_core::types::MediaDirection::SendRecv
@@ -5161,10 +5184,6 @@ impl MediaAdapter {
             .set_media_direction(&dialog_id, stable_direction)
             .await
             .is_err()
-        if let Some(previous) = lower.previous_comfort_noise {
-            self.controller
-                .set_comfort_noise_negotiated(&dialog_id, previous);
-        }
         {
             rollback_failures.push("direction");
         }
@@ -7639,6 +7658,8 @@ impl Clone for MediaAdapter {
             fail_media_rollback: self.fail_media_rollback.clone(),
             #[cfg(test)]
             fail_staged_media_commit: self.fail_staged_media_commit.clone(),
+            #[cfg(all(test, feature = "dtls-srtp"))]
+            media_security_failures: self.media_security_failures.clone(),
         }
     }
 }
@@ -9678,27 +9699,6 @@ mod sdp_format_tests {
         );
     }
 
-    /// H6: Opus is framed at 20 ms; offers and answers say so.
-    #[cfg(feature = "opus")]
-    #[tokio::test]
-    async fn h6_opus_offers_and_answers_carry_ptime_20() {
-        let (mut adapter, _controller, session_id) = s8_leg("h6-ptime", 37_000).await;
-        adapter.set_offered_codecs(vec![111, 101]);
-        let offer = adapter
-            .generate_local_sdp(&session_id)
-            .await
-            .expect("local offer");
-        assert!(offer.contains("a=ptime:20"), "offer without ptime: {offer}");
-
-        let (mut adapter, _controller, session_id) = s8_leg("h6-ptime-answer", 37_200).await;
-        adapter.set_offered_codecs(vec![111, 101]);
-        let remote = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
-m=audio 40000 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n";
-        let (answer, _) = adapter
-            .negotiate_sdp_as_uas(&session_id, remote)
-            .await
-            .expect("opus offer");
-        assert!(
     /// Item 8c: comfort noise is sent to a leg only when the peer listed
     /// payload type 13 and this endpoint answered it. The local switch
     /// alone does not make a leg take it.
@@ -9747,6 +9747,27 @@ m=audio 40000 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n";
         }
     }
 
+    /// H6: Opus is framed at 20 ms; offers and answers say so.
+    #[cfg(feature = "opus")]
+    #[tokio::test]
+    async fn h6_opus_offers_and_answers_carry_ptime_20() {
+        let (mut adapter, _controller, session_id) = s8_leg("h6-ptime", 37_000).await;
+        adapter.set_offered_codecs(vec![111, 101]);
+        let offer = adapter
+            .generate_local_sdp(&session_id)
+            .await
+            .expect("local offer");
+        assert!(offer.contains("a=ptime:20"), "offer without ptime: {offer}");
+
+        let (mut adapter, _controller, session_id) = s8_leg("h6-ptime-answer", 37_200).await;
+        adapter.set_offered_codecs(vec![111, 101]);
+        let remote = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+m=audio 40000 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n";
+        let (answer, _) = adapter
+            .negotiate_sdp_as_uas(&session_id, remote)
+            .await
+            .expect("opus offer");
+        assert!(
             answer.contains("a=ptime:20"),
             "answer without ptime: {answer}"
         );
@@ -13040,6 +13061,7 @@ a=rtpmap:101 telephone-event/8000\r\n";
             rtcp_xr: false,
             remote_rtcp_addr: None,
             telephone_event: Some(Default::default()),
+            comfort_noise: false,
             #[cfg(feature = "dtls-srtp")]
             dtls: None,
             ice: None,
@@ -13061,7 +13083,6 @@ a=rtpmap:101 telephone-event/8000\r\n";
                 rid_extension_id: None,
                 mid_extension_id: None,
                 local_ssrc: Some(ssrc),
-            comfort_noise: false,
                 remote_ssrcs: Vec::new(),
                 content: None,
             }]
@@ -13240,6 +13261,7 @@ a=rtpmap:101 telephone-event/8000\r\n";
             rtcp_xr: false,
             remote_rtcp_addr: None,
             telephone_event: Some(Default::default()),
+            comfort_noise: false,
             #[cfg(feature = "dtls-srtp")]
             dtls: None,
             ice: None,
@@ -13261,7 +13283,6 @@ a=rtpmap:101 telephone-event/8000\r\n";
         working.lifecycle_handle = Some(generation_b.clone());
         adapter
             .finalize_prepared_media_negotiation_lane_owned(&mut working, prepared)
-            comfort_noise: false,
             .await
             .expect_err("stale prepared authority must fail closed");
 
@@ -13350,6 +13371,7 @@ a=rtpmap:101 telephone-event/8000\r\n";
                 rtcp_xr: false,
                 remote_rtcp_addr: None,
                 telephone_event: Some(Default::default()),
+                comfort_noise: false,
                 #[cfg(feature = "dtls-srtp")]
                 dtls: None,
                 ice: None,
@@ -13371,7 +13393,6 @@ a=rtpmap:101 telephone-event/8000\r\n";
         assert_eq!(working.media_security, None);
 
         let after = controller
-                comfort_noise: false,
             .get_session_info(&dialog_id)
             .await
             .expect("restored lower media");
@@ -13555,6 +13576,7 @@ a=rtpmap:101 telephone-event/8000\r\n";
                 rtcp_xr: false,
                 remote_rtcp_addr: None,
                 telephone_event: Some(Default::default()),
+                comfort_noise: false,
                 #[cfg(feature = "dtls-srtp")]
                 dtls: None,
                 ice: None,
@@ -13576,7 +13598,6 @@ a=rtpmap:101 telephone-event/8000\r\n";
                 if detail.contains("media was quarantined") && detail.contains("injected")
         ));
         assert_eq!(working.media_session_id, None);
-                comfort_noise: false,
         assert!(!working.media_session_ready);
         assert_eq!(working.media_security, None);
         assert!(
@@ -14187,6 +14208,19 @@ a=rtpmap:101 telephone-event/8000\r\n";
             answer
         }
 
+        /// The media-security failures reported for this call so far.
+        #[cfg(feature = "dtls-srtp")]
+        fn media_security_failures(&self) -> Vec<crate::api::events::MediaSecurityFailure> {
+            self.adapter
+                .media_security_failures
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(session, _)| *session == self.session_id)
+                .map(|(_, reason)| *reason)
+                .collect()
+        }
+
         #[cfg(feature = "dtls-srtp")]
         async fn dtls_state(&self) -> Option<rvoip_media_core::relay::DtlsState> {
             self.controller
@@ -14777,6 +14811,14 @@ a=rtpmap:101 telephone-event/8000\r\n";
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         srtp_flows(&browser, &browser.keys, 1_100).await;
+        // H8: the application is told, with the reason that says this side
+        // still has keys. A peer that really started over has none.
+        let reported = browser.call.media_security_failures();
+        assert_eq!(
+            reported,
+            vec![crate::api::events::MediaSecurityFailure::Rehandshake],
+            "a failed re-handshake must be reported once"
+        );
 
         let keys = tokio::time::timeout(
             Duration::from_secs(8),
@@ -14791,6 +14833,47 @@ a=rtpmap:101 telephone-event/8000\r\n";
         .expect("the new handshake completes");
         browser.call.await_dtls_connected().await;
         srtp_flows(&browser, &keys, 1_300).await;
+        browser.call.hang_up().await;
+    }
+
+    /// H8: a new association the peer asks for mid-call (a re-offer with a
+    /// new certificate and new ICE credentials, as after an ICE restart)
+    /// whose handshake never completes is reported like a first handshake
+    /// that fails. The association before it reported nothing.
+    #[cfg(feature = "dtls-srtp")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn h8_a_failed_handshake_for_a_new_association_is_reported() {
+        let mut browser = browser_call("dtls-new-association-fails", 33_300).await;
+        assert!(browser.call.media_security_failures().is_empty());
+        let identity = rvoip_rtp_core::dtls_srtp::generate_identity().expect("identity");
+        let credentials = rvoip_ice_core::Credentials::generate();
+        let restart = browser_offer(
+            browser.peer_addr,
+            Some(&credentials),
+            &identity.fingerprint_sha256,
+            2,
+            "sendrecv",
+        );
+        let answer = browser.call.accept_offer(&restart).await;
+        assert_ne!(
+            sdp_attribute(&answer, "ice-ufrag"),
+            sdp_attribute(&browser.answer, "ice-ufrag"),
+            "the re-offer restarted ICE: {answer}"
+        );
+        // The peer never sends its ClientHello for the new association.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while browser.call.media_security_failures().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a handshake that never completed was not reported (state {:?})",
+                browser.call.dtls_state().await
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(
+            browser.call.media_security_failures(),
+            vec![crate::api::events::MediaSecurityFailure::Timeout]
+        );
         browser.call.hang_up().await;
     }
 
