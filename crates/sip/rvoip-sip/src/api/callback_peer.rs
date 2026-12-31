@@ -2619,7 +2619,10 @@ impl<H: CallHandler> CallbackPeer<H> {
                     handler.on_auth_retrying(call_id, status_code, realm).await;
                 }
 
-                Event::SessionRefreshed { .. }
+                // CallbackPeer has no redirect hook; the terminal
+                // `CallFailed(3xx)` that follows reaches `on_call_failed`.
+                Event::CallRedirected { .. }
+                | Event::SessionRefreshed { .. }
                 | Event::SessionRefreshFailed { .. }
                 | Event::CallMuted { .. }
                 | Event::CallUnmuted { .. }

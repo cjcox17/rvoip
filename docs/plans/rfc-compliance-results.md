@@ -29,3 +29,83 @@ the same link). Nothing inside `dimpl` was changed.
 - Commands: `cargo test -p rvoip-sip-dialog --lib s1_` → exit 101 before
   (2 passed, 1 failed), exit 0 after (3 passed).
 - Live test: a forged in-dialog INVITE sent straight to a node gets 481.
+
+## S6: any parse error closes the stream connection (fixed)
+
+- Failing tests (unchanged code):
+  - `transport::tls::inbound_framing_tests::s6_tls_framed_but_unparseable_message_does_not_poison_the_stream`
+    → `a framed but unparseable message must not close the connection: Err(failed to parse SIP message)`.
+  - `transport::tcp::tests::s6_tcp_bad_message_gets_400_and_the_connection_survives`
+    → `the connection was closed instead of answering 400`.
+- Fix: (1) `sip-core` `framing::recover_stream_frame_after_syntax_error`
+  returns the message boundary when the header block has a bad line but
+  exactly one well-formed Content-Length (never when a bad line could be a
+  length header, never for size/length errors). (2) TLS and TCP readers
+  consume exactly that message, answer `400 Bad Request` built from the raw
+  Via/From/To/Call-ID/CSeq lines (`transport/stream_reject.rs`; no answer to
+  a response or an ACK), and keep the connection. Parser rejections of a
+  correctly framed message get the same treatment. Unframeable input (no or
+  duplicate/invalid Content-Length, over-long line, oversize) still closes.
+  16 rejected messages in a row close the connection.
+- Files: `crates/sip/sip-core/src/framing.rs`,
+  `crates/sip/sip-transport/src/transport/{mod.rs,stream_reject.rs,tls/mod.rs,tcp/connection.rs,tcp/mod.rs}`.
+- Commit: `f059f271`.
+- Commands: `cargo test -p rvoip-sip-transport --lib s6_` → exit 101 before
+  (0 passed, 2 failed); `cargo test -p rvoip-sip-transport` → exit 0 after
+  (lib 151 passed); `cargo test -p rvoip-sip-core --lib framing` → 11 passed.
+- Not verified: the TLS reader loop's 400 write is covered at the
+  frame-parser level and by the shared helper, not by a TLS socket test (the
+  TCP path has the socket test). WebSocket is message-framed and unchanged.
+- Live test: send one request with a colon-less header line over the
+  edge-to-node TLS connection; expect 400 and later calls on the same
+  connection to work.
+
+## S2 + M11: 3xx redirects followed with no checks (fixed)
+
+- Failing test (unchanged behaviour, i.e. automatic following on):
+  `redirect_not_followed_by_default::default_config_does_not_follow_302_and_reports_targets_to_the_app`
+  → `assertion left == right failed: a 3xx must not be followed automatically by default  left: 1 right: 0`.
+- Fix: new `Config::follow_redirects` (default `false`). With it off, a 3xx
+  to an initial INVITE publishes `Event::CallRedirected` and then ends the
+  attempt through the normal failure path (`CallFailed` with the 3xx status);
+  no request is sent to any Contact target. `true` restores the old follow
+  (max 5 hops) for plain user agents; `tests/redirect_follow.rs` opts in.
+- What I treated as M11: the 3xx Contact list was used raw, in header order.
+  `ordered_redirect_targets` now keeps only parseable `sip:`/`sips:` URIs,
+  orders by q-value (highest first), de-duplicates and caps the list at 10
+  (`MAX_REDIRECT_TARGETS`), for both the event and the opt-in follower.
+- Files: `crates/sip/rvoip-sip/src/api/{events.rs,unified.rs,callback_peer.rs}`,
+  `src/adapters/session_event_handler.rs` (signalling adapter),
+  `tests/redirect_not_followed_by_default.rs`, `tests/redirect_follow.rs`.
+- Commands: `cargo test -p rvoip-sip --test redirect_not_followed_by_default`
+  → exit 101 before; `cargo test -p rvoip-sip --test redirect_not_followed_by_default --test redirect_follow`
+  → exit 0 after (1 + 4 passed).
+- Live test: a carrier/phone answering 302 → node gets the event, applies
+  routing; nothing is dialled by rvoip itself.
+
+## For builder D
+
+### S2: redirect event and switch
+
+- `rvoip_sip::api::unified::Config::follow_redirects: bool`, default `false`.
+  Builder: `Config::with_follow_redirects(bool)`. Leave it `false` on the node.
+- New variant on `rvoip_sip::Event` (`rvoip_sip::api::events::Event`):
+
+  ```rust
+  Event::CallRedirected {
+      call_id: CallId,        // the outgoing leg that got the 3xx
+      status_code: u16,       // 300..=399
+      targets: Vec<String>,   // sip:/sips: URIs, highest q first, deduped, <= 10
+  }
+  ```
+
+  `rvoip_sip::api::events::MAX_REDIRECT_TARGETS: usize = 10`.
+- Ordering: `CallRedirected` is published first; `CallFailedDetailed` and a
+  terminal `CallFailed { call_id, status_code: <same 3xx>, reason: "Redirected" }`
+  always follow for the same `call_id`. A 3xx with no usable Contact gives no
+  `CallRedirected`, only `CallFailed(3xx)`.
+- `Event` gained a variant: an exhaustive `match` on `rvoip_sip::Event` in
+  sudosip (`crates/sudosip-sip/src/events.rs` `map_rvoip_event`) needs an arm.
+- `targets` are untrusted peer input. Apply the caller's normal routing and
+  permission rules to a target as if the caller had dialled it; rvoip sends
+  nothing to it.

@@ -2019,6 +2019,18 @@ pub struct Config {
     /// final response path.
     pub fast_auto_accept_incoming_calls: bool,
 
+    /// Whether the UAC follows a 3xx answer to an initial INVITE on its own
+    /// (RFC 3261 §8.1.3.4).
+    ///
+    /// Default: `false`. A 3xx is then surfaced as
+    /// [`crate::api::events::Event::CallRedirected`] (status and Contact
+    /// targets) followed by a terminal `CallFailed` with the 3xx status, and
+    /// no request is sent to any target: the application applies its own
+    /// routing and permission rules and places a new call if the target is
+    /// allowed. Set to `true` only for a plain user agent that may call
+    /// whatever its server points it at.
+    pub follow_redirects: bool,
+
     /// Whether an inbound in-dialog INFO is delivered, with its response
     /// capability, on the ordinary [`UnifiedCoordinator::events`] stream
     /// (and never to a control owner claimed with
@@ -3302,6 +3314,7 @@ impl std::fmt::Debug for Config {
                 "fast_auto_accept_incoming_calls",
                 &self.fast_auto_accept_incoming_calls,
             )
+            .field("follow_redirects", &self.follow_redirects)
             .field("public_info_responses", &self.public_info_responses)
             .field("cancellation_timeout_secs", &self.cancellation_timeout_secs)
             .field(
@@ -3516,6 +3529,7 @@ impl Config {
             auto_180_ringing: true,
             auto_100_trying: true,
             fast_auto_accept_incoming_calls: false,
+            follow_redirects: false,
             public_info_responses: false,
             setup_teardown_timeout_secs: Self::DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS,
             cancellation_timeout_secs: None,
@@ -3659,6 +3673,7 @@ impl Config {
             auto_180_ringing: true,
             auto_100_trying: true,
             fast_auto_accept_incoming_calls: false,
+            follow_redirects: false,
             public_info_responses: false,
             setup_teardown_timeout_secs: Self::DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS,
             cancellation_timeout_secs: None,
@@ -4712,6 +4727,13 @@ impl Config {
     /// this option sends the final answer before app callbacks run.
     pub fn with_fast_auto_accept_incoming_calls(mut self, enabled: bool) -> Self {
         self.fast_auto_accept_incoming_calls = enabled;
+        self
+    }
+
+    /// Enable or disable automatic following of 3xx redirects. See
+    /// [`Config::follow_redirects`].
+    pub fn with_follow_redirects(mut self, enabled: bool) -> Self {
+        self.follow_redirects = enabled;
         self
     }
 
@@ -10187,6 +10209,7 @@ impl UnifiedCoordinator {
             .set_app_event_publisher(app_event_publisher.clone())
             .await;
         let fast_auto_accept_incoming_calls = config.fast_auto_accept_incoming_calls;
+        let follow_redirects = config.follow_redirects;
         let fast_auto_accept_queue_capacity = config.incoming_call_channel_capacity;
         let server_call_admission_limit = config.server_call_admission_limit;
         let server_call_admission_soft_limit = config.server_call_admission_soft_limit;
@@ -10277,6 +10300,7 @@ impl UnifiedCoordinator {
                 fast_auto_accept_incoming_calls,
                 fast_auto_accept_queue_capacity,
             )
+            .with_follow_redirects(follow_redirects)
             .with_server_call_admission(
                 server_call_admission_limit,
                 server_call_admission_soft_limit,

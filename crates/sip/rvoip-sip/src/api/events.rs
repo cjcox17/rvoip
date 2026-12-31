@@ -574,6 +574,26 @@ pub enum Event {
     /// [`Event::CallFailed`] discards.
     CallFailedDetailed(crate::api::incoming::IncomingResponse),
 
+    /// The peer answered our initial INVITE with a 3xx redirect (RFC 3261
+    /// §8.1.3.4) and automatic following is off
+    /// ([`crate::api::unified::Config::follow_redirects`] is `false`, the
+    /// default). The stack does **not** contact any target itself: the
+    /// application decides whether a target may be dialled under its own
+    /// routing rules and, if so, places a new call. A terminal
+    /// [`Event::CallFailed`] with the same 3xx `status_code` always follows
+    /// for this `call_id`.
+    CallRedirected {
+        /// Session identifier of the redirected outgoing call.
+        call_id: CallId,
+        /// The 3xx status (300, 301, 302, 305, 380).
+        status_code: u16,
+        /// `sip:`/`sips:` Contact URIs from the 3xx, highest q-value first,
+        /// de-duplicated and capped at
+        /// [`MAX_REDIRECT_TARGETS`](crate::api::events::MAX_REDIRECT_TARGETS).
+        /// Untrusted peer input: validate before dialling.
+        targets: Vec<String>,
+    },
+
     /// Caller cancelled before the call was answered (RFC 3261 §15.1.2 —
     /// 487 Request Terminated following CANCEL). Distinct from `CallFailed`
     /// so UIs can render "missed call" rather than "call rejected".
@@ -1126,6 +1146,15 @@ impl std::fmt::Debug for Event {
                 .debug_tuple("CallFailedDetailed")
                 .field(response)
                 .finish(),
+            Self::CallRedirected {
+                status_code,
+                targets,
+                ..
+            } => formatter
+                .debug_struct("CallRedirected")
+                .field("status_code", status_code)
+                .field("target_count", &targets.len())
+                .finish(),
             Self::CallCancelled { .. } => formatter.write_str("CallCancelled"),
             Self::SessionRefreshed { expires_secs, .. } => formatter
                 .debug_struct("SessionRefreshed")
@@ -1397,6 +1426,10 @@ impl std::fmt::Debug for Event {
     }
 }
 
+/// Upper bound on the Contact targets a 3xx may hand to the application or
+/// to the automatic follower. Extra targets are dropped.
+pub const MAX_REDIRECT_TARGETS: usize = 10;
+
 impl Event {
     /// Get the call ID associated with this event (if any)
     pub fn call_id(&self) -> Option<&CallId> {
@@ -1409,6 +1442,7 @@ impl Event {
             | Event::CallEnded { call_id, .. }
             | Event::CallFailed { call_id, .. }
             | Event::CallCancelled { call_id, .. }
+            | Event::CallRedirected { call_id, .. }
             | Event::SessionRefreshed { call_id, .. }
             | Event::SessionRefreshFailed { call_id, .. }
             | Event::CallAuthRetrying { call_id, .. }
@@ -1479,6 +1513,7 @@ impl Event {
                 | Event::CallEnded { .. }
                 | Event::CallFailed { .. }
                 | Event::CallCancelled { .. }
+                | Event::CallRedirected { .. }
                 | Event::CallProgressDetailed(_)
                 | Event::CallEstablishedDetailed(_)
                 | Event::CallFailedDetailed(_)
