@@ -120,6 +120,9 @@ pub(crate) struct OutgoingTimeline {
 pub(crate) struct Mapped {
     pub timestamp: RtpTimestamp,
     pub marker: bool,
+    /// The packet started its source afresh on the stream's timeline: a
+    /// new source, or one whose clock was reset.
+    pub reanchored: bool,
 }
 
 /// `a` is at or after `b` on a wrapping RTP clock.
@@ -238,6 +241,7 @@ impl OutgoingTimeline {
                 return Mapped {
                     timestamp: timestamp.wrapping_add(media.offset),
                     marker: false,
+                    reanchored: false,
                 };
             }
             // The source's clock stepped back: a reset, not reordering.
@@ -261,6 +265,7 @@ impl OutgoingTimeline {
         Mapped {
             timestamp: output,
             marker: talkspurt,
+            reanchored: false,
         }
     }
 
@@ -305,6 +310,7 @@ impl OutgoingTimeline {
         Mapped {
             timestamp: output,
             marker: true,
+            reanchored: true,
         }
     }
 
@@ -315,6 +321,7 @@ impl OutgoingTimeline {
                 return Mapped {
                     timestamp: event.output,
                     marker: false,
+                    reanchored: false,
                 };
             }
         }
@@ -357,6 +364,7 @@ impl OutgoingTimeline {
         Mapped {
             timestamp: output,
             marker: false,
+            reanchored: false,
         }
     }
 }

@@ -12389,6 +12389,25 @@ impl UnifiedCoordinator {
         self.media_adapter.media_quality_exact(handle).await
     }
 
+    /// Name the sources mixed into the audio the application sends on
+    /// `session`: a conference lists, on each participant's leg, the SSRCs
+    /// of the other participants whose audio is in the mix that leg gets.
+    /// A participant's SSRC is
+    /// [`MediaDiagnostics::remote_ssrc`](crate::MediaDiagnostics) of its own
+    /// leg. They are sent as the CSRC list of the leg's audio packets
+    /// (RFC 3550 5.1), under the leg's own SSRC, until set again; an empty
+    /// list sends none (the default). At most 15 are named. Bridged
+    /// packets, telephone-events and comfort noise carry no list.
+    pub async fn set_contributing_sources(
+        &self,
+        session: &SessionId,
+        sources: &[u32],
+    ) -> Result<()> {
+        self.media_adapter
+            .set_contributing_sources(session, sources)
+            .await
+    }
+
     /// Snapshot one call's media plumbing for diagnosis; see
     /// [`crate::MediaDiagnostics`]. `None` when the call has no media session.
     pub async fn media_diagnostics(&self, session: &SessionId) -> Option<crate::MediaDiagnostics> {

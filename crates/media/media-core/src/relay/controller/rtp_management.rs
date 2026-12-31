@@ -294,8 +294,8 @@ impl MediaSessionController {
             .await
             .ok_or_else(|| Error::session_not_found(dialog_id.as_str()))?;
 
-        let transmitter =
-            DtmfTransmitter::with_clock_rate(rtp_session, self.negotiated_clock_rate(dialog_id));
+        let format = self.telephone_event_of(dialog_id, &rtp_session).await?;
+        let transmitter = DtmfTransmitter::with_format(rtp_session, format);
         let _handle = transmitter.send_digit(digit, duration_ms);
         // Drop the handle — fire-and-forget. The schedule runs to
         // completion in the background and logs any wire-level send
@@ -307,16 +307,40 @@ impl MediaSessionController {
         Ok(())
     }
 
-    /// The RTP clock rate this dialog negotiated, or 8000 if it has none.
+    /// M5: the telephone-event mapping to send a digit with, or an error
+    /// when the leg negotiated none (the caller then signals the digit
+    /// another way, such as SIP INFO).
     ///
-    /// RFC 4733 events share the audio stream's SSRC and therefore its
-    /// timestamp clock, so a wideband session's tone durations are counted at
-    /// 16 kHz. Reading it from the codec runtime rather than assuming keeps
-    /// AMR-WB's tones the length they claim to be.
-    fn negotiated_clock_rate(&self, dialog_id: &DialogId) -> u32 {
-        self.codec_runtimes
-            .get(dialog_id)
-            .map_or(8_000, |entry| entry.value().format.clock_rate)
+    /// A dialog whose mapping was never set ([`Self::set_telephone_event`])
+    /// sends on the default payload type with durations in the audio
+    /// codec's clock: RFC 4733 events share the audio stream's SSRC and
+    /// timestamp clock, so an AMR-WB session counts at 16 kHz.
+    async fn telephone_event_of(
+        &self,
+        dialog_id: &DialogId,
+        rtp_session: &Arc<tokio::sync::Mutex<rvoip_rtp_core::RtpSession>>,
+    ) -> Result<rvoip_rtp_core::transport::TelephoneEventFormat> {
+        let configured = self.telephone_events.contains_key(dialog_id);
+        let transport = rtp_session.lock().await.transport();
+        let format = match transport
+            .as_any()
+            .downcast_ref::<rvoip_rtp_core::transport::UdpRtpTransport>()
+        {
+            Some(udp) => udp.telephone_event().ok_or_else(|| {
+                Error::config("telephone-event was not negotiated on this leg".to_string())
+            })?,
+            None => Default::default(),
+        };
+        if configured {
+            return Ok(format);
+        }
+        Ok(rvoip_rtp_core::transport::TelephoneEventFormat {
+            clock_rate: self
+                .codec_runtimes
+                .get(dialog_id)
+                .map_or(8_000, |entry| entry.value().format.clock_rate),
+            ..format
+        })
     }
 
     /// Send a bounded RFC 4733 sequence with non-overlapping tones.
@@ -339,7 +363,8 @@ impl MediaSessionController {
             .get_rtp_session(dialog_id)
             .await
             .ok_or_else(|| Error::session_not_found(dialog_id.as_str()))?;
-        DtmfTransmitter::with_clock_rate(rtp_session, self.negotiated_clock_rate(dialog_id))
+        let format = self.telephone_event_of(dialog_id, &rtp_session).await?;
+        DtmfTransmitter::with_format(rtp_session, format)
             .send_sequence(digits, duration_ms, inter_digit_ms)
             .await
     }
@@ -478,8 +503,88 @@ impl MediaSessionController {
         Ok(())
     }
 
+    /// M5: set the RFC 4733 telephone-event mapping a dialog's SDP agreed
+    /// (payload type and clock rate), or `None` when it agreed none.
+    ///
+    /// Events are recognised on that payload type and no other, their
+    /// duration is read and written in that clock, and
+    /// [`Self::send_dtmf_packet`] sends on it. With `None` nothing received
+    /// is read as an event and `send_dtmf_packet` fails, so the application
+    /// can fall back to SIP INFO. A dialog this was never called for has
+    /// the default, `101 telephone-event/8000`.
+    pub async fn set_telephone_event(
+        &self,
+        dialog_id: &DialogId,
+        format: Option<rvoip_rtp_core::transport::TelephoneEventFormat>,
+    ) -> Result<()> {
+        let transport = self
+            .ice_transport(dialog_id)
+            .await
+            .ok_or_else(|| Error::session_not_found(dialog_id.as_str()))?;
+        let udp = transport
+            .as_any()
+            .downcast_ref::<rvoip_rtp_core::transport::UdpRtpTransport>()
+            .ok_or_else(|| {
+                Error::config("telephone-event needs a UDP RTP transport".to_string())
+            })?;
+        udp.set_telephone_event(format);
+        self.telephone_events.insert(dialog_id.clone(), format);
+        Ok(())
+    }
+
+    /// The RTCP CNAME of a dialog's endpoint
+    /// ([`MediaDiagnostics::rtcp_cname`](super::MediaDiagnostics::rtcp_cname)).
+    /// `None` when the dialog has no media session.
+    pub async fn rtcp_cname(&self, dialog_id: &DialogId) -> Option<String> {
+        let session = self.get_rtp_session(dialog_id).await?;
+        let cname = session.lock().await.cname();
+        Some(cname)
+    }
+
+    /// LOW-6: name the sources mixed into the audio this dialog is sent: a
+    /// conference lists, for each participant, the SSRCs of the *other*
+    /// participants whose audio is in the mix it gets
+    /// ([`MediaDiagnostics::remote_ssrc`](super::MediaDiagnostics::remote_ssrc)
+    /// of their legs). They go out as the CSRC list (RFC 3550 5.1) of the
+    /// audio the application sends on the dialog, under the dialog's own
+    /// SSRC, until set again; an empty list sends none. At most 15 are
+    /// named. Bridged (relayed) packets, telephone-events and comfort noise
+    /// carry no list.
+    pub async fn set_contributing_sources(
+        &self,
+        dialog_id: &DialogId,
+        sources: &[u32],
+    ) -> Result<()> {
+        let session = self
+            .get_rtp_session(dialog_id)
+            .await
+            .ok_or_else(|| Error::session_not_found(dialog_id.as_str()))?;
+        session.lock().await.set_contributing_sources(sources);
+        Ok(())
+    }
+
+    /// M5: the telephone-event mapping of a dialog: `Some(None)` when its
+    /// SDP agreed none, `None` when the dialog has no media session.
+    pub async fn telephone_event(
+        &self,
+        dialog_id: &DialogId,
+    ) -> Option<Option<rvoip_rtp_core::transport::TelephoneEventFormat>> {
+        let transport = self.ice_transport(dialog_id).await?;
+        Some(
+            match transport
+                .as_any()
+                .downcast_ref::<rvoip_rtp_core::transport::UdpRtpTransport>()
+            {
+                Some(udp) => udp.telephone_event(),
+                None => Some(Default::default()),
+            },
+        )
+    }
+
     /// Set the payload type a dialog's SDP mapped to RFC 4733
-    /// telephone-event: events are recognised and sent on it.
+    /// telephone-event: events are recognised and sent on it. The clock
+    /// rate stays what it was (8 kHz unless [`Self::set_telephone_event`]
+    /// set another); prefer that method.
     pub async fn set_telephone_event_payload_type(
         &self,
         dialog_id: &DialogId,
@@ -496,6 +601,8 @@ impl MediaSessionController {
                 Error::config("telephone-event needs a UDP RTP transport".to_string())
             })?;
         udp.set_telephone_event_payload_type(payload_type);
+        self.telephone_events
+            .insert(dialog_id.clone(), udp.telephone_event());
         Ok(())
     }
 
@@ -1018,12 +1125,13 @@ impl MediaSessionController {
         // audio normally, suppress it (a recent CN packet already
         // covers this silence run), or emit one PT 13 CN packet now
         // and then suppress.
-        if crate::relay::controller::cn_gate::supports_rfc3389_comfort_noise(
+        if crate::relay::controller::cn_gate::leg_takes_comfort_noise(
+            self.comfort_noise_enabled
+                .load(std::sync::atomic::Ordering::Relaxed),
+            &self.comfort_noise_legs,
+            dialog_id,
             &codec_runtime.format.name,
-        ) && self
-            .comfort_noise_enabled
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        ) {
             // Build (or retrieve) the per-dialog gate. The gate's
             // CnTransmitter shares this dialog's RtpSession arc so PT
             // 13 packets ride the existing SSRC + timestamp cursor.

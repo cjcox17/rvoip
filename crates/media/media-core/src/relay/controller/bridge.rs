@@ -63,12 +63,6 @@ use super::codec_runtime::normalized_codec_name;
 use super::types::{MediaConfig, NEGOTIATED_FMTP_PARAMETER};
 use super::{MediaSessionController, TranscodeInput, TranscodeInputs, RTP_REORDER_MAX_PACKETS};
 
-/// RFC 4733 telephone-event payload type. Both legs of a bridged call
-/// advertise it at the 8 kHz telephone-event clock, so in transcode mode these
-/// packets are relayed with their payload unchanged instead of being decoded
-/// as audio.
-pub(super) const TELEPHONE_EVENT_PAYLOAD_TYPE: u8 = 101;
-
 /// How a bridge moves payloads between its two legs.
 ///
 /// [`BridgeMode::Relay`] forwards RTP payloads byte-for-byte (the historical
@@ -283,8 +277,10 @@ impl MediaSessionController {
     /// direction decodes with the *source* leg's negotiated codec, converts the
     /// decoded PCM to the *destination* leg's negotiated rate/channel shape,
     /// and re-encodes with the destination codec. Both codecs must be
-    /// encodable/decodable in this build. RFC 4733 telephone-event packets
-    /// (payload type 101) are still relayed with their payload unchanged.
+    /// encodable/decodable in this build. RFC 4733 telephone-events are not
+    /// relayed as packets in either mode: each leg's events arrive as typed
+    /// DTMF notifications and the application sends the digit on the other
+    /// leg, with that leg's own payload type and event clock.
     ///
     /// In both modes the destination leg sends every packet on its one
     /// outgoing RTP timeline: the forwarded audio keeps its relative timing,
@@ -403,6 +399,7 @@ impl MediaSessionController {
                         b_send_handle,
                         Arc::clone(&self.codec_runtimes),
                         Arc::clone(&self.comfort_noise_enabled),
+                        Arc::clone(&self.comfort_noise_legs),
                         cancel.clone(),
                     ),
                 ));
@@ -416,6 +413,7 @@ impl MediaSessionController {
                         a_send_handle,
                         Arc::clone(&self.codec_runtimes),
                         Arc::clone(&self.comfort_noise_enabled),
+                        Arc::clone(&self.comfort_noise_legs),
                         cancel.clone(),
                     ),
                 ));
@@ -435,6 +433,8 @@ impl MediaSessionController {
                         b_send_handle,
                         b_session_arc.clone(),
                         Arc::clone(&self.codec_runtimes),
+                        Arc::clone(&self.comfort_noise_enabled),
+                        Arc::clone(&self.comfort_noise_legs),
                         cancel.clone(),
                     ),
                 ));
@@ -447,6 +447,8 @@ impl MediaSessionController {
                         a_send_handle,
                         a_session_arc.clone(),
                         Arc::clone(&self.codec_runtimes),
+                        Arc::clone(&self.comfort_noise_enabled),
+                        Arc::clone(&self.comfort_noise_legs),
                         cancel.clone(),
                     ),
                 ));
@@ -752,12 +754,19 @@ fn g729_annexb(fmtp: &str) -> bool {
 /// packet's payload, payload type, timestamp and marker as an outbound packet
 /// on `dst`.
 ///
-/// The destination RTP session assigns its own sequence number and SSRC, and
-/// it rebases the timestamp onto its one outgoing timeline. The forwarder is
-/// its own [`TimelineSource`], one stream per inbound SSRC, so whatever else
-/// the destination sends before, between or after (its own prompts, another
+/// The destination RTP session sends with its own SSRC, and it rebases the
+/// timestamp onto its one outgoing timeline. The forwarder is its own
+/// [`TimelineSource`], one stream per inbound SSRC, so whatever else the
+/// destination sends before, between or after (its own prompts, another
 /// bridge) the stream never steps back, while the relayed audio keeps its
 /// relative timing.
+///
+/// Sequence numbers keep their place in the source stream: a packet the
+/// source leg lost is missing on the destination leg too, and a reordered
+/// packet leaves reordered, so the far end's jitter buffer, concealment and
+/// RTCP loss figures see what happened. Packets of the source stream that
+/// are not relayed on purpose (telephone-events, payload types the
+/// destination did not negotiate) are stepped over and do not show as loss.
 ///
 /// If a lock-free `RtpSendHandle` was successfully snapshot at bridge
 /// setup, the per-packet send goes through it without locking
@@ -771,6 +780,7 @@ async fn forward_rtp(
     dst_send_handle: Option<rvoip_rtp_core::RtpSendHandle>,
     codec_runtimes: Arc<DashMap<DialogId, Arc<super::codec_runtime::DialogCodecRuntime>>>,
     comfort_noise_enabled: Arc<AtomicBool>,
+    comfort_noise_legs: Arc<DashMap<DialogId, bool>>,
     cancel: Arc<AtomicBool>,
 ) {
     debug!("🔗 bridge forwarder started: {} -> {}", src, dst);
@@ -791,29 +801,61 @@ async fn forward_rtp(
                     &dst,
                     &codec_runtimes,
                     comfort_noise_enabled.load(Ordering::Relaxed),
+                    &comfort_noise_legs,
                 ) else {
                     debug!(
                         "bridge forward {}->{} dropped PT {} the destination did not negotiate",
                         src, dst, header.payload_type
                     );
+                    skip_relayed_sequence(
+                        &dst_send_handle,
+                        &dst_session,
+                        origin.with_stream(header.ssrc),
+                        header.sequence_number,
+                    )
+                    .await;
                     continue;
                 };
                 let payload = packet.payload.clone();
                 let source = origin.with_stream(header.ssrc);
                 let (ts, marker) = (header.timestamp, header.marker);
+                let sequence = header.sequence_number;
                 let send_result = if let Some(handle) = &dst_send_handle {
                     handle
-                        .send_packet_from(source, ts, payload, marker, pt)
+                        .send_relayed_packet_from(source, sequence, ts, payload, marker, pt)
                         .await
                 } else {
                     let dst_guard = dst_session.lock().await;
                     dst_guard
-                        .send_packet_from(source, ts, payload, marker, pt)
+                        .send_relayed_packet_from(source, sequence, ts, payload, marker, pt)
                         .await
                 };
                 if let Err(e) = send_result {
                     warn!("bridge forward {}->{} send_packet failed: {}", src, dst, e);
                 }
+            }
+            // A telephone-event packet used a sequence number of the source
+            // stream and is not relayed: the application sends the digit on
+            // the destination leg as that leg's own packets.
+            Ok(
+                RtpSessionEvent::DtmfReceived {
+                    ssrc,
+                    sequence_number,
+                    ..
+                }
+                | RtpSessionEvent::DtmfRetransmit {
+                    ssrc,
+                    sequence_number,
+                    ..
+                },
+            ) => {
+                skip_relayed_sequence(
+                    &dst_send_handle,
+                    &dst_session,
+                    origin.with_stream(ssrc),
+                    sequence_number,
+                )
+                .await;
             }
             Ok(_) => {
                 // Non-data events (BYE, NewStreamDetected, RTCP SR/RR, Error)
@@ -831,23 +873,40 @@ async fn forward_rtp(
     debug!("🔗 bridge forwarder exited: {} -> {}", src, dst);
 }
 
+/// Tell the destination session a packet of the relayed stream is not
+/// relayed, so the numbers after it close up.
+async fn skip_relayed_sequence(
+    handle: &Option<rvoip_rtp_core::RtpSendHandle>,
+    session: &Arc<Mutex<RtpSession>>,
+    source: TimelineSource,
+    sequence_number: u16,
+) {
+    match handle {
+        Some(handle) => handle.skip_relayed_sequence(source, sequence_number),
+        None => session
+            .lock()
+            .await
+            .skip_relayed_sequence(source, sequence_number),
+    }
+}
+
 /// The payload type a relayed packet is sent with on the destination leg, or
 /// `None` to drop it.
 ///
 /// Each leg numbers its payloads as it negotiated them: a dynamic codec such
 /// as Opus may be 111 on one leg and 96 on the other. So the source leg's
 /// audio payload type becomes the destination leg's. Comfort noise (static
-/// PT 13) passes only where this controller sends comfort noise itself and
-/// the destination codec carries it, and telephone-events keep the one
-/// telephone-event payload type this layer uses. Anything else has no
-/// meaning the destination agreed to and is dropped rather than forwarded
-/// unmapped.
+/// PT 13) passes only where this controller sends comfort noise itself, the
+/// destination codec carries it and the destination leg negotiated it. Anything else, a stray telephone-event
+/// payload type included, has no meaning the destination agreed to and is
+/// dropped rather than forwarded unmapped.
 fn relay_payload_type(
     payload_type: u8,
     src: &DialogId,
     dst: &DialogId,
     codec_runtimes: &DashMap<DialogId, Arc<super::codec_runtime::DialogCodecRuntime>>,
     comfort_noise_enabled: bool,
+    comfort_noise_legs: &DashMap<DialogId, bool>,
 ) -> Option<u8> {
     let format = |id: &DialogId| {
         codec_runtimes
@@ -860,12 +919,21 @@ fn relay_payload_type(
     }
     match payload_type {
         COMFORT_NOISE_PAYLOAD_TYPE
-            if comfort_noise_enabled
-                && super::cn_gate::supports_rfc3389_comfort_noise(&destination.name) =>
+            if super::cn_gate::leg_takes_comfort_noise(
+                comfort_noise_enabled,
+                comfort_noise_legs,
+                dst,
+                &destination.name,
+            ) =>
         {
             Some(COMFORT_NOISE_PAYLOAD_TYPE)
         }
-        TELEPHONE_EVENT_PAYLOAD_TYPE => Some(TELEPHONE_EVENT_PAYLOAD_TYPE),
+        // M5: telephone-events are not relayed as packets. The transport
+        // hands an event on the leg's negotiated payload type up as a typed
+        // DTMF event, and the application sends the digit on the other leg
+        // with that leg's own payload type and clock. A packet that gets
+        // here on some other payload type (101 on a leg that agreed another
+        // mapping, or none) is nothing the destination negotiated.
         _ => None,
     }
 }
@@ -926,6 +994,8 @@ async fn forward_rtp_transcode(
     dst_send_handle: Option<RtpSendHandle>,
     dst_session: Arc<Mutex<RtpSession>>,
     codec_runtimes: Arc<DashMap<DialogId, Arc<super::codec_runtime::DialogCodecRuntime>>>,
+    comfort_noise_enabled: Arc<AtomicBool>,
+    comfort_noise_legs: Arc<DashMap<DialogId, bool>>,
     cancel: Arc<AtomicBool>,
 ) {
     let mut converter = FormatConverter::new();
@@ -941,10 +1011,24 @@ async fn forward_rtp_transcode(
             TranscodeInput::Audio(frame) => frame,
             TranscodeInput::Auxiliary(packet) => {
                 let h = packet.header;
-                if codec_runtimes
-                    .get(&dst)
-                    .is_none_or(|r| r.format.payload_type == h.payload_type)
-                {
+                // The only auxiliary packet is comfort noise. It reaches
+                // the destination under the rule the pass-through relay
+                // applies: this controller sends comfort noise, the
+                // destination codec carries it and the destination leg
+                // negotiated it. Otherwise the stream just pauses, which
+                // the far end plays as silence; a PT 13 packet it never
+                // agreed to is not sent.
+                let allowed = h.payload_type == COMFORT_NOISE_PAYLOAD_TYPE
+                    && codec_runtimes.get(&dst).is_some_and(|runtime| {
+                        runtime.format.payload_type != h.payload_type
+                            && super::cn_gate::leg_takes_comfort_noise(
+                                comfort_noise_enabled.load(Ordering::Relaxed),
+                                &comfort_noise_legs,
+                                &dst,
+                                &runtime.format.name,
+                            )
+                    });
+                if !allowed {
                     continue;
                 }
                 let source = origin.with_stream(h.ssrc.max(1));

@@ -165,7 +165,8 @@ pub use symmetric::{
 pub use tcp::TcpRtpTransport;
 pub use udp::{
     set_diagnostics as set_udp_diagnostics, ExtraMediaPacket, SrtpContextRollback,
-    TransportReceiveDiagnostics, UdpRtpTransport, DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE,
+    TelephoneEventFormat, TransportReceiveDiagnostics, UdpRtpTransport,
+    DEFAULT_TELEPHONE_EVENT_CLOCK_RATE, DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE,
 };
 pub use validation::{PlatformSocketStrategy, PlatformType, RtpSocketValidator};
 

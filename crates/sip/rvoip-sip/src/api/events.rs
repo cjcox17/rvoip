@@ -232,6 +232,15 @@ pub enum MediaSecurityFailure {
     FingerprintMismatch,
     /// The handshake could not start or its keys could not be installed.
     Setup,
+    /// The peer started a new handshake on an association that was already
+    /// keyed, and that handshake did not complete. This side keeps the keys
+    /// it had and goes on sending and receiving with them, so the call is
+    /// not necessarily without media: it is if the peer discarded its old
+    /// keys. Treat it as a warning and decide on whether media still
+    /// arrives ([`MediaDiagnostics::rtp_silent_for`](crate::MediaDiagnostics)),
+    /// not on this event alone: a datagram that merely looks like a
+    /// ClientHello from the peer's address is enough to cause it.
+    Rehandshake,
 }
 
 impl MediaSecurityFailure {
@@ -243,6 +252,7 @@ impl MediaSecurityFailure {
             Self::Handshake => "handshake",
             Self::FingerprintMismatch => "fingerprint-mismatch",
             Self::Setup => "setup",
+            Self::Rehandshake => "rehandshake",
         }
     }
 }
@@ -947,6 +957,13 @@ pub enum Event {
 
     /// DTLS-SRTP keying failed after the offer/answer committed: the call
     /// is up in signalling but carries no media.
+    ///
+    /// Published for every handshake that fails, whichever side started it:
+    /// the first one of a call (as DTLS client or server), one for a new
+    /// association after a re-offer or an ICE restart, and a new handshake
+    /// the peer starts on a kept association. The last is the one case
+    /// where the call may still have media; it is told apart by
+    /// [`MediaSecurityFailure::Rehandshake`].
     ///
     /// Carries no addresses. [`SessionHandle::media_diagnostics`](crate::api::handle::SessionHandle)
     /// has the transport's view at the time of the failure.

@@ -51,7 +51,7 @@ pub mod payload_type {
 pub use g711::G711Codec;
 
 // Re-export Opus codec types
-pub use opus::{OpusApplication, OpusCodec, OpusConfig};
+pub use opus::{OpusApplication, OpusCodec, OpusConfig, OpusPeerParameters};
 
 // Re-export internal raw PCM codec.
 pub use pcm::PcmS16LeCodec;

@@ -279,6 +279,9 @@ pub struct ParsedMessage<'a> {
     pub error: Option<(u16, String)>,
     /// Whether MESSAGE-INTEGRITY was present.
     pub has_integrity: bool,
+    /// Whether FINGERPRINT was present (it then verified, and was the last
+    /// attribute; [`parse`] refuses the datagram otherwise).
+    pub has_fingerprint: bool,
     /// Comprehension-required attribute types (below 0x8000) this parser
     /// does not know, in the order they appeared. A request with any is
     /// answered 420 (RFC 8489 §6.3.1).
@@ -328,6 +331,7 @@ pub fn parse(data: &[u8]) -> Result<ParsedMessage<'_>, StunError> {
         xor_mapped_address: None,
         error: None,
         has_integrity: false,
+        has_fingerprint: false,
         unknown_required: Vec::new(),
         integrity_offset: None,
     };
@@ -406,6 +410,7 @@ pub fn parse(data: &[u8]) -> Result<ParsedMessage<'_>, StunError> {
                     return Err(StunError::FingerprintMismatch);
                 }
                 fingerprint_offset = Some(cursor);
+                message.has_fingerprint = true;
             }
             // Comprehension-required attributes of STUN and its classic
             // version that carry nothing an ICE agent acts on.
