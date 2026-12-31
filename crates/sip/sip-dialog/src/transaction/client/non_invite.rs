@@ -1319,6 +1319,52 @@ mod tests {
         assert_eq!(setup.transaction.state(), TransactionState::Trying);
     }
 
+    /// RFC 3261 section 17.1.2.2: on TCP, TLS and WebSocket a non-INVITE
+    /// request is sent once (no Timer E), and Timer F still ends it.
+    #[tokio::test]
+    async fn reliable_transports_send_the_request_once_and_timer_f_still_fires() {
+        use rvoip_sip_transport::transport::TransportType;
+
+        for transport in [
+            TransportType::Tcp,
+            TransportType::Tls,
+            TransportType::Ws,
+            TransportType::Wss,
+        ] {
+            for method in [Method::Options, Method::Bye, Method::Notify, Method::Prack] {
+                let mut setup = setup_test_environment_with_transport(
+                    method.clone(),
+                    "sip:bob@target.com",
+                    Some(transport),
+                )
+                .await;
+                setup.transaction.initiate().await.expect("initiate failed");
+
+                let mut timed_out = false;
+                while let Ok(Some(event)) =
+                    TokioTimeout(Duration::from_secs(2), setup.tu_events_rx.recv()).await
+                {
+                    match event {
+                        TransactionEvent::TransactionTimeout { .. } => {
+                            timed_out = true;
+                            break;
+                        }
+                        TransactionEvent::TimerTriggered { ref timer, .. } if timer == "E" => {
+                            panic!("Timer E fired for {method} on {transport:?}")
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(timed_out, "Timer F did not end {method} on {transport:?}");
+                let mut sent = 0;
+                while setup.mock_transport.get_sent_message().await.is_some() {
+                    sent += 1;
+                }
+                assert_eq!(sent, 1, "{method} was resent on {transport:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_non_invite_client_provisional_response() {
         let mut setup = setup_test_environment(Method::Options, "sip:bob@target.com").await;
