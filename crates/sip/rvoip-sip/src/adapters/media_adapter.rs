@@ -2244,33 +2244,6 @@ impl MediaAdapter {
             .await
     }
 
-    pub(crate) async fn media_diagnostics(
-        &self,
-        session_id: &SessionId,
-    ) -> Option<rvoip_media_core::relay::MediaDiagnostics> {
-        self.media_diagnostics_of(self.current_media(session_id)?)
-            .await
-    }
-
-    pub(crate) async fn media_diagnostics_exact(
-        &self,
-        handle: &SessionRegistryHandle,
-    ) -> Option<rvoip_media_core::relay::MediaDiagnostics> {
-        self.media_diagnostics_of(self.media_for_handle_exact(handle)?)
-            .await
-    }
-
-    async fn media_diagnostics_of(
-        &self,
-        exact: ExactMediaSession,
-    ) -> Option<rvoip_media_core::relay::MediaDiagnostics> {
-        let diagnostics = self.controller.media_diagnostics(&exact.dialog_id).await;
-        if !self.media_is_still_exact(&exact) {
-            return None;
-        }
-        diagnostics
-    }
-
     /// The RTCP CNAME of this endpoint on the session's call: the one its
     /// audio stream reports (random per call, RFC 7022). Every SSRC the
     /// endpoint announces on the call uses it (RFC 3550 6.5.1). A session
@@ -2303,6 +2276,33 @@ impl MediaAdapter {
             .map_err(|error| {
                 SessionError::MediaError(format!("contributing sources not set: {error}"))
             })
+    }
+
+    pub(crate) async fn media_diagnostics(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<rvoip_media_core::relay::MediaDiagnostics> {
+        self.media_diagnostics_of(self.current_media(session_id)?)
+            .await
+    }
+
+    pub(crate) async fn media_diagnostics_exact(
+        &self,
+        handle: &SessionRegistryHandle,
+    ) -> Option<rvoip_media_core::relay::MediaDiagnostics> {
+        self.media_diagnostics_of(self.media_for_handle_exact(handle)?)
+            .await
+    }
+
+    async fn media_diagnostics_of(
+        &self,
+        exact: ExactMediaSession,
+    ) -> Option<rvoip_media_core::relay::MediaDiagnostics> {
+        let diagnostics = self.controller.media_diagnostics(&exact.dialog_id).await;
+        if !self.media_is_still_exact(&exact) {
+            return None;
+        }
+        diagnostics
     }
 
     async fn media_quality_of(
@@ -3898,6 +3898,7 @@ impl MediaAdapter {
         };
         let offered_audio = crate::adapters::video::audio_payload_types(remote_sdp);
         let disabled_contents = self.video.disabled_contents(&session_id);
+        let rtcp_cname = self.session_rtcp_cname(session).await;
         let answer = match video_config {
             None => {
                 crate::adapters::sdp_sections::answer_every_offered_section(remote_sdp, &answer)
@@ -3915,6 +3916,7 @@ impl MediaAdapter {
                             offered_audio: &offered_audio,
                             previous: &previous,
                             fresh_ssrc: rand::random::<u32>() | 1,
+                            cname: &rtcp_cname,
                             disabled_contents: &disabled_contents,
                         };
                         let (lines, negotiated) = crate::adapters::video::answer_video_section(
@@ -3976,7 +3978,6 @@ impl MediaAdapter {
         // the box that owns the path.
         // Whether the offer carries ICE attributes at all: only an offer
         // without them stops a running agent. A mismatched offer is answered
-        let rtcp_cname = self.session_rtcp_cname(session).await;
         // without ICE but leaves a running agent (and its nominated pair)
         // alone, as it always did.
         let offer_has_ice =
@@ -3994,7 +3995,6 @@ impl MediaAdapter {
                 other => other,
             }
         } else {
-                            cname: &rtcp_cname,
             None
         };
         let srtp_diagnostics = srtp_diagnostics_enabled();
@@ -6323,6 +6323,7 @@ impl MediaAdapter {
                 want,
                 config,
                 rand::random::<u32>() | 1,
+                &self.session_rtcp_cname(session).await,
             ),
             _ => offer,
         };
@@ -6428,7 +6429,6 @@ impl MediaAdapter {
                     "unapproved plain RTP override".into(),
                 ));
             }
-                &self.session_rtcp_cname(session).await,
         } else if session.leg_media.is_some()
             || (plain_rtp && self.dtls_provider != crate::DtlsProvider::Legacy)
         {
@@ -9853,6 +9853,36 @@ mod sdp_format_tests {
         );
     }
 
+    /// LOW-7: the CNAME announced for a call's video SSRCs is the one the
+    /// call's audio stream reports: random per call, fixed for the call.
+    #[tokio::test]
+    async fn low7_a_calls_sdp_cname_is_its_audio_rtcp_cname() {
+        let mut names = Vec::new();
+        for index in 0..2u16 {
+            let (adapter, controller, session_id) =
+                s8_leg(&format!("low7-{index}"), 41_000 + 200 * index).await;
+            let session = adapter
+                .store
+                .get_session(&session_id)
+                .await
+                .expect("session");
+            let name = adapter.session_rtcp_cname(&session).await;
+            let dialog = adapter.current_media(&session_id).expect("media").dialog_id;
+            assert_eq!(
+                Some(&name),
+                controller
+                    .media_diagnostics(&dialog)
+                    .await
+                    .map(|diagnostics| diagnostics.rtcp_cname)
+                    .as_ref()
+            );
+            assert_eq!(name, adapter.session_rtcp_cname(&session).await);
+            assert_eq!(name.len(), 16, "96 random bits, base64");
+            names.push(name);
+        }
+        assert_ne!(names[0], names[1], "one CNAME per call, not per build");
+    }
+
     /// Item 8c: comfort noise is sent to a leg only when the peer listed
     /// payload type 13 and this endpoint answered it. The local switch
     /// alone does not make a leg take it.
@@ -9970,36 +10000,6 @@ m=audio 40000 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n";
         assert!(!adapter.wants_separate_rtcp_port(None, false));
         let plain_offer = build_answer("peer", "127.0.0.1", 18_000);
         let dtls_offer = plain_offer.replace("RTP/AVP", "UDP/TLS/RTP/SAVP");
-    /// LOW-7: the CNAME announced for a call's video SSRCs is the one the
-    /// call's audio stream reports: random per call, fixed for the call.
-    #[tokio::test]
-    async fn low7_a_calls_sdp_cname_is_its_audio_rtcp_cname() {
-        let mut names = Vec::new();
-        for index in 0..2u16 {
-            let (adapter, controller, session_id) =
-                s8_leg(&format!("low7-{index}"), 41_000 + 200 * index).await;
-            let session = adapter
-                .store
-                .get_session(&session_id)
-                .await
-                .expect("session");
-            let name = adapter.session_rtcp_cname(&session).await;
-            let dialog = adapter.current_media(&session_id).expect("media").dialog_id;
-            assert_eq!(
-                Some(&name),
-                controller
-                    .media_diagnostics(&dialog)
-                    .await
-                    .map(|diagnostics| diagnostics.rtcp_cname)
-                    .as_ref()
-            );
-            assert_eq!(name, adapter.session_rtcp_cname(&session).await);
-            assert_eq!(name.len(), 16, "96 random bits, base64");
-            names.push(name);
-        }
-        assert_ne!(names[0], names[1], "one CNAME per call, not per build");
-    }
-
         assert!(!adapter.wants_separate_rtcp_port(Some(&dtls_offer), false));
         // A UAC plain-RTP offer reserves.
         assert!(adapter.wants_separate_rtcp_port(None, true));
@@ -15305,6 +15305,84 @@ a=rtpmap:101 telephone-event/8000\r\n";
             .expect("new handshake");
         call.await_dtls_connected().await;
         call.hang_up().await;
+    }
+
+    /// S3: the address the signalling edge observed a peer at
+    /// ([`LegPeerPolicy::observed_peer_ips`]) decides the plain-RTP latch
+    /// on both sides of an offer/answer: a phone behind NAT signals an
+    /// address media never comes from, and its media is accepted from the
+    /// observed address only. Answering and offering legs behave alike.
+    #[cfg(feature = "dtls-srtp")]
+    #[tokio::test]
+    async fn s3_observed_peer_address_decides_the_latch_for_offer_and_answer_legs() {
+        use crate::state_table::types::Role;
+        let signalled: SocketAddr = "198.51.100.7:40000".parse().unwrap();
+        let sdp = s8_offer("198.51.100.7", 40_000, "sendrecv");
+        let cases = [
+            (Role::UAS, "127.0.0.1", true),
+            (Role::UAS, "203.0.113.9", false),
+            (Role::UAC, "127.0.0.1", true),
+            (Role::UAC, "203.0.113.9", false),
+        ];
+        for (index, (role, observed, latches)) in cases.into_iter().enumerate() {
+            let answering = matches!(role, Role::UAS);
+            let case = format!("s3-observed-{index}");
+            let mut call = non_mux_call_with(
+                &case,
+                role,
+                34_100 + 100 * index as u16,
+                answering.then_some(sdp.as_str()),
+                false,
+                |_| {},
+            )
+            .await;
+            set_leg_peer_policy(
+                &call.session_id,
+                LegPeerPolicy {
+                    observed_peer_ips: vec![observed.parse().unwrap()],
+                    ..LegPeerPolicy::default()
+                },
+            );
+            if answering {
+                call.accept_offer(&sdp).await;
+            } else {
+                call.offer().await;
+                call.accept_answer(&sdp).await;
+            }
+            assert_eq!(call.live_remote().await, Some(signalled), "{case}");
+
+            // The phone's media arrives from its NAT's address, not the
+            // one it signalled.
+            let phone = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let to = call.local_rtp_addr().await;
+            for sequence in 0..12u16 {
+                let packet = rvoip_rtp_core::RtpPacket::new_with_payload(
+                    0,
+                    sequence,
+                    u32::from(sequence) * 160,
+                    0x0053_0003,
+                    bytes::Bytes::from_static(&[0xFF; 160]),
+                );
+                phone
+                    .send_to(&packet.serialize().unwrap(), to)
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let expected = if latches {
+                phone.local_addr().unwrap()
+            } else {
+                signalled
+            };
+            assert_eq!(
+                call.live_remote().await,
+                Some(expected),
+                "{case}: answering={answering} observed={observed}"
+            );
+            clear_leg_peer_policy(&call.session_id);
+            call.hang_up().await;
+        }
     }
 
     /// H8: a new association the peer asks for mid-call (a re-offer with a
