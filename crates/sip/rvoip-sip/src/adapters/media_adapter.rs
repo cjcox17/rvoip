@@ -8903,6 +8903,7 @@ mod sdp_format_tests {
     }
 
     /// H6: Opus is framed at 20 ms; offers and answers say so.
+    #[cfg(feature = "opus")]
     #[tokio::test]
     async fn h6_opus_offers_and_answers_carry_ptime_20() {
         let (mut adapter, _controller, session_id) = s8_leg("h6-ptime", 37_000).await;
