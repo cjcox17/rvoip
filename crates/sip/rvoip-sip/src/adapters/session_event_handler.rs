@@ -6641,6 +6641,19 @@ impl SessionCrossCrateEventHandler {
         // RFC 3261 §14.2: the ACK of a re-INVITE that carried no SDP holds
         // the answer to the offer we sent in its 200.
         if let Ok(snapshot) = self.state_machine.store.get_session_snapshot_exact(handle) {
+            if snapshot.sdp_negotiated
+                && snapshot.reinvite_ack_answer_pending
+                && sdp_answer.is_none()
+            {
+                // The peer owed an answer and sent none. Nothing changes:
+                // the call keeps the session it had. The marker is reset by
+                // the next negotiation.
+                warn!(
+                    session_id = %session_id,
+                    "ACK of an offerless re-INVITE carried no SDP answer"
+                );
+                return Ok(());
+            }
             if snapshot.sdp_negotiated && snapshot.reinvite_ack_answer_pending {
                 let previous_remote_direction = Some(snapshot.remote_media_direction);
                 match self
@@ -6972,7 +6985,14 @@ fn ordered_redirect_targets(targets: &[String], q_values: &[f32]) -> Vec<String>
         })
         .map(|(index, target)| {
             let q = q_values.get(index).copied().unwrap_or(1.0);
-            (if q.is_finite() { q.clamp(0.0, 1.0) } else { 0.0 }, target)
+            (
+                if q.is_finite() {
+                    q.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
+                target,
+            )
         })
         .collect();
     ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));

@@ -3084,11 +3084,10 @@ pub(crate) async fn execute_action(
             // `GenerateLocalSDP` above.
             // A re-INVITE without SDP is answered with our current SDP as
             // the offer; the peer's answer then arrives in the ACK.
-            session.reinvite_ack_answer_pending = matches!(
-                triggering_event,
-                EventType::ReinviteReceived { sdp: None }
-            ) && session.sdp_negotiated
-                && session.local_sdp.is_some();
+            session.reinvite_ack_answer_pending =
+                matches!(triggering_event, EventType::ReinviteReceived { sdp: None })
+                    && session.sdp_negotiated
+                    && session.local_sdp.is_some();
             if session.sdp_negotiated && session.local_sdp.is_some() {
                 info!(
                     "Action::NegotiateSDPAsUAS for session {}: using pre-set SDP",

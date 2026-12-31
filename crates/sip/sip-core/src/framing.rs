@@ -495,8 +495,7 @@ mod tests {
     #[test]
     fn recovers_the_boundary_of_a_message_with_a_bad_header_line() {
         let mut message = b"OPTIONS sip:service.example SIP/2.0\r\nno colon here\r\nContent-Length: 4\r\n\r\nbody".to_vec();
-        let error =
-            inspect_sip_frame_with_policy(&message, SipFramingPolicy::Stream).unwrap_err();
+        let error = inspect_sip_frame_with_policy(&message, SipFramingPolicy::Stream).unwrap_err();
         assert_eq!(error, SipFramingError::InvalidHeaderSyntax);
         assert_eq!(
             recover_stream_frame_after_syntax_error(&message, error),

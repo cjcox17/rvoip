@@ -335,7 +335,7 @@ the same link). Nothing inside `dimpl` was changed.
   as transferee, `SendTransferNotifySuccess` is tied to the transfer leg being
   established. If the node reports success earlier, that is in sudosip.
 
-### LOW no resends on TLS: fixed (server INVITE Timer G and I); the rest not reproduced
+### LOW no resends on TLS: fixed (server INVITE Timer G); the rest not reproduced
 
 - Already correct on unchanged code (existing tests
   `reliable_transport_does_not_start_timer_a`, `..._timer_e`,
@@ -385,6 +385,28 @@ Limits, not verified beyond the tests above:
   copy that arrives after the call was answered is still a new call.
 - 415/416/481/482 are checked on INVITEs without a To tag only.
 - A body with no Content-Type is passed on as before.
+
+## Commits
+
+| ID | Commit |
+|---|---|
+| S1 | `8f3b109a` |
+| S6 | `f059f271` |
+| S2 + M11 | `d7dd63fa` |
+| H1 | `30fa5ec1` |
+| H2 | `da06f057` |
+| H3 | `d7a4bcad` |
+| H4 | `51901de2` |
+| H5 | `6955c3da` |
+| H9 | `9c1f4beb` (docs) |
+| M1 | `bdcda82a` |
+| M2 | `dfe0b011` |
+| M3 | `4c9cb157` (docs) |
+| M10 | `dbad24ed` |
+| M13 | `0100d28e` |
+| LOW no resends on TLS | `2e57666a`, `0f8cede9` |
+| LOW signalling | `029d8fb4` |
+
 
 ## For builder D
 
@@ -440,3 +462,48 @@ Limits, not verified beyond the tests above:
   `Event::SessionRefreshFailed` / a normal call end. sudosip already carries
   both fields in `sudosip-sip/src/config.rs` (`timers.session_timer_secs`);
   only the default needs to change. Values below 90 are refused.
+
+### M1, M2, LOW: new refusals the node will see from its own stack
+
+No API change. An rvoip endpoint now answers by itself, before the
+application sees anything:
+- 420 + `Unsupported` for a `Require` other than `100rel` or `timer`
+  (`response_builders::SUPPORTED_EXTENSIONS`). `Require: replaces` is refused.
+- 405 + `Allow` for a method outside `response_builders::ALLOWED_METHODS`
+  (INVITE, ACK, BYE, CANCEL, OPTIONS, UPDATE, INFO, REFER, NOTIFY, MESSAGE,
+  PRACK); REGISTER and SUBSCRIBE keep their handlers.
+- 500 + `Retry-After` for an in-dialog request with an old CSeq; 400 for an
+  in-dialog REFER without `Refer-To`; 491 for a re-INVITE or UPDATE that
+  arrives while the call is still being set up.
+- INVITE without To tag: 416 (URI scheme not sip, sips, tel), 415 + `Accept`
+  (body type not `application/sdp` or `multipart/*`), 481 (`Replaces` names
+  no dialog), 482 (merged request).
+Node tests that send such requests on purpose need the new status codes.
+
+### M10: no API change
+
+`RemoteCallOnHold` / `RemoteCallResumed` now also follow an SDP answer that
+arrives in the ACK of a re-INVITE without SDP.
+
+### M3: busy lamp
+
+rvoip itself accepts `SUBSCRIBE Event: dialog` when the dialog package is in
+use (`api/dialog_package.rs`). The edge answers 489 first. If the node must
+refuse as well, it has to do so in its own handler.
+
+### LOW: Reason on a ring-group CANCEL
+
+`coordinator.cancel(&call_id).with_reason("SIP;cause=200;text=\"Call completed elsewhere\"").send().await`
+(`rvoip_sip::api::send::CancelBuilder::with_reason(impl Into<String>)`).
+The plain cancel sends no Reason.
+
+### LOW: Privacy
+
+Nothing in rvoip forwards `P-Asserted-Identity` or `Remote-Party-ID`; the
+node copies caller identity between legs and must drop or anonymise it when
+the inbound INVITE carries `Privacy: id` (or `user` / `header`).
+
+### LOW: INVITE with Replaces
+
+A `Replaces` header naming a live dialog still reaches the node as an
+ordinary incoming call; rvoip does not replace the dialog.

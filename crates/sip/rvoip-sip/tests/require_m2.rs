@@ -48,7 +48,11 @@ async fn final_answer(uas: SocketAddr, method: Method, require: &[&str]) -> Opti
     let branch = format!("z9hG4bK-m2-{}", rand::random::<u64>());
     let mut request = SimpleRequestBuilder::new(method.clone(), &target)
         .unwrap()
-        .from("Caller", "sip:caller@example.invalid", Some("m2-caller-tag"))
+        .from(
+            "Caller",
+            "sip:caller@example.invalid",
+            Some("m2-caller-tag"),
+        )
         .to("Callee", &target, None)
         .call_id(&format!("m2-{}", rand::random::<u64>()))
         .cseq(1)

@@ -229,7 +229,11 @@ pub fn unsupported_required_extensions(request: &Request) -> Vec<String> {
             let known = SUPPORTED_EXTENSIONS
                 .iter()
                 .any(|supported| supported.eq_ignore_ascii_case(tag));
-            if !known && !unsupported.iter().any(|seen| seen.eq_ignore_ascii_case(tag)) {
+            if !known
+                && !unsupported
+                    .iter()
+                    .any(|seen| seen.eq_ignore_ascii_case(tag))
+            {
                 unsupported.push(tag.clone());
             }
         }
@@ -307,7 +311,10 @@ pub fn supported_header() -> TypedHeader {
 /// (RFC 3261 section 8.2.2.1; otherwise 416).
 pub fn request_uri_scheme_is_supported(request: &Request) -> bool {
     use rvoip_sip_core::types::uri::Scheme;
-    matches!(request.uri().scheme, Scheme::Sip | Scheme::Sips | Scheme::Tel)
+    matches!(
+        request.uri().scheme,
+        Scheme::Sip | Scheme::Sips | Scheme::Tel
+    )
 }
 
 /// Whether the body of `request` is one this stack can read: no body, a

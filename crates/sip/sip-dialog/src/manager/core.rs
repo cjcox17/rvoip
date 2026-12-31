@@ -2845,8 +2845,8 @@ impl DialogManager {
             let (key1, key2) = crate::manager::utils::DialogUtils::create_bidirectional_keys(
                 &call_id, &to_tag, &from_tag,
             );
-            let known = self.dialog_lookup.contains_key(&key1)
-                || self.dialog_lookup.contains_key(&key2);
+            let known =
+                self.dialog_lookup.contains_key(&key1) || self.dialog_lookup.contains_key(&key2);
             if !known {
                 return Some(response_builders::create_response(
                     request,
@@ -5628,9 +5628,7 @@ mod outbound_flow_handler_tests {
         let (prack, destination) = sent
             .iter()
             .find_map(|(message, destination)| match message {
-                rvoip_sip_core::Message::Request(request)
-                    if request.method() == Method::Prack =>
-                {
+                rvoip_sip_core::Message::Request(request) if request.method() == Method::Prack => {
                     Some((request, destination))
                 }
                 _ => None,
@@ -5650,7 +5648,11 @@ mod outbound_flow_handler_tests {
             vec!["sip:127.0.0.1:5080;lr".to_string()],
             "PRACK must carry the route recorded in the reliable provisional"
         );
-        assert_eq!(destination.port(), 5080, "PRACK next hop is the recorded proxy");
+        assert_eq!(
+            destination.port(),
+            5080,
+            "PRACK next hop is the recorded proxy"
+        );
         assert_eq!(prack.uri().to_string(), "sip:bob@127.0.0.1:5093");
     }
 
@@ -5724,15 +5726,17 @@ mod outbound_flow_handler_tests {
         let pracks: Vec<_> = sent
             .iter()
             .filter_map(|(message, destination)| match message {
-                rvoip_sip_core::Message::Request(request)
-                    if request.method() == Method::Prack =>
-                {
+                rvoip_sip_core::Message::Request(request) if request.method() == Method::Prack => {
                     Some((request, destination))
                 }
                 _ => None,
             })
             .collect();
-        assert_eq!(pracks.len(), 2, "each fork's reliable provisional is acknowledged");
+        assert_eq!(
+            pracks.len(),
+            2,
+            "each fork's reliable provisional is acknowledged"
+        );
         let (second, destination) = pracks[1];
         assert_eq!(
             second.to().and_then(|to| to.tag()),
@@ -9575,12 +9579,7 @@ mod outbound_flow_handler_tests {
         let dialog_id = dialog.id.clone();
         manager.store_dialog(dialog).await.expect("store dialog");
 
-        let request = s1_invite_cseq(
-            "s1-known-dialog",
-            Some("service-tag"),
-            "z9hG4bK-s1-re",
-            2,
-        );
+        let request = s1_invite_cseq("s1-known-dialog", Some("service-tag"), "z9hG4bK-s1-re", 2);
         let transaction = manager
             .transaction_manager()
             .create_server_transaction(request.clone(), source)

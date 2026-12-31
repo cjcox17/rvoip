@@ -41,7 +41,11 @@ async fn h2_unacked_2xx_is_ended_with_bye_when_the_ack_wait_expires() {
     let target = format!("sip:h2-uas@127.0.0.1:{uas_port}");
     let invite = SimpleRequestBuilder::new(Method::Invite, &target)
         .unwrap()
-        .from("Caller", "sip:caller@example.invalid", Some("h2-caller-tag"))
+        .from(
+            "Caller",
+            "sip:caller@example.invalid",
+            Some("h2-caller-tag"),
+        )
         .to("Callee", &target, None)
         .call_id("h2-never-acked")
         .cseq(1)
@@ -71,11 +75,14 @@ async fn h2_unacked_2xx_is_ended_with_bye_when_the_ack_wait_expires() {
                 Ok(Message::Response(response)) if response.status_code() == 200 => saw_200 = true,
                 Ok(Message::Request(request)) if request.method() == Method::Bye => {
                     saw_bye = true;
-                    let ok = rvoip_sip_dialog::transaction::utils::response_builders::create_response(
-                        &request,
-                        StatusCode::Ok,
-                    );
-                    let _ = socket.send_to(&Message::Response(ok).to_bytes(), from).await;
+                    let ok =
+                        rvoip_sip_dialog::transaction::utils::response_builders::create_response(
+                            &request,
+                            StatusCode::Ok,
+                        );
+                    let _ = socket
+                        .send_to(&Message::Response(ok).to_bytes(), from)
+                        .await;
                     return;
                 }
                 _ => {}

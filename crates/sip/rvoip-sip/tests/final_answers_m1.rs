@@ -43,7 +43,11 @@ impl Uac {
         let branch = format!("z9hG4bK-m1-{}", rand::random::<u64>());
         SimpleRequestBuilder::new(method, &self.target())
             .unwrap()
-            .from("Caller", "sip:caller@example.invalid", Some("m1-caller-tag"))
+            .from(
+                "Caller",
+                "sip:caller@example.invalid",
+                Some("m1-caller-tag"),
+            )
             .to("Callee", &self.target(), to_tag)
             .call_id(&self.call_id)
             .cseq(cseq)
@@ -149,7 +153,8 @@ async fn m1_out_of_order_cseq_in_a_dialog_gets_500_with_retry_after() {
     // The dialog's remote CSeq is 10. An UPDATE and an INFO numbered 5 are
     // out of order (RFC 3261 section 12.2.2).
     for method in [Method::Update, Method::Info, Method::Invite] {
-        uac.send(uac.request(method.clone(), 5, Some(&to_tag))).await;
+        uac.send(uac.request(method.clone(), 5, Some(&to_tag)))
+            .await;
         let response = uac.response(method.clone(), 5, 200..=699).await;
         let response =
             response.unwrap_or_else(|| panic!("{method} with an old CSeq got no final answer"));
@@ -177,7 +182,8 @@ async fn m1_session_change_while_ringing_gets_491() {
         .expect("To tag on 180")
         .to_string();
 
-    uac.send(uac.request(Method::Update, 11, Some(&to_tag))).await;
+    uac.send(uac.request(Method::Update, 11, Some(&to_tag)))
+        .await;
     let response = uac
         .response(Method::Update, 11, 200..=699)
         .await
@@ -185,7 +191,8 @@ async fn m1_session_change_while_ringing_gets_491() {
     assert_eq!(response.status_code(), 491, "UPDATE while ringing");
 
     // A second INVITE on the dialog before the first is answered.
-    uac.send(uac.request(Method::Invite, 12, Some(&to_tag))).await;
+    uac.send(uac.request(Method::Invite, 12, Some(&to_tag)))
+        .await;
     let response = uac
         .response(Method::Invite, 12, 300..=699)
         .await
@@ -221,7 +228,8 @@ async fn m1_refer_without_refer_to_gets_400() {
     let (port, stop) = uas("m1-refer", Duration::ZERO).await;
     let uac = Uac::new(port, "m1-refer-no-target").await;
     let to_tag = uac.establish().await;
-    uac.send(uac.request(Method::Refer, 11, Some(&to_tag))).await;
+    uac.send(uac.request(Method::Refer, 11, Some(&to_tag)))
+        .await;
     let response = uac
         .response(Method::Refer, 11, 200..=699)
         .await

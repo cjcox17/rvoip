@@ -113,7 +113,11 @@ impl Probe {
         if let Some(content_type) = req.content_type {
             text.push_str(&format!("Content-Type: {content_type}\r\n"));
         }
-        text.push_str(&format!("Content-Length: {}\r\n\r\n{}", req.body.len(), req.body));
+        text.push_str(&format!(
+            "Content-Length: {}\r\n\r\n{}",
+            req.body.len(),
+            req.body
+        ));
         self.socket
             .send_to(text.as_bytes(), self.uas)
             .await
@@ -161,7 +165,11 @@ async fn low_options_answer_lists_allow_accept_and_supported() {
     let (uas, stop) = start_uas("low-options", false).await;
     let probe = Probe::new(uas).await;
     probe
-        .send(&Req::new("OPTIONS", "low-options-1", "z9hG4bK-low-options-1"))
+        .send(&Req::new(
+            "OPTIONS",
+            "low-options-1",
+            "z9hG4bK-low-options-1",
+        ))
         .await;
     let response = probe
         .response(Method::Options, 200, 699)
@@ -178,7 +186,10 @@ async fn low_options_answer_lists_allow_accept_and_supported() {
     let accept = header_text(&response, "Accept").expect("Accept in the OPTIONS answer");
     assert!(accept.contains("application/sdp"), "Accept: {accept}");
     let supported = header_text(&response, "Supported").expect("Supported in the OPTIONS answer");
-    assert!(supported.contains("100rel") && supported.contains("timer"), "Supported: {supported}");
+    assert!(
+        supported.contains("100rel") && supported.contains("timer"),
+        "Supported: {supported}"
+    );
     stop();
 }
 
@@ -196,7 +207,10 @@ async fn low_invite_2xx_carries_allow_and_a_tag_of_at_least_64_bits() {
         .expect("INVITE answered");
     assert_eq!(ok.status_code(), 200);
     let allow = header_text(&ok, "Allow").expect("Allow in the 2xx to INVITE");
-    assert!(allow.contains("INVITE") && allow.contains("BYE"), "Allow: {allow}");
+    assert!(
+        allow.contains("INVITE") && allow.contains("BYE"),
+        "Allow: {allow}"
+    );
     let tag = to_tag(&ok).expect("To tag");
     assert!(
         tag.len() >= 16,
@@ -346,5 +360,8 @@ async fn low_outgoing_invite_carries_max_forwards_70_and_allow() {
     };
     assert_eq!(header("Max-Forwards").as_deref(), Some("70"));
     let allow = header("Allow").expect("Allow in the INVITE");
-    assert!(allow.contains("INVITE") && allow.contains("BYE"), "Allow: {allow}");
+    assert!(
+        allow.contains("INVITE") && allow.contains("BYE"),
+        "Allow: {allow}"
+    );
 }

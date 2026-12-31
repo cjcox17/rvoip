@@ -11221,10 +11221,11 @@ impl UnifiedCoordinator {
             .get_session_snapshot_exact(handle)
         {
             if !hangup_teardown_in_progress(snapshot.call_state)
-                && !self
-                    .helpers
-                    .state_machine
-                    .has_transition_for(snapshot.role, snapshot.call_state, &EventType::HangupCall)
+                && !self.helpers.state_machine.has_transition_for(
+                    snapshot.role,
+                    snapshot.call_state,
+                    &EventType::HangupCall,
+                )
             {
                 return Err(SessionError::InvalidTransition(format!(
                     "hangup is not defined for role {:?} in state {:?}",
@@ -11640,7 +11641,8 @@ impl UnifiedCoordinator {
         let setup = self.setup_teardown_timeout_duration();
         if matches!(
             kind,
-            SetupTeardownWatchdogKind::AcceptedCall | SetupTeardownWatchdogKind::AcceptedCallWithSdp
+            SetupTeardownWatchdogKind::AcceptedCall
+                | SetupTeardownWatchdogKind::AcceptedCallWithSdp
         ) && !setup.is_zero()
             && self.config.ack_timeout_secs > 0
         {
@@ -11795,7 +11797,8 @@ impl UnifiedCoordinator {
         let publisher = self.app_event_publisher.clone();
         if matches!(
             deadline.kind,
-            SetupTeardownWatchdogKind::AcceptedCall | SetupTeardownWatchdogKind::AcceptedCallWithSdp
+            SetupTeardownWatchdogKind::AcceptedCall
+                | SetupTeardownWatchdogKind::AcceptedCallWithSdp
         ) {
             // RFC 3261 section 13.3.1.4: our 2xx made the dialog confirmed
             // even though no ACK arrived, so the peer may believe the call

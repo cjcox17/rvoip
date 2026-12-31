@@ -52,10 +52,11 @@ async fn peer_sees_call_end_after_hangup(point: HangupPoint) -> bool {
         client_port = reserve_loopback_port();
     }
 
-    let mut server =
-        StreamPeer::with_config(Config::local("h1-server", server_port).with_signaling_only_media(9))
-            .await
-            .expect("start server");
+    let mut server = StreamPeer::with_config(
+        Config::local("h1-server", server_port).with_signaling_only_media(9),
+    )
+    .await
+    .expect("start server");
     let server_task = tokio::spawn(async move {
         let incoming = tokio::time::timeout(Duration::from_secs(8), server.wait_for_incoming())
             .await
@@ -77,10 +78,11 @@ async fn peer_sees_call_end_after_hangup(point: HangupPoint) -> bool {
         ended
     });
 
-    let client =
-        StreamPeer::with_config(Config::local("h1-client", client_port).with_signaling_only_media(9))
-            .await
-            .expect("start client");
+    let client = StreamPeer::with_config(
+        Config::local("h1-client", client_port).with_signaling_only_media(9),
+    )
+    .await
+    .expect("start client");
     let call_id = client
         .invite(format!("sip:server@127.0.0.1:{server_port}"))
         .send()
@@ -175,7 +177,10 @@ async fn h1_unhandled_hangup_is_an_error_and_does_not_poison_a_later_hangup() {
         "hangup of an unanswered inbound call has no transition and must be an error"
     );
 
-    let call = incoming.accept().await.expect("accept after the refused hangup");
+    let call = incoming
+        .accept()
+        .await
+        .expect("accept after the refused hangup");
     client
         .coordinator()
         .session(&client_call)

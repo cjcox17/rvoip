@@ -58,7 +58,11 @@ async fn m10_answer_in_the_ack_of_an_offerless_reinvite_is_applied() {
         let branch = format!("z9hG4bK-m10-{}", rand::random::<u64>());
         let mut builder = SimpleRequestBuilder::new(method, &target)
             .unwrap()
-            .from("Caller", "sip:caller@example.invalid", Some("m10-caller-tag"))
+            .from(
+                "Caller",
+                "sip:caller@example.invalid",
+                Some("m10-caller-tag"),
+            )
             .to("Callee", &target, to_tag)
             .call_id("m10-ack-answer")
             .cseq(cseq)
@@ -105,14 +109,20 @@ async fn m10_answer_in_the_ack_of_an_offerless_reinvite_is_applied() {
     let ok = ok_for(1).await.expect("INVITE answered 200");
     let to_tag = ok.to().and_then(|to| to.tag()).expect("To tag").to_string();
     socket
-        .send_to(&request(Method::Ack, 1, Some(&to_tag), None).to_bytes(), &uas)
+        .send_to(
+            &request(Method::Ack, 1, Some(&to_tag), None).to_bytes(),
+            &uas,
+        )
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     // re-INVITE with no SDP: the 200 carries the offer.
     socket
-        .send_to(&request(Method::Invite, 2, Some(&to_tag), None).to_bytes(), &uas)
+        .send_to(
+            &request(Method::Invite, 2, Some(&to_tag), None).to_bytes(),
+            &uas,
+        )
         .await
         .unwrap();
     let reinvite_ok = ok_for(2).await.expect("offerless re-INVITE answered 200");

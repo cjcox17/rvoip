@@ -355,8 +355,7 @@ impl TcpConnection {
                             error_class = error.class(),
                             "Rejecting malformed SIP TCP message"
                         );
-                        let raw_bytes =
-                            bytes::Bytes::copy_from_slice(&buffer[..frame.total_bytes]);
+                        let raw_bytes = bytes::Bytes::copy_from_slice(&buffer[..frame.total_bytes]);
                         buffer.advance(frame.total_bytes);
                         return Ok(Some(ParsedTcpFrame::Rejected(raw_bytes)));
                     }
