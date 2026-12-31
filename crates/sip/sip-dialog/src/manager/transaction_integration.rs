@@ -7468,7 +7468,7 @@ impl DialogManager {
     }
 
     /// Handle provisional responses from transactions
-    async fn handle_transaction_provisional_response(
+    pub(crate) async fn handle_transaction_provisional_response(
         &self,
         dialog_id: &DialogId,
         transaction_id: &TransactionKey,
@@ -7486,6 +7486,16 @@ impl DialogManager {
                 if let Some(to_tag) = to_header.tag() {
                     if dialog.remote_tag.is_none() {
                         dialog.set_remote_tag(to_tag.to_string());
+                        // RFC 3261 §12.1.2: the response that creates the
+                        // early dialog also fixes its route set. Without it
+                        // PRACK and early UPDATE skip every record-routing
+                        // proxy and go straight to the 18x Contact. The 2xx
+                        // overlays this again on confirmation.
+                        let learned =
+                            crate::dialog::dialog_impl::route_set_from_response_for_uac(&response);
+                        if !learned.is_empty() {
+                            dialog.route_set = learned;
+                        }
                         // RFC 3261 §12.1.2: the early dialog's remote target
                         // is the 18x Contact, so PRACK (RFC 3262) and early
                         // UPDATE reach the UA that answered. A 2xx Contact

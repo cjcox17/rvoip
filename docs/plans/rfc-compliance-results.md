@@ -182,6 +182,24 @@ the same link). Nothing inside `dimpl` was changed.
   connection (or watch the node log for "retiring") and check hold, resume
   and hangup still work afterwards.
 
+### H5: PRACK sent with no route: fixed
+
+- Failing test first: `sip-dialog/src/manager/core.rs`
+  `h5_prack_follows_the_record_route_of_the_reliable_provisional`; on
+  unchanged code exit 101:
+  `PRACK must carry the route recorded in the reliable provisional left: [] right: ["sip:127.0.0.1:5080;lr"]`.
+- Fix: the provisional response that creates the early dialog (first To tag)
+  now sets the dialog route set from its Record-Route (reversed, UAC side),
+  so PRACK and early UPDATE carry Route and go to the recording proxy. The
+  2xx still overlays it on confirmation.
+  `handle_transaction_provisional_response` became `pub(crate)` for the test.
+- Files: `sip-dialog/src/manager/transaction_integration.rs`, `manager/core.rs` (test).
+- Commands: `cargo test -p rvoip-sip-dialog --lib h5_` before: exit 101
+  (0 passed, 1 failed); `cargo test -p rvoip-sip-dialog --lib prack` after:
+  exit 0 (3 passed).
+- Live test: an outbound call to a carrier that sends `Require: 100rel` on
+  183; the PRACK must go through the edge and be answered 200.
+
 ## For builder D
 
 ### S2: redirect event and switch

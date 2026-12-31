@@ -5407,6 +5407,90 @@ mod outbound_flow_handler_tests {
         }
     }
 
+    /// H5: the PRACK for a reliable provisional follows the Record-Route of
+    /// that provisional (the early dialog's route set, RFC 3261 12.1.2).
+    #[tokio::test]
+    async fn h5_prack_follows_the_record_route_of_the_reliable_provisional() {
+        use rvoip_sip_core::prelude::RecordRoute;
+        use rvoip_sip_core::types::{RSeq, Require, TypedHeader};
+
+        let (manager, transport) = make_recording_manager().await;
+        let mut dialog = Dialog::new(
+            "h5-prack-route".to_string(),
+            "sip:alice@127.0.0.1:5060".parse().unwrap(),
+            "sip:bob@peer-aor.invalid".parse().unwrap(),
+            Some("alice-tag".to_string()),
+            None,
+            true,
+        );
+        dialog.invite_cseq = Some(1);
+        let dialog_id = dialog.id.clone();
+        manager.store_dialog(dialog).await.expect("store dialog");
+
+        let invite = rvoip_sip_core::builder::SimpleRequestBuilder::new(
+            Method::Invite,
+            "sip:bob@peer-aor.invalid",
+        )
+        .unwrap()
+        .from("Alice", "sip:alice@127.0.0.1:5060", Some("alice-tag"))
+        .to("Bob", "sip:bob@peer-aor.invalid", None)
+        .call_id("h5-prack-route")
+        .cseq(1)
+        .via("127.0.0.1:5060", "UDP", Some("z9hG4bK-h5-prack-route"))
+        .build();
+        let transaction_id =
+            TransactionKey::new("z9hG4bK-h5-prack-route".to_string(), Method::Invite, false);
+        let mut ringing = rvoip_sip_core::builder::SimpleResponseBuilder::response_from_request(
+            &invite,
+            rvoip_sip_core::StatusCode::SessionProgress,
+            None,
+        )
+        .to("Bob", "sip:bob@peer-aor.invalid", Some("bob-tag"))
+        .contact("sip:bob@127.0.0.1:5093", None)
+        .build();
+        ringing.headers.push(TypedHeader::RecordRoute(
+            RecordRoute::from_str("<sip:127.0.0.1:5080;lr>").unwrap(),
+        ));
+        ringing
+            .headers
+            .push(TypedHeader::Require(Require::with_tag("100rel")));
+        ringing.headers.push(TypedHeader::RSeq(RSeq::new(1)));
+
+        manager
+            .handle_transaction_provisional_response(&dialog_id, &transaction_id, ringing)
+            .await
+            .expect("reliable provisional is handled");
+
+        let sent = transport.sent.lock().await;
+        let (prack, destination) = sent
+            .iter()
+            .find_map(|(message, destination)| match message {
+                rvoip_sip_core::Message::Request(request)
+                    if request.method() == Method::Prack =>
+                {
+                    Some((request, destination))
+                }
+                _ => None,
+            })
+            .expect("PRACK was sent");
+        let routes: Vec<String> = prack
+            .headers
+            .iter()
+            .filter_map(|header| match header {
+                TypedHeader::Route(route) => Some(route),
+                _ => None,
+            })
+            .flat_map(|route| route.iter().map(|entry| entry.0.uri.to_string()))
+            .collect();
+        assert_eq!(
+            routes,
+            vec!["sip:127.0.0.1:5080;lr".to_string()],
+            "PRACK must carry the route recorded in the reliable provisional"
+        );
+        assert_eq!(destination.port(), 5080, "PRACK next hop is the recorded proxy");
+        assert_eq!(prack.uri().to_string(), "sip:bob@127.0.0.1:5093");
+    }
+
     #[tokio::test]
     async fn wildcard_contact_uses_observed_source_for_reason_bye() {
         let (manager, transport) = make_recording_manager().await;
