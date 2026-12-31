@@ -1550,8 +1550,7 @@ impl RtpSession {
                                             // arrived yet; bounded like the stream
                                             // table itself (S4).
                                             if !received_sender_reports.contains_key(&report_ssrc)
-                                                && received_sender_reports.len()
-                                                    >= MAX_REMOTE_SSRCS
+                                                && received_sender_reports.len() >= MAX_REMOTE_SSRCS
                                             {
                                                 let now = Instant::now();
                                                 received_sender_reports.retain(|ssrc, report| {
@@ -3180,7 +3179,10 @@ mod tests {
 
         // The call's own stream is delivered from its first packet.
         send_raw_rtp(&peer, destination, 1, 160, 0xAAAA_0001).await;
-        assert_eq!(next_packet_event(&mut events).await.header.ssrc, 0xAAAA_0001);
+        assert_eq!(
+            next_packet_event(&mut events).await.header.ssrc,
+            0xAAAA_0001
+        );
 
         // One packet each from 40 other SSRCs: no record for any of them.
         for index in 0..40u32 {
@@ -3188,7 +3190,10 @@ mod tests {
         }
         // A marker on the live stream proves the 40 were processed.
         send_raw_rtp(&peer, destination, 2, 320, 0xAAAA_0001).await;
-        assert_eq!(next_packet_event(&mut events).await.header.ssrc, 0xAAAA_0001);
+        assert_eq!(
+            next_packet_event(&mut events).await.header.ssrc,
+            0xAAAA_0001
+        );
         assert_eq!(
             session.stream_count().await,
             1,

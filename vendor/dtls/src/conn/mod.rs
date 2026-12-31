@@ -1199,6 +1199,18 @@ impl DTLSConn {
         let mut reader = BufReader::new(pkt.as_slice());
         let r = match RecordLayer::unmarshal(&mut reader) {
             Ok(r) => r,
+            Err(err) if h.epoch == 0 => {
+                // A record of epoch 0 is not authenticated: anyone who can
+                // reach the socket can send one. Ending the handshake on it
+                // would let a single forged datagram end call setup, so it
+                // is discarded [RFC6347 Section-4.1.2.7].
+                debug!(
+                    "{}: discarded undecodable epoch 0 record: {}",
+                    srv_cli_str(ctx.is_client),
+                    err
+                );
+                return (false, None, None);
+            }
             Err(err) => {
                 return (
                     false,
@@ -1265,14 +1277,13 @@ impl DTLSConn {
             }
             Content::ApplicationData(a) => {
                 if h.epoch == 0 {
-                    return (
-                        false,
-                        Some(Alert {
-                            alert_level: AlertLevel::Fatal,
-                            alert_description: AlertDescription::UnexpectedMessage,
-                        }),
-                        Some(Error::ErrApplicationDataEpochZero),
+                    // Unauthenticated, and never valid: discarded like any
+                    // other bad epoch 0 record (see above).
+                    debug!(
+                        "{}: discarded application data of epoch 0",
+                        srv_cli_str(ctx.is_client)
                     );
+                    return (false, None, None);
                 }
 
                 ctx.replay_detector[h.epoch as usize].accept();
@@ -1283,6 +1294,13 @@ impl DTLSConn {
                     case self.decrypted < - content.data:
                     case < -c.closed.Done():
                 }*/
+            }
+            _ if h.epoch == 0 => {
+                debug!(
+                    "{}: discarded epoch 0 record of an unhandled content type",
+                    srv_cli_str(ctx.is_client)
+                );
+                return (false, None, None);
             }
             _ => {
                 return (

@@ -554,7 +554,10 @@ mod tests {
             SymmetricRtpPolicy::default().with_initial_latch(InitialLatchPolicy::TrustedOnly),
         );
         strict.set_signalled(Some((private, now)));
-        assert_eq!(strict.observe(nat, 7, 100, now), SymmetricRtpDecision::Reject);
+        assert_eq!(
+            strict.observe(nat, 7, 100, now),
+            SymmetricRtpDecision::Reject
+        );
 
         let mut legacy = SymmetricRtpLearner::new(
             SymmetricRtpPolicy::default().with_initial_latch(InitialLatchPolicy::AnySource),

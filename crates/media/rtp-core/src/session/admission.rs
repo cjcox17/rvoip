@@ -63,8 +63,9 @@ impl SsrcAdmission {
             self.pending.retain(|pending| pending.ssrc != ssrc);
             return true;
         }
-        self.pending
-            .retain(|pending| now.saturating_duration_since(pending.started_at) <= PROBATION_WINDOW);
+        self.pending.retain(|pending| {
+            now.saturating_duration_since(pending.started_at) <= PROBATION_WINDOW
+        });
         if let Some(index) = self.pending.iter().position(|pending| pending.ssrc == ssrc) {
             let pending = &mut self.pending[index];
             let step = sequence.wrapping_sub(pending.last_sequence);

@@ -1969,6 +1969,51 @@ fn spawn_raw_server() -> (
     (Arc::new(client_transport), server)
 }
 
+/// S7: a record of epoch 0 is not authenticated. One that cannot be decoded,
+/// or that has no business there (application data), is discarded
+/// (RFC 6347 section 4.1.2.7) instead of ending the handshake: otherwise a
+/// single forged datagram ends call setup.
+#[tokio::test]
+async fn test_bad_epoch_zero_records_do_not_end_the_handshake() -> Result<()> {
+    for (what, bad) in [
+        (
+            "application data at epoch 0",
+            vec![23u8, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 9, 0, 3, 1, 2, 3],
+        ),
+        (
+            "truncated alert",
+            vec![21u8, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 9, 0, 1, 2],
+        ),
+        (
+            "unknown content type",
+            vec![99u8, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2, 7, 7],
+        ),
+    ] {
+        let (client, server) = spawn_raw_server();
+        client.send(&bad).await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let hello = raw_client_hello(
+            0,
+            vec![],
+            vec![CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256],
+        );
+        let response = exchange_record(&client, &hello, true).await?;
+        assert!(
+            matches!(
+                &response.content,
+                Content::Handshake(Handshake {
+                    handshake_message: HandshakeMessage::HelloVerifyRequest(_),
+                    ..
+                })
+            ),
+            "{what}: the server answered {:?} instead of continuing the handshake",
+            alert_description(&response)
+        );
+        server.abort();
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_no_cipher_suite_for_certificate_sends_handshake_failure() -> Result<()> {
     // The server allows ECDHE_RSA suites by default, but its certificate has an

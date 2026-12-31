@@ -487,7 +487,13 @@ pub struct UdpRtpTransport {
     /// active ([`Self::set_ice_selected_rtp_addr`]). While it is set, an SDP
     /// commit ([`Self::set_remote_rtp_addr`]) only records the SDP address
     /// and leaves the destination on the nominated pair.
-    ice_selected_rtp_addr: ArcSwapOption<SocketAddr>,
+    ice_selected_rtp_addr: Arc<ArcSwapOption<SocketAddr>>,
+
+    /// ICE governs this session: DTLS is taken only from the nominated
+    /// address, and from nobody before a nomination
+    /// ([`Self::set_dtls_ice_only`]).
+    #[cfg(feature = "dtls-webrtc")]
+    dtls_ice_only: Arc<AtomicBool>,
 
     /// The peer's SDP default address, as last given to
     /// [`Self::set_remote_rtp_addr`], whether or not it is the destination.
@@ -765,7 +771,9 @@ impl UdpRtpTransport {
             remote_rtp_addr: Arc::new(ArcSwapOption::from(None)),
             signalled_rtp_addr: Arc::new(ArcSwapOption::from(None)),
             trusted_source_ips: Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
-            ice_selected_rtp_addr: ArcSwapOption::from(None),
+            ice_selected_rtp_addr: Arc::new(ArcSwapOption::from(None)),
+            #[cfg(feature = "dtls-webrtc")]
+            dtls_ice_only: Arc::new(AtomicBool::new(false)),
             sdp_rtp_addr: ArcSwapOption::from(None),
             destination_writer: parking_lot::Mutex::new(()),
             dtls_before_handshake: AtomicU64::new(u64::MAX),
@@ -853,6 +861,10 @@ impl UdpRtpTransport {
         #[cfg(feature = "dtls-webrtc")]
         let dtls_peer_only = self.dtls_peer_only.clone();
         #[cfg(feature = "dtls-webrtc")]
+        let dtls_ice_only = self.dtls_ice_only.clone();
+        #[cfg(feature = "dtls-webrtc")]
+        let ice_selected_rtp_addr = self.ice_selected_rtp_addr.clone();
+        #[cfg(feature = "dtls-webrtc")]
         let dtls_last_client_hello = self.dtls_last_client_hello.clone();
         let srtp_diagnostics = srtp_diagnostics_enabled();
         let rtp_diagnostics = rtp_diagnostics_enabled();
@@ -908,6 +920,25 @@ impl UdpRtpTransport {
                             #[cfg(feature = "dtls-webrtc")]
                             let from_peer = packet_class == RtpMuxPacketClass::Dtls
                                 && remote_rtp_addr.load().as_deref() == Some(&addr);
+
+                            // S7: with ICE, the nominated address is the
+                            // only one that passed a connectivity check;
+                            // DTLS from anywhere else (or before any
+                            // nomination, when ICE is known to govern the
+                            // session) is dropped. A DTLS client
+                            // retransmits its flight.
+                            #[cfg(feature = "dtls-webrtc")]
+                            if packet_class == RtpMuxPacketClass::Dtls {
+                                let nominated = ice_selected_rtp_addr.load();
+                                let refused = match nominated.as_deref() {
+                                    Some(nominated) => *nominated != addr,
+                                    None => dtls_ice_only.load(Ordering::Acquire),
+                                };
+                                if refused {
+                                    ReceiveCounters::bump(&counters.dtls_dropped);
+                                    continue;
+                                }
+                            }
 
                             #[cfg(feature = "dtls-webrtc")]
                             if packet_class == RtpMuxPacketClass::Dtls
@@ -1625,6 +1656,15 @@ impl UdpRtpTransport {
             self.retarget(sdp);
             self.retarget_muxed_rtcp(sdp);
         }
+    }
+
+    /// Say whether ICE governs this session. While it does, DTLS datagrams
+    /// are taken only from the ICE-nominated address, and dropped until one
+    /// is nominated. (With a nominated address set they are taken only from
+    /// it whether or not this is set.)
+    #[cfg(feature = "dtls-webrtc")]
+    pub fn set_dtls_ice_only(&self, ice_only: bool) {
+        self.dtls_ice_only.store(ice_only, Ordering::Release);
     }
 
     /// The address ICE nominated, while it governs the destination.
@@ -2864,6 +2904,82 @@ mod tests {
         transport.store_remote_rtcp_addr(rtcp);
         transport.set_ice_selected_rtp_addr("203.0.113.20:40000".parse().unwrap());
         assert_eq!(transport.remote_rtcp_addr().await, Some(rtcp));
+    }
+
+    /// S7: once ICE nominated a peer address, DTLS is taken from that
+    /// address only, the first handshake included.
+    #[cfg(feature = "dtls-webrtc")]
+    #[tokio::test]
+    async fn s7_dtls_is_taken_only_from_the_ice_nominated_address() {
+        let config = RtpTransportConfig {
+            local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+            local_rtcp_addr: None,
+            symmetric_rtp: false,
+            rtcp_mux: true,
+            session_id: Some("s7-dtls-source".to_string()),
+            use_port_allocator: false,
+            buffer_config: Default::default(),
+        };
+        let transport = UdpRtpTransport::new(config).await.unwrap();
+        let ours = transport.local_rtp_addr().unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stranger = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        transport.set_ice_selected_rtp_addr(peer.local_addr().unwrap());
+        let _handshake = transport.dtls_conn_adapter().unwrap();
+        let settle = || tokio::time::sleep(Duration::from_millis(100));
+
+        stranger.send_to(&client_hello(9), ours).await.unwrap();
+        settle().await;
+        assert_eq!(
+            transport.receive_diagnostics().dtls_forwarded,
+            0,
+            "a stranger's ClientHello reached the handshake"
+        );
+        peer.send_to(&client_hello(1), ours).await.unwrap();
+        settle().await;
+        assert_eq!(transport.receive_diagnostics().dtls_forwarded, 1);
+    }
+
+    /// S7: when ICE governs the session, nothing is taken before a
+    /// nomination; without ICE the first handshake is unchanged.
+    #[cfg(feature = "dtls-webrtc")]
+    #[tokio::test]
+    async fn s7_dtls_waits_for_a_nomination_when_ice_governs() {
+        let config = RtpTransportConfig {
+            local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+            local_rtcp_addr: None,
+            symmetric_rtp: false,
+            rtcp_mux: true,
+            session_id: Some("s7-dtls-ice-only".to_string()),
+            use_port_allocator: false,
+            buffer_config: Default::default(),
+        };
+        let transport = UdpRtpTransport::new(config).await.unwrap();
+        let ours = transport.local_rtp_addr().unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sdp_default: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        transport.set_remote_rtp_addr(sdp_default).await;
+        let _handshake = transport.dtls_conn_adapter().unwrap();
+        let settle = || tokio::time::sleep(Duration::from_millis(100));
+
+        transport.set_dtls_ice_only(true);
+        peer.send_to(&client_hello(1), ours).await.unwrap();
+        settle().await;
+        assert_eq!(transport.receive_diagnostics().dtls_forwarded, 0);
+
+        transport.set_ice_selected_rtp_addr(peer.local_addr().unwrap());
+        peer.send_to(&client_hello(1), ours).await.unwrap();
+        settle().await;
+        assert_eq!(transport.receive_diagnostics().dtls_forwarded, 1);
+
+        // No ICE: the first handshake takes the peer's DTLS from wherever
+        // its NAT sends it, as before.
+        transport.clear_ice_selected_rtp_addr();
+        transport.set_dtls_ice_only(false);
+        let stranger = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        stranger.send_to(&client_hello(2), ours).await.unwrap();
+        settle().await;
+        assert_eq!(transport.receive_diagnostics().dtls_forwarded, 2);
     }
 
     #[tokio::test]

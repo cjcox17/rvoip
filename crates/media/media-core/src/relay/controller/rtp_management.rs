@@ -419,6 +419,46 @@ impl MediaSessionController {
         self.start_audio_transmission(dialog_id).await
     }
 
+    /// Name the IP addresses the signalling edge observed this dialog's
+    /// peer at (its NAT's public address). A plain-RTP stream then latches
+    /// only to the signalled address or one of these
+    /// ([`UdpRtpTransport::set_trusted_source_ips`](rvoip_rtp_core::transport::UdpRtpTransport::set_trusted_source_ips)).
+    pub async fn set_trusted_source_ips(
+        &self,
+        dialog_id: &DialogId,
+        ips: Vec<std::net::IpAddr>,
+    ) -> Result<()> {
+        let transport = self
+            .ice_transport(dialog_id)
+            .await
+            .ok_or_else(|| Error::session_not_found(dialog_id.as_str()))?;
+        let udp = transport
+            .as_any()
+            .downcast_ref::<rvoip_rtp_core::transport::UdpRtpTransport>()
+            .ok_or_else(|| {
+                Error::config("trusted source addresses need a UDP RTP transport".to_string())
+            })?;
+        udp.set_trusted_source_ips(ips);
+        Ok(())
+    }
+
+    /// Say whether ICE governs a dialog's media: DTLS is then taken only
+    /// from the ICE-nominated address
+    /// ([`UdpRtpTransport::set_dtls_ice_only`](rvoip_rtp_core::transport::UdpRtpTransport::set_dtls_ice_only)).
+    #[cfg(feature = "dtls-srtp")]
+    pub async fn set_dtls_ice_only(&self, dialog_id: &DialogId, ice_only: bool) -> Result<()> {
+        let transport = self
+            .ice_transport(dialog_id)
+            .await
+            .ok_or_else(|| Error::session_not_found(dialog_id.as_str()))?;
+        let udp = transport
+            .as_any()
+            .downcast_ref::<rvoip_rtp_core::transport::UdpRtpTransport>()
+            .ok_or_else(|| Error::config("DTLS needs a UDP RTP transport".to_string()))?;
+        udp.set_dtls_ice_only(ice_only);
+        Ok(())
+    }
+
     /// Terminate media flow (called when call ends)
     pub async fn terminate_media_flow(&self, dialog_id: &DialogId) -> Result<()> {
         info!("🛑 Terminating media flow for dialog: {}", dialog_id);
