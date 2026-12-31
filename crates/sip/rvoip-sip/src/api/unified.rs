@@ -12395,6 +12395,26 @@ impl UnifiedCoordinator {
         self.media_adapter.media_diagnostics(session).await
     }
 
+    /// The audio directions of `session`'s last committed offer/answer:
+    /// `(local, remote)`, each as its own side's SDP states it (a remote
+    /// `RecvOnly` or `Inactive` means the peer sends no media). `None` when
+    /// the session is gone.
+    pub fn media_directions(
+        &self,
+        session: &SessionId,
+    ) -> Option<(crate::types::MediaDirection, crate::types::MediaDirection)> {
+        self.helpers
+            .state_machine
+            .store
+            .with_session(session, |session| {
+                (
+                    session.local_media_direction,
+                    session.remote_media_direction,
+                )
+            })
+            .ok()
+    }
+
     pub(crate) async fn media_diagnostics_exact(
         &self,
         handle: &SessionRegistryHandle,
