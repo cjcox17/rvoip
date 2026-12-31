@@ -166,14 +166,6 @@ impl Probe {
     }
 }
 
-fn header_text(response: &Response, name: &str) -> Option<String> {
-    let text = String::from_utf8_lossy(&Message::Response(response.clone()).to_bytes()).to_string();
-    let prefix = format!("{}:", name.to_ascii_lowercase());
-    text.split("\r\n")
-        .find(|line| line.to_ascii_lowercase().starts_with(&prefix))
-        .map(|line| line[prefix.len()..].trim().to_string())
-}
-
 fn to_tag(response: &Response) -> Option<String> {
     response.to().and_then(|to| to.tag()).map(str::to_string)
 }

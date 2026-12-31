@@ -7593,6 +7593,8 @@ a=recvonly\r\n";
                 status_code: 180,
                 reason: "Ringing".to_string(),
             }],
+            opens_subscription: false,
+            refer_cseq: None,
         };
         let authority = Arc::clone(store.authority());
         let operation_store = Arc::clone(&store);
