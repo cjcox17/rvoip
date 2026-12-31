@@ -345,8 +345,13 @@ the same link). Nothing inside `dimpl` was changed.
   test first, `sip-dialog/src/transaction/server/invite.rs`
   `reliable_transport_does_not_retransmit_the_final_response`, exit 101
   (`left: 2 right: 1`).
-- Fix: Timer G starts only on UDP; Timer I is zero on a reliable transport.
-  Timer H (wait for ACK) is unchanged. The UAS core still resends a 2xx until
+- Fix: Timer G starts only on UDP. Timer H (wait for ACK) is unchanged.
+  Timer I (how long a confirmed server INVITE transaction lingers, zero on a
+  reliable transport by the RFC) was left at its configured value: making it
+  zero broke two existing tests that observe the Confirmed state on TCP
+  (`ingress_authorization_binds_non_2xx_ack_to_transport_peer`,
+  `non_2xx_ack_at_response_write_boundary_is_transaction_owned`), and it sends
+  nothing on the wire either way. The UAS core still resends a 2xx until
   the ACK on every transport, as RFC 3261 section 13.3.1.4 requires.
 - After: `cargo test -p rvoip-sip-dialog --lib transaction::server` exit 0 (26 passed).
 

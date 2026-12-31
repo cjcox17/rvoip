@@ -352,15 +352,7 @@ impl ServerInviteLogic {
         let timer_config = &data.timer_config;
 
         // Start Timer I that automatically transitions to Terminated state when it fires
-        // RFC 3261 section 17.2.1: Timer I is zero on a reliable transport.
-        let interval_i = if timer_utils::uses_unreliable_transport(
-            &data.response_route,
-            data.transport.default_transport_type(),
-        ) {
-            timer_config.wait_time_i
-        } else {
-            Duration::ZERO
-        };
+        let interval_i = timer_config.wait_time_i;
 
         // Use timer_utils to start the timer with transition
         let timer_manager = self.timer_factory.timer_manager();
