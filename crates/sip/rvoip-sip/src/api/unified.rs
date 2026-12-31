@@ -2706,6 +2706,12 @@ pub struct Config {
     /// Opt in to explicit per-call selection. Unclassified legs require DTLS.
     #[cfg(feature = "dtls-srtp")]
     pub inbound_leg_media: Option<crate::InboundLegMedia>,
+    /// Per-leg peer policy for inbound calls, decided from the initial
+    /// INVITE before the application hears of the call
+    /// ([`InboundLegPeerPolicy`](crate::adapters::media_adapter::InboundLegPeerPolicy)).
+    /// `None` (the default): inbound legs get a policy only when the
+    /// application sets one itself.
+    pub inbound_leg_peer_policy: Option<crate::adapters::media_adapter::InboundLegPeerPolicy>,
 
     /// Inbound jitter buffer: playout smoothing and packet-loss concealment
     /// for received audio.
@@ -3631,6 +3637,7 @@ impl Config {
             dtls_provider: crate::DtlsProvider::default(),
             #[cfg(feature = "dtls-srtp")]
             inbound_leg_media: None,
+            inbound_leg_peer_policy: None,
             srtp_required: false,
             amr_dtx: false,
             amr_auto_cmr: false,
@@ -3777,6 +3784,7 @@ impl Config {
             dtls_provider: crate::DtlsProvider::default(),
             #[cfg(feature = "dtls-srtp")]
             inbound_leg_media: None,
+            inbound_leg_peer_policy: None,
             srtp_required: false,
             amr_dtx: false,
             amr_auto_cmr: false,
@@ -10178,6 +10186,7 @@ impl UnifiedCoordinator {
         {
             media_adapter_inner.inbound_leg_media = config.inbound_leg_media.clone();
         }
+        media_adapter_inner.inbound_leg_peer_policy = config.inbound_leg_peer_policy.clone();
         media_adapter_inner.set_sdes_base64_mode(sdes_base64_mode);
         // Sprint 3 C1 — propagate Comfort Noise opt-in.
         media_adapter_inner.set_comfort_noise(config.comfort_noise_enabled);

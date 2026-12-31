@@ -4114,6 +4114,16 @@ impl SessionCrossCrateEventHandler {
             setup_guard.finish_success();
             return Ok(());
         }
+        // The application's rule for this leg's peer, in force before the
+        // session exists: nothing can negotiate or answer its SDP first.
+        if let Some(policy) = self
+            .media_adapter
+            .inbound_leg_peer_policy
+            .as_ref()
+            .and_then(|decide| decide(raw_request.as_deref().unwrap_or_default()))
+        {
+            crate::adapters::media_adapter::set_leg_peer_policy(&session_id, policy);
+        }
         let initial_state = InboundInviteInitialState {
             local_uri: to.clone(),
             remote_uri: from.clone(),
@@ -4133,6 +4143,9 @@ impl SessionCrossCrateEventHandler {
                 }
             })
             .await;
+        if create_result.is_err() {
+            crate::adapters::media_adapter::clear_leg_peer_policy(&session_id);
+        }
         drop(admission_guard);
         let created_session = match create_result {
             Ok(session) => session,

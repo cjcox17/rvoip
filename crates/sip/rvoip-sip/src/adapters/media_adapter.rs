@@ -67,6 +67,15 @@ pub struct LegPeerPolicy {
     pub observed_peer_ips: Vec<IpAddr>,
 }
 
+/// Decides an inbound leg's [`LegPeerPolicy`] from its initial INVITE, as
+/// received (empty when the bytes were not kept). It is called once, on the
+/// path that admits the INVITE, before the session exists: the policy is in
+/// force before the application hears of the call and before any SDP is
+/// negotiated or answered, so it cannot lose a race with an answer. `None`
+/// leaves the leg without a policy.
+pub type InboundLegPeerPolicy =
+    std::sync::Arc<dyn Fn(&[u8]) -> Option<LegPeerPolicy> + Send + Sync>;
+
 static LEG_PEER_POLICIES: std::sync::LazyLock<DashMap<SessionId, LegPeerPolicy>> =
     std::sync::LazyLock::new(DashMap::new);
 
@@ -1623,6 +1632,8 @@ pub struct MediaAdapter {
     dtls_provider: crate::DtlsProvider,
     #[cfg(feature = "dtls-srtp")]
     pub(crate) inbound_leg_media: Option<crate::InboundLegMedia>,
+    /// [`crate::api::unified::Config::inbound_leg_peer_policy`].
+    pub(crate) inbound_leg_peer_policy: Option<InboundLegPeerPolicy>,
 
     /// Per-negotiation certificate identity retained until the exact SIP
     /// answer/ACK commit boundary starts the handshake.
@@ -1814,6 +1825,7 @@ impl MediaAdapter {
             dtls_provider: crate::DtlsProvider::default(),
             #[cfg(feature = "dtls-srtp")]
             inbound_leg_media: None,
+            inbound_leg_peer_policy: None,
             #[cfg(feature = "dtls-srtp")]
             pending_dtls_identities: Arc::new(DashMap::new()),
             #[cfg(feature = "dtls-srtp")]
@@ -7341,6 +7353,7 @@ impl Clone for MediaAdapter {
             dtls_provider: self.dtls_provider,
             #[cfg(feature = "dtls-srtp")]
             inbound_leg_media: self.inbound_leg_media.clone(),
+            inbound_leg_peer_policy: self.inbound_leg_peer_policy.clone(),
             #[cfg(feature = "dtls-srtp")]
             pending_dtls_identities: self.pending_dtls_identities.clone(),
             #[cfg(feature = "dtls-srtp")]
