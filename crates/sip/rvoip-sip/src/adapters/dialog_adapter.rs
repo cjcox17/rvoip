@@ -3112,6 +3112,7 @@ impl DialogAdapter {
             precomputed_authorization: None,
             outbound_proxy_uri,
             supported_100rel: false,
+            session_timer: None,
             registered_flow_routes: Vec::new(),
             extra_headers,
         };
@@ -4943,6 +4944,25 @@ impl DialogAdapter {
             None => return Ok(None),
         };
         self.dialog_identity_exact(&handle).await
+    }
+
+    /// Set the RFC 4028 session-timer choice for one call's dialog.
+    pub(crate) fn set_session_timer_override(
+        &self,
+        session_id: &SessionId,
+        session_timer: rvoip_sip_dialog::dialog::SessionTimerOverride,
+    ) -> Result<()> {
+        let handle = self
+            .store
+            .lifecycle_handle(session_id)
+            .ok_or_else(|| SessionError::SessionNotFound(session_id.0.clone()))?;
+        let dialog_id = resolve_dialog_for_handle_exact(self.store.as_ref(), &handle)
+            .ok_or_else(|| SessionError::SessionNotFound(session_id.0.clone()))?;
+        self.dialog_api
+            .dialog_manager()
+            .core()
+            .set_session_timer_override(&dialog_id, Some(session_timer))
+            .map_err(|_| SessionError::SessionNotFound(session_id.0.clone()))
     }
 
     /// Fetch dialog identity only for a captured session generation.

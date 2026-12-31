@@ -362,6 +362,7 @@ pub use handle::{
 };
 
 // DialogIdentity (used when orchestrating attended transfer from a higher layer)
+pub use rvoip_sip_dialog::dialog::SessionTimerOverride;
 pub use types::{DialogIdentity, ReplacesRequest};
 
 // IncomingCall / IncomingCallGuard / IncomingRequest / IncomingResponse / IncomingRegister

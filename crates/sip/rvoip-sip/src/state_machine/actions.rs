@@ -1852,6 +1852,7 @@ pub(crate) fn materialize_invite_options(
         precomputed_authorization: snapshot.precomputed_auth.clone(),
         outbound_proxy_uri,
         supported_100rel: snapshot.supported_100rel,
+        session_timer: snapshot.session_timer,
         registered_flow_routes: snapshot.registered_flow_routes.clone(),
         extra_headers: extras,
     };

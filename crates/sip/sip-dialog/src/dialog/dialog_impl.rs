@@ -152,6 +152,11 @@ pub struct Dialog {
     /// timers are disabled or not negotiated on this dialog.
     pub session_expires_secs: Option<u32>,
 
+    /// Session-timer choice the application made for this call alone
+    /// (RFC 4028). `None` follows the endpoint configuration.
+    #[serde(default)]
+    pub session_timer_override: Option<SessionTimerOverride>,
+
     /// Whether we are the refresher (per the `refresher=` parameter of the
     /// negotiated `Session-Expires` header). Only meaningful when
     /// `session_expires_secs.is_some()`.
@@ -173,6 +178,19 @@ pub struct Dialog {
     /// `Session-Expires` turns the session timer off (RFC 4028 §7.2, §7.4);
     /// a 2xx to a request that never proposed a timer leaves it alone.
     pub session_timer_request_cseqs: Vec<u32>,
+}
+
+/// A session-timer setting for one call that replaces the endpoint-wide
+/// configuration (RFC 4028).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionTimerOverride {
+    /// No session timer on this call: none is offered, none is accepted,
+    /// and the call never ends because a refresh did not happen.
+    Disabled,
+    /// Run the session timer with this interval in seconds, also when the
+    /// endpoint configuration has timers off. Values below the configured
+    /// `Min-SE` are raised to it.
+    Interval(u32),
 }
 
 /// Most forks of one INVITE whose early state is kept. A fork beyond this
@@ -285,6 +303,7 @@ impl Dialog {
             peer_supports_100rel: false,
             peer_requires_100rel: false,
             session_expires_secs: None,
+            session_timer_override: None,
             is_session_refresher: false,
             peer_allows_update: None,
             session_timer_peer_min_se: None,
@@ -499,6 +518,7 @@ impl Dialog {
             peer_supports_100rel: false,
             peer_requires_100rel: false,
             session_expires_secs: None,
+            session_timer_override: None,
             is_session_refresher: false,
             peer_allows_update: None,
             session_timer_peer_min_se: None,
@@ -623,6 +643,7 @@ impl Dialog {
             peer_supports_100rel: false,
             peer_requires_100rel: false,
             session_expires_secs: None,
+            session_timer_override: None,
             is_session_refresher: false,
             peer_allows_update: None,
             session_timer_peer_min_se: None,

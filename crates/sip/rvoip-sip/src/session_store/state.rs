@@ -1764,6 +1764,7 @@ mod tests {
             extra_headers: vec![secret_header()],
             topology_hiding: true,
             plain_rtp: false,
+            session_timer: None,
             #[cfg(feature = "dtls-srtp")]
             leg_media: None,
             registered_flow_routes: Vec::new(),

@@ -12941,6 +12941,38 @@ impl UnifiedCoordinator {
         self.dialog_adapter.dialog_identity(session_id).await
     }
 
+    /// Choose the RFC 4028 session timer for one call, instead of
+    /// [`Config::session_timer_secs`].
+    ///
+    /// For an incoming call, call this before answering: the 2xx is then
+    /// negotiated with this choice.
+    /// [`SessionTimerOverride::Disabled`](crate::api::SessionTimerOverride::Disabled)
+    /// answers without `Session-Expires` and this side never ends the call
+    /// over a missing refresh;
+    /// [`SessionTimerOverride::Interval`](crate::api::SessionTimerOverride::Interval)
+    /// runs the timer with that interval (at least the configured `Min-SE`,
+    /// and at least 90 seconds) even when the endpoint has timers off.
+    /// For an outgoing call use
+    /// [`OutboundCallBuilder::with_session_timer`](crate::api::send::OutboundCallBuilder::with_session_timer),
+    /// which applies from the first INVITE. On an answered call the choice
+    /// only affects refreshes negotiated after it is set.
+    pub fn set_session_timer(
+        &self,
+        session_id: &SessionId,
+        session_timer: crate::api::SessionTimerOverride,
+    ) -> Result<()> {
+        if let crate::api::SessionTimerOverride::Interval(secs) = session_timer {
+            if secs < 90 {
+                return Err(SessionError::InvalidInput(
+                    "a session timer interval is at least 90 seconds (RFC 4028 section 5)"
+                        .to_string(),
+                ));
+            }
+        }
+        self.dialog_adapter
+            .set_session_timer_override(session_id, session_timer)
+    }
+
     /// Resolve the `Replaces` header (RFC 3891) of an incoming INVITE to
     /// the call of this endpoint it names. `None` when the request has no
     /// such header or it names no live call that may be replaced.

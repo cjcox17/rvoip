@@ -109,6 +109,9 @@ pub struct OutboundCallOptionsSnapshot {
     /// configured secure/WebRTC profile. See
     /// [`OutboundCallBuilder::with_plain_rtp`].
     pub plain_rtp: bool,
+    /// RFC 4028 session-timer setting for this call alone. See
+    /// [`OutboundCallBuilder::with_session_timer`].
+    pub session_timer: Option<crate::api::SessionTimerOverride>,
     #[cfg(feature = "dtls-srtp")]
     /// Selection frozen at originate time for this call only.
     pub leg_media: Option<crate::LegMedia>,
@@ -183,6 +186,7 @@ pub struct OutboundCallBuilder {
     state: BuilderHeaderState,
     topology_hiding: bool,
     plain_rtp: bool,
+    session_timer: Option<crate::api::SessionTimerOverride>,
     #[cfg(feature = "dtls-srtp")]
     pub(crate) leg_media: Option<crate::LegMedia>,
     registered_flow_routes: Vec<rvoip_sip_transport::TransportRoute>,
@@ -214,6 +218,7 @@ impl OutboundCallBuilder {
             state: BuilderHeaderState::default(),
             topology_hiding: false,
             plain_rtp: false,
+            session_timer: None,
             #[cfg(feature = "dtls-srtp")]
             leg_media: None,
             registered_flow_routes: Vec::new(),
@@ -383,6 +388,23 @@ impl OutboundCallBuilder {
         self
     }
 
+    /// Choose the RFC 4028 session timer for this call alone, instead of
+    /// [`Config::session_timer_secs`](crate::api::unified::Config::session_timer_secs).
+    ///
+    /// [`SessionTimerOverride::Disabled`](crate::api::SessionTimerOverride::Disabled)
+    /// offers no timer (no `Session-Expires`, no `timer` option tag) and
+    /// follows none the far end names, so this call never ends because a
+    /// refresh did not happen. Use it for calls that must not be cut, such
+    /// as emergency calls.
+    /// [`SessionTimerOverride::Interval`](crate::api::SessionTimerOverride::Interval)
+    /// offers that interval even when the endpoint has timers off. The
+    /// choice holds for authentication and 422 retries of this INVITE and
+    /// for the refreshes of the call.
+    pub fn with_session_timer(mut self, session_timer: crate::api::SessionTimerOverride) -> Self {
+        self.session_timer = Some(session_timer);
+        self
+    }
+
     /// Select media for this exact route. Requires per-leg mode at startup.
     #[cfg(feature = "dtls-srtp")]
     pub fn with_leg_media(mut self, policy: crate::LegMedia) -> Self {
@@ -499,6 +521,7 @@ impl OutboundCallBuilder {
             supported_100rel: self.supported_100rel,
             extra_headers,
             plain_rtp: self.plain_rtp,
+            session_timer: self.session_timer,
             #[cfg(feature = "dtls-srtp")]
             leg_media: self.leg_media,
             topology_hiding: self.topology_hiding,
@@ -627,6 +650,7 @@ mod tests {
             )],
             topology_hiding: true,
             plain_rtp: false,
+            session_timer: None,
             #[cfg(feature = "dtls-srtp")]
             leg_media: None,
             registered_flow_routes: Vec::new(),

@@ -632,8 +632,8 @@ pub use api::unified::{
 };
 pub use api::{
     Config, DtlsSetupRole, MediaMode, RegistrationHandle, RegistrationInfo, RegistrationStatus,
-    ReplacesRequest, SdesBase64Mode, SipContactMode, SipTlsMode, SrtpKeyingMode, SrtpSuitePolicy,
-    UnifiedCoordinator,
+    ReplacesRequest, SdesBase64Mode, SessionTimerOverride, SipContactMode, SipTlsMode,
+    SrtpKeyingMode, SrtpSuitePolicy, UnifiedCoordinator,
 };
 #[cfg(feature = "dtls-srtp")]
 pub use rvoip_rtp_core::dtls_srtp::{dtls_counters, DtlsCounters, DtlsProvider};

@@ -289,6 +289,17 @@ impl IncomingCall {
         self.coordinator.replaces_for_invite(request).await
     }
 
+    /// Choose the RFC 4028 session timer for this call alone before it is
+    /// answered; see
+    /// [`UnifiedCoordinator::set_session_timer`](crate::api::unified::UnifiedCoordinator::set_session_timer).
+    pub fn set_session_timer(
+        &self,
+        session_timer: crate::api::SessionTimerOverride,
+    ) -> crate::errors::Result<()> {
+        self.coordinator
+            .set_session_timer(&self.call_id, session_timer)
+    }
+
     /// Construct an `IncomingCall` with a parsed inbound INVITE retained.
     /// Populates [`Self::headers`] from the request for compatibility with the
     /// legacy field while preserving the captured exact lifecycle.

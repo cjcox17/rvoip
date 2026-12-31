@@ -6135,6 +6135,51 @@ mod outbound_flow_handler_tests {
         assert_eq!(prack.uri().to_string(), "sip:bob@127.0.0.1:5094");
     }
 
+    /// RFC 4028 per call: a call the application took the session timer off
+    /// for does not follow a `Session-Expires` the 2xx names anyway, so it
+    /// is never ended for a refresh that did not come.
+    #[tokio::test]
+    async fn session_timer_disabled_for_a_call_ignores_the_timer_in_the_2xx() {
+        use crate::dialog::SessionTimerOverride;
+        use rvoip_sip_core::types::session_expires::{Refresher, SessionExpires};
+        use rvoip_sip_core::types::TypedHeader;
+
+        for (choice, expected) in [
+            (None, Some(90)),
+            (Some(SessionTimerOverride::Disabled), None),
+        ] {
+            let (manager, _transport, dialog_id, transaction_id, invite) =
+                forked_invite_fixture("timer-2xx", None).await;
+            manager
+                .set_session_timer_override(&dialog_id, choice)
+                .expect("dialog exists");
+            let mut ok = rvoip_sip_core::builder::SimpleResponseBuilder::response_from_request(
+                &invite,
+                rvoip_sip_core::StatusCode::Ok,
+                None,
+            )
+            .to("Bob", "sip:bob@peer-aor.invalid", Some("bob-tag"))
+            .contact("sip:bob@127.0.0.1:5093", None)
+            .build();
+            ok.headers
+                .push(TypedHeader::SessionExpires(SessionExpires::new(
+                    90,
+                    Some(Refresher::Uas),
+                )));
+            let _ = manager
+                .handle_transaction_success_response(&dialog_id, &transaction_id, ok, None)
+                .await;
+            assert_eq!(
+                manager
+                    .get_dialog(&dialog_id)
+                    .expect("dialog")
+                    .session_expires_secs,
+                expected,
+                "session timer after the 2xx with choice {choice:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn wildcard_contact_uses_observed_source_for_reason_bye() {
         let (manager, transport) = make_recording_manager().await;
