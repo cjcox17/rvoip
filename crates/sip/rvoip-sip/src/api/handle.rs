@@ -1508,6 +1508,14 @@ impl SessionHandle {
         }
     }
 
+    /// Name the sources mixed into the audio sent on this call
+    /// ([`UnifiedCoordinator::set_contributing_sources`]).
+    pub async fn set_contributing_sources(&self, sources: &[u32]) -> Result<()> {
+        self.coordinator
+            .set_contributing_sources(&self.call_id, sources)
+            .await
+    }
+
     /// Snapshot this call's media plumbing (socket, signalled and current
     /// peer address, SRTP state, receive-loop and symmetric-RTP counters,
     /// bridge partner) for diagnosing a leg that carries no audio. `None`

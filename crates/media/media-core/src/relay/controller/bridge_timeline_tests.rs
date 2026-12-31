@@ -157,17 +157,32 @@ fn at_or_after(a: u32, b: u32) -> bool {
 /// an event's later packets are exempt, but its start may not be before
 /// anything sent earlier, and audio after it may not be before its start.
 fn assert_one_timeline(packets: &[RtpPacket]) {
+    assert_one_timeline_with_loss(packets, 0);
+}
+
+/// [`assert_one_timeline`] for a stream that relays a party who lost
+/// `lost` single packets on the way in: each shows as one missing sequence
+/// number, exactly where the timestamps step over a frame, and nowhere else.
+fn assert_one_timeline_with_loss(packets: &[RtpPacket], lost: usize) {
     assert!(!packets.is_empty());
     let mut newest: Option<u32> = None;
     let mut events_started: Vec<u32> = Vec::new();
+    let mut gaps = 0;
     for (index, packet) in packets.iter().enumerate() {
         let header = &packet.header;
         if let Some(before) = index.checked_sub(1).map(|i| &packets[i].header) {
-            assert_eq!(
-                header.sequence_number,
-                before.sequence_number.wrapping_add(1),
-                "sequence gap"
-            );
+            let step = header.sequence_number.wrapping_sub(before.sequence_number);
+            if step == 2 && gaps < lost {
+                gaps += 1;
+                assert_eq!(
+                    header.timestamp.wrapping_sub(before.timestamp),
+                    2 * FRAME,
+                    "a sequence gap that is not the lost frame: {:?}",
+                    summary(packets)
+                );
+            } else {
+                assert_eq!(step, 1, "sequence gap: {:?}", summary(packets));
+            }
             assert_eq!(header.ssrc, before.ssrc, "one outgoing SSRC");
         }
         let repeat =
@@ -191,6 +206,7 @@ fn assert_one_timeline(packets: &[RtpPacket]) {
         }
         newest = Some(header.timestamp);
     }
+    assert_eq!(gaps, lost, "lost packets must show as sequence gaps");
 }
 
 fn summary(packets: &[RtpPacket]) -> Vec<(u8, u32, bool, u8)> {
@@ -267,7 +283,9 @@ async fn app_audio_then_relayed_audio_then_app_audio_stay_on_one_timeline() {
     app_audio(&controller, &observed, 1_000_000 + 8 * FRAME, 8).await;
 
     let packets = finish(observer).await;
-    assert_one_timeline(&packets);
+    // The frame the far party lost is missing here too (item 5): one
+    // sequence number is skipped, where the timestamps step over it.
+    assert_one_timeline_with_loss(&packets, 1);
     let runs = runs(&packets);
     let shape: Vec<u8> = runs.iter().map(|(who, _)| *who).collect();
     assert_eq!(shape, vec![0, FAR_A, 0], "{:?}", summary(&packets));
@@ -488,4 +506,404 @@ async fn audio_stamped_from_next_rtp_timestamp_is_sent_as_stamped() {
     // The 100 ms pause after the bridge is in the timeline.
     let gap = next.wrapping_sub(runs[0].1.last().unwrap().header.timestamp);
     assert!(gap >= 800, "gap {gap}");
+}
+
+/// Item 5: a relay does not renumber. What the source leg lost is missing
+/// on the destination leg, what arrived out of order leaves out of order,
+/// and telephone-event packets the relay consumed leave no hole.
+#[tokio::test]
+async fn relayed_audio_keeps_the_sources_sequence_gaps_and_order() {
+    let controller = MediaSessionController::new();
+    let observed = leg(&controller, "sequence-observed", "PCMU").await;
+    let far = leg(&controller, "sequence-far", "PCMU").await;
+    let observer = observe(&observed, &[PCMU, TELEPHONE_EVENT]);
+    let bridge = controller
+        .bridge_sessions(far.id.clone(), observed.id.clone())
+        .await
+        .unwrap();
+
+    // Source sequence numbers as they arrive, across the 16-bit wrap:
+    // 65533 is lost, 2 and 3 arrive swapped, 5..=7 are one telephone-event
+    // (three packets), then audio goes on.
+    let first = 65_530u16;
+    let arrivals: [(u16, bool); 13] = [
+        (0, false),
+        (1, false),
+        (2, false),
+        // 3 lost
+        (4, false),
+        (5, false),
+        (6, false),
+        (8, false),
+        (7, false),
+        (9, false),
+        (10, true),
+        (11, true),
+        (12, true),
+        (13, false),
+    ];
+    let mut event_start = 0;
+    for (offset, event) in arrivals {
+        let sequence = first.wrapping_add(offset);
+        let timestamp = 3_000_000_000u32.wrapping_add(u32::from(offset) * FRAME);
+        let packet = if event {
+            if event_start == 0 {
+                event_start = timestamp;
+            }
+            // Digit 5, end bit set, 800 ticks: three copies of the end.
+            RtpPacket::new_with_payload(
+                TELEPHONE_EVENT,
+                sequence,
+                event_start,
+                0x5E90_0005,
+                Bytes::from_static(&[5, 0x8A, 0x03, 0x20]),
+            )
+        } else {
+            RtpPacket::new_with_payload(
+                PCMU,
+                sequence,
+                timestamp,
+                0x5E90_0005,
+                Bytes::from(vec![offset as u8; FRAME as usize]),
+            )
+        };
+        far.peer
+            .send_to(&packet.serialize().unwrap(), ("127.0.0.1", far.port))
+            .await
+            .unwrap();
+        tokio::time::sleep(PACE).await;
+    }
+    let packets = finish(observer).await;
+    drop(bridge);
+
+    assert!(
+        packets.iter().all(|p| p.header.payload_type == PCMU),
+        "telephone-events are not relayed as packets: {:?}",
+        summary(&packets)
+    );
+    // Which source packet each relayed packet is, by its payload fill, and
+    // the sequence number it left with relative to the first.
+    let base = packets[0].header.sequence_number;
+    let sent: Vec<(u8, u16)> = packets
+        .iter()
+        .map(|p| (p.payload[0], p.header.sequence_number.wrapping_sub(base)))
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            // The lost packet's number is not reused.
+            (4, 4),
+            (5, 5),
+            (6, 6),
+            // Reordered packets keep the numbers that say so.
+            (8, 8),
+            (7, 7),
+            (9, 9),
+            // The three event packets the relay consumed leave no hole.
+            (13, 10),
+        ],
+        "relayed sequence numbers"
+    );
+}
+
+const PCMA_FRAME: usize = FRAME as usize;
+const COMFORT_NOISE: u8 = 13;
+
+/// A far party with silence suppression: `speech` frames of audio, one
+/// RFC 3389 comfort-noise packet at the start of a 200 ms pause, then
+/// `speech` frames again (marker on the first, as a talkspurt starts).
+async fn speech_pause_speech(far: &mut Far, leg: &Leg, speech: u32) {
+    far.send(leg, speech, &[]).await;
+    let noise = RtpPacket::new_with_payload(
+        COMFORT_NOISE,
+        far.sequence,
+        far.timestamp,
+        far.ssrc,
+        Bytes::from_static(&[60]),
+    );
+    leg.peer
+        .send_to(&noise.serialize().unwrap(), ("127.0.0.1", leg.port))
+        .await
+        .unwrap();
+    far.sequence = far.sequence.wrapping_add(1);
+    far.timestamp = far.timestamp.wrapping_add(10 * FRAME);
+    tokio::time::sleep(10 * PACE).await;
+    far.send(leg, speech, &[]).await;
+}
+
+/// Item 8c: comfort noise received on one leg of a bridge reaches the other
+/// leg only where that leg negotiated it and the controller sends comfort
+/// noise at all. Otherwise the relayed stream pauses (silence at the far
+/// end): no PT 13 packet, nothing decoded from the noise byte, and on the
+/// pass-through relay no hole in the sequence numbers.
+#[tokio::test]
+async fn comfort_noise_is_relayed_only_to_a_leg_that_negotiated_it() {
+    // (destination codec, controller sends CN, what the leg negotiated,
+    //  expect PT 13 on the wire)
+    let cases: [(&str, bool, Option<bool>, bool); 8] = [
+        // Transcoding bridge (PCMU -> PCMA).
+        ("PCMA", false, None, false),
+        ("PCMA", true, Some(false), false),
+        ("PCMA", true, Some(true), true),
+        ("PCMA", true, None, true),
+        // Pass-through relay (PCMU -> PCMU).
+        ("PCMU", false, None, false),
+        ("PCMU", true, Some(false), false),
+        ("PCMU", true, Some(true), true),
+        ("PCMU", true, None, true),
+    ];
+    for (index, (codec, enabled, negotiated, expect_noise)) in cases.into_iter().enumerate() {
+        let case = format!("{codec} enabled={enabled} negotiated={negotiated:?}");
+        let controller = MediaSessionController::new();
+        controller.set_comfort_noise_enabled(enabled);
+        let observed = leg(&controller, &format!("cn-observed-{index}"), codec).await;
+        let far = leg(&controller, &format!("cn-far-{index}"), "PCMU").await;
+        if let Some(negotiated) = negotiated {
+            controller.set_comfort_noise_negotiated(&observed.id, negotiated);
+        }
+        let audio = if codec == "PCMA" { PCMA } else { PCMU };
+        let observer = observe(&observed, &[PCMU, PCMA, COMFORT_NOISE]);
+        let mode = if codec == "PCMA" {
+            BridgeMode::Transcode
+        } else {
+            BridgeMode::Relay
+        };
+        let bridge = controller
+            .bridge_sessions_with_mode(far.id.clone(), observed.id.clone(), mode)
+            .await
+            .unwrap();
+        let mut a = Far {
+            ssrc: 0xC0C0_0013,
+            sequence: 700,
+            timestamp: 1_000_000,
+            pt: PCMU,
+            fill: FAR_A,
+        };
+        speech_pause_speech(&mut a, &far, 6).await;
+        let packets = finish(observer).await;
+        drop(bridge);
+
+        let noise = packets
+            .iter()
+            .filter(|p| p.header.payload_type == COMFORT_NOISE)
+            .count();
+        assert_eq!(
+            noise,
+            usize::from(expect_noise),
+            "{case}: comfort-noise packets sent: {:?}",
+            summary(&packets)
+        );
+        let speech: Vec<&RtpPacket> = packets
+            .iter()
+            .filter(|p| p.header.payload_type == audio)
+            .collect();
+        assert!(
+            packets
+                .iter()
+                .all(|p| p.header.payload_type == audio || p.header.payload_type == COMFORT_NOISE),
+            "{case}: {:?}",
+            summary(&packets)
+        );
+        // The noise byte was not decoded into audio: what leaves is the
+        // twelve speech frames, each a whole 20 ms frame.
+        assert!(
+            (11..=12).contains(&speech.len()),
+            "{case}: {} audio packets: {:?}",
+            speech.len(),
+            summary(&packets)
+        );
+        assert!(
+            speech.iter().all(|p| p.payload.len() == PCMA_FRAME),
+            "{case}"
+        );
+        // The pause is a pause: the timestamps step over it once.
+        let pauses = speech
+            .windows(2)
+            .filter(|pair| {
+                pair[1]
+                    .header
+                    .timestamp
+                    .wrapping_sub(pair[0].header.timestamp)
+                    > 4 * FRAME
+            })
+            .count();
+        assert_eq!(pauses, 1, "{case}: {:?}", summary(&packets));
+        if codec == "PCMU" && !expect_noise {
+            // The dropped packet used a source sequence number; the relay
+            // stepped over it rather than report a loss.
+            for pair in packets.windows(2) {
+                assert_eq!(
+                    pair[1].header.sequence_number,
+                    pair[0].header.sequence_number.wrapping_add(1),
+                    "{case}: {:?}",
+                    summary(&packets)
+                );
+            }
+        }
+    }
+}
+
+/// Item 8c: the controller's own silence gate sends comfort noise only to
+/// a leg that negotiated it. On a leg that did not, silence is sent as
+/// audio.
+#[tokio::test]
+async fn the_silence_gate_sends_no_comfort_noise_to_a_leg_that_did_not_negotiate_it() {
+    for (index, (negotiated, expect_noise)) in
+        [(Some(false), false), (Some(true), true), (None, true)]
+            .into_iter()
+            .enumerate()
+    {
+        let controller = MediaSessionController::new();
+        controller.set_comfort_noise_enabled(true);
+        let observed = leg(&controller, &format!("cn-gate-{index}"), "PCMU").await;
+        if let Some(negotiated) = negotiated {
+            controller.set_comfort_noise_negotiated(&observed.id, negotiated);
+        }
+        let observer = observe(&observed, &[PCMU, COMFORT_NOISE]);
+        // Speech, then digital silence.
+        app_audio(&controller, &observed, 4_000, 5).await;
+        for i in 0..25u32 {
+            let frame = AudioFrame::new(vec![0; FRAME as usize], 8_000, 1, 4_000 + (5 + i) * FRAME);
+            controller
+                .encode_and_send_audio(&observed.id, frame)
+                .await
+                .unwrap();
+            tokio::time::sleep(PACE).await;
+        }
+        let packets = finish(observer).await;
+        let noise = packets
+            .iter()
+            .filter(|p| p.header.payload_type == COMFORT_NOISE)
+            .count();
+        let audio = packets
+            .iter()
+            .filter(|p| p.header.payload_type == PCMU)
+            .count();
+        if expect_noise {
+            assert!(
+                noise >= 1,
+                "negotiated={negotiated:?}: {:?}",
+                summary(&packets)
+            );
+            assert!(
+                audio < 30,
+                "negotiated={negotiated:?}: silence was sent as audio"
+            );
+        } else {
+            assert_eq!(
+                noise,
+                0,
+                "negotiated={negotiated:?}: {:?}",
+                summary(&packets)
+            );
+            assert_eq!(audio, 30, "negotiated={negotiated:?}: audio was withheld");
+        }
+    }
+}
+
+/// LOW-6 (RFC 3550 5.1, 7.1): a conference mixer's output on a leg names
+/// the other participants as contributing sources, under the leg's own
+/// SSRC. Each leg reports the SSRC its participant sends with, which is
+/// what the mixer lists on the other legs.
+#[tokio::test]
+async fn low6_a_mixed_leg_names_the_other_participants() {
+    let controller = MediaSessionController::new();
+    let alice = leg(&controller, "low6-alice", "PCMU").await;
+    let bob = leg(&controller, "low6-bob", "PCMU").await;
+    let carol = leg(&controller, "low6-carol", "PCMA").await;
+
+    // Bob and Carol talk; the node learns their SSRCs from their legs.
+    let mut from_bob = Far {
+        ssrc: 0x0B0B_0001,
+        sequence: 1,
+        timestamp: 1_000,
+        pt: PCMU,
+        fill: FAR_A,
+    };
+    let mut from_carol = Far {
+        ssrc: 0x0CA4_0002,
+        sequence: 1,
+        timestamp: 9_000,
+        pt: PCMA,
+        fill: FAR_B,
+    };
+    from_bob.send(&bob, 4, &[]).await;
+    from_carol.send(&carol, 4, &[]).await;
+    let ssrc_of = |dialog: DialogId| {
+        let controller = &controller;
+        async move {
+            controller
+                .media_diagnostics(&dialog)
+                .await
+                .unwrap()
+                .remote_ssrc
+        }
+    };
+    assert_eq!(ssrc_of(bob.id.clone()).await, Some(0x0B0B_0001));
+    assert_eq!(ssrc_of(carol.id.clone()).await, Some(0x0CA4_0002));
+    assert_eq!(ssrc_of(alice.id.clone()).await, None, "alice sent nothing");
+
+    // Alice hears Bob and Carol mixed.
+    let observer = observe(&alice, &[PCMU, TELEPHONE_EVENT]);
+    app_audio(&controller, &alice, 50_000, 3).await;
+    controller
+        .set_contributing_sources(&alice.id, &[0x0B0B_0001, 0x0CA4_0002])
+        .await
+        .unwrap();
+    app_audio(&controller, &alice, 50_000 + 3 * FRAME, 3).await;
+    controller
+        .send_dtmf_packet(&alice.id, '1', 60)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Carol leaves the mix, then everybody does.
+    controller
+        .set_contributing_sources(&alice.id, &[0x0B0B_0001])
+        .await
+        .unwrap();
+    app_audio(&controller, &alice, 50_000 + 20 * FRAME, 3).await;
+    controller
+        .set_contributing_sources(&alice.id, &[])
+        .await
+        .unwrap();
+    app_audio(&controller, &alice, 50_000 + 23 * FRAME, 3).await;
+    let packets = finish(observer).await;
+
+    let diagnostics = controller.media_diagnostics(&alice.id).await.unwrap();
+    assert!(packets
+        .iter()
+        .all(|packet| packet.header.ssrc == diagnostics.local_ssrc));
+    assert!(diagnostics.contributing_sources.is_empty());
+    let audio: Vec<&RtpPacket> = packets
+        .iter()
+        .filter(|packet| packet.header.payload_type == PCMU)
+        .collect();
+    assert_eq!(audio.len(), 12, "{:?}", summary(&packets));
+    let lists: Vec<Vec<u32>> = audio.iter().map(|p| p.header.csrc.clone()).collect();
+    let both = vec![0x0B0B_0001, 0x0CA4_0002];
+    let expected: Vec<Vec<u32>> = [vec![], both, vec![0x0B0B_0001], vec![]]
+        .into_iter()
+        .flat_map(|list| std::iter::repeat_n(list, 3))
+        .collect();
+    assert_eq!(lists, expected);
+    assert!(audio.iter().all(
+        |packet| usize::from(packet.header.cc) == packet.header.csrc.len()
+            && packet.payload.len() == FRAME as usize
+    ));
+    let events: Vec<&RtpPacket> = packets
+        .iter()
+        .filter(|packet| packet.header.payload_type == TELEPHONE_EVENT)
+        .collect();
+    assert!(!events.is_empty());
+    assert!(
+        events.iter().all(|packet| packet.header.cc == 0),
+        "a telephone-event is not a mix"
+    );
+    assert!(controller
+        .set_contributing_sources(&DialogId::new("low6-unknown"), &[1])
+        .await
+        .is_err());
 }

@@ -278,6 +278,28 @@ impl IncomingCall {
         Self::new_captured(call_id, from, to, sdp, coordinator, Some(lifecycle_handle))
     }
 
+    /// The call this INVITE asks to replace (`Replaces`, RFC 3891), if any.
+    ///
+    /// `None` for an ordinary call. `Some` means the stack validated the
+    /// header against a live call of this endpoint; see
+    /// [`ReplacesRequest`](crate::api::types::ReplacesRequest) for what the
+    /// application has to decide. Nothing is replaced automatically.
+    pub async fn replaces(&self) -> Option<crate::api::types::ReplacesRequest> {
+        let request = self.request.as_ref()?;
+        self.coordinator.replaces_for_invite(request).await
+    }
+
+    /// Choose the RFC 4028 session timer for this call alone before it is
+    /// answered; see
+    /// [`UnifiedCoordinator::set_session_timer`](crate::api::unified::UnifiedCoordinator::set_session_timer).
+    pub fn set_session_timer(
+        &self,
+        session_timer: crate::api::SessionTimerOverride,
+    ) -> crate::errors::Result<()> {
+        self.coordinator
+            .set_session_timer(&self.call_id, session_timer)
+    }
+
     /// Construct an `IncomingCall` with a parsed inbound INVITE retained.
     /// Populates [`Self::headers`] from the request for compatibility with the
     /// legacy field while preserving the captured exact lifecycle.

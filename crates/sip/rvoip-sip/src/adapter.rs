@@ -1311,6 +1311,9 @@ pub struct SipAdapter {
     coordinator: Arc<UnifiedCoordinator>,
     /// rvoip-core ConnectionId → SIP api SessionId.
     by_connection: Arc<DashMap<ConnectionId, SipConnectionBinding>>,
+    /// Pairs a key press reported both as RFC 4733 and as SIP INFO, so the
+    /// orchestrator gets it once.
+    dtmf_presses: crate::dtmf_press::DtmfPressFilter,
     /// SIP api SessionId → rvoip-core ConnectionId. Used by the event
     /// translator task to map outgoing api::Event → AdapterEvent.
     by_session: Arc<DashMap<SessionId, SipSessionBinding>>,
@@ -1466,6 +1469,7 @@ impl SipAdapter {
             self_weak: self_weak.clone(),
             coordinator: Arc::clone(&coordinator),
             by_connection: Arc::new(DashMap::new()),
+            dtmf_presses: crate::dtmf_press::DtmfPressFilter::new(),
             by_session: Arc::new(DashMap::new()),
             mapping_lock: StdMutex::new(()),
             transfer_attempts: DashMap::new(),
@@ -2943,6 +2947,20 @@ impl SipAdapter {
             ApiEvent::InfoReceived { call_id, request } => {
                 let status = if let Some((digits, duration_ms)) = parse_sip_info_dtmf(&request) {
                     match self.existing_mapped_epoch(&call_id) {
+                        // The same press already arrived as RFC 4733: the
+                        // INFO is answered and not delivered again.
+                        Some(_)
+                            if digits.chars().next().is_some_and(|digit| {
+                                !self.dtmf_presses.admit(
+                                    &call_id.0,
+                                    crate::dtmf_press::DtmfSource::SipInfo,
+                                    digit,
+                                    Instant::now(),
+                                )
+                            }) =>
+                        {
+                            200
+                        }
                         Some(epoch)
                             if self.try_send_for_epoch(
                                 &epoch,
@@ -2990,6 +3008,15 @@ impl SipAdapter {
                 let Some(epoch) = self.existing_mapped_epoch(&call_id) else {
                     return;
                 };
+                // The same press already arrived as SIP INFO.
+                if !self.dtmf_presses.admit(
+                    &call_id.0,
+                    crate::dtmf_press::DtmfSource::Rtp,
+                    digit,
+                    Instant::now(),
+                ) {
+                    return;
+                }
                 self.try_send_for_epoch(
                     &epoch,
                     AdapterEvent::Dtmf {
@@ -9018,6 +9045,62 @@ Signal=5\r\nDuration=160\r\n";
         retire_test_session_if_current(&coordinator, &ended_handle).await;
         retire_test_session_if_current(&coordinator, &rejected_handle).await;
 
+        drop(adapter);
+        coordinator
+            .shutdown_gracefully(Some(Duration::from_secs(1)))
+            .await
+            .expect("shutdown");
+    }
+
+    /// Item 8b: a key press a phone reports both as SIP INFO and as
+    /// RFC 4733 reaches the orchestrator once. Presses reported one way
+    /// only are all delivered.
+    #[tokio::test]
+    async fn low8b_a_press_reported_as_info_and_rfc4733_is_delivered_once() {
+        let coordinator = UnifiedCoordinator::new(ApiConfig::local("dtmf-press-once", 0))
+            .await
+            .expect("coordinator");
+        let adapter = SipAdapter::new(Arc::clone(&coordinator))
+            .await
+            .expect("adapter");
+        let mut events = adapter
+            .try_subscribe_atomic_events()
+            .expect("atomic events");
+        let session_id = SessionId::new();
+        let handle = admit_test_session(&coordinator, &session_id).await;
+        let epoch = adapter
+            .ensure_mapped_epoch(session_id.clone())
+            .expect("exact route");
+        let rfc4733 = |digit: char| ApiEvent::DtmfReceived {
+            call_id: session_id.clone(),
+            digit,
+        };
+
+        // What the SIP INFO arm records when it delivers a press.
+        assert!(adapter.dtmf_presses.admit(
+            &session_id.0,
+            crate::dtmf_press::DtmfSource::SipInfo,
+            '5',
+            Instant::now(),
+        ));
+        // The same press as RFC 4733 is not delivered again; the next
+        // presses (RFC 4733 only, one digit twice) all are.
+        adapter.translate_api_event(rfc4733('5')).await;
+        adapter.translate_api_event(rfc4733('6')).await;
+        adapter.translate_api_event(rfc4733('6')).await;
+        adapter.translate_api_event(rfc4733('5')).await;
+        let mut delivered = String::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+        {
+            if let OrchestratorAdapterEvent::Public(AdapterEvent::Dtmf { digits, .. }) = event {
+                delivered.push_str(&digits);
+            }
+        }
+        assert_eq!(delivered, "665");
+
+        assert!(adapter.forget_epoch(&epoch));
+        retire_test_session_if_current(&coordinator, &handle).await;
         drop(adapter);
         coordinator
             .shutdown_gracefully(Some(Duration::from_secs(1)))

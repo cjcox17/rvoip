@@ -476,6 +476,7 @@
 
 pub mod adapter;
 pub mod api;
+pub mod dtmf_press;
 pub mod errors;
 /// D4 — `MediaStream` wrapper that bridges a SIP audio session into
 /// `rvoip_core::ConnectionAdapter::streams`. See module docs.
@@ -520,6 +521,7 @@ pub mod types;
 
 // Peer types
 pub use adapter::{SipAdapter, SipInboundContextPolicy, SipInboundContextPolicyError};
+pub use dtmf_press::{DtmfPressFilter, DtmfSource};
 pub use originate::{
     SipInitialHeaders, SipInitialHeadersError, SipOriginateContext, SipOriginateContextError,
     SipProfileRevision, SipProfileRevisionError, MAX_SIP_INITIAL_HEADERS,
@@ -632,8 +634,8 @@ pub use api::unified::{
 };
 pub use api::{
     Config, DtlsSetupRole, MediaMode, RegistrationHandle, RegistrationInfo, RegistrationStatus,
-    SdesBase64Mode, SipContactMode, SipTlsMode, SrtpKeyingMode, SrtpSuitePolicy,
-    UnifiedCoordinator,
+    ReplacesRequest, SdesBase64Mode, SessionTimerOverride, SipContactMode, SipTlsMode,
+    SrtpKeyingMode, SrtpSuitePolicy, UnifiedCoordinator,
 };
 #[cfg(feature = "dtls-srtp")]
 pub use rvoip_rtp_core::dtls_srtp::{dtls_counters, DtlsCounters, DtlsProvider};

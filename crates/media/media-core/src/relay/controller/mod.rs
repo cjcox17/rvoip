@@ -1212,6 +1212,8 @@ pub mod types;
 pub mod zero_copy;
 
 #[cfg(test)]
+mod telephone_event_tests;
+#[cfg(test)]
 mod tests;
 
 // Re-export important types
@@ -1522,8 +1524,9 @@ pub struct DtmfNotification {
     /// mapped to `'?'` so the callback consumer can choose to ignore.
     pub digit: char,
     /// Duration of the event at the time we observed `E=1`, converted
-    /// from RTP timestamp units to milliseconds assuming the standard
-    /// 8 kHz telephone-event clock.
+    /// from RTP timestamp units to milliseconds with the clock rate of the
+    /// leg's negotiated telephone-event mapping (8 kHz unless the SDP
+    /// agreed `telephone-event/48000` or another rate).
     pub duration_ms: u32,
     /// Sending SSRC — for b2bua disambiguation when multiple streams
     /// share a socket.
@@ -1605,6 +1608,12 @@ pub struct MediaSessionController {
     /// retransmissions on the sender side.
     pub(super) dtmf_callbacks: Arc<DashMap<DialogId, mpsc::Sender<DtmfNotification>>>,
 
+    /// M5: the RFC 4733 telephone-event mapping each dialog negotiated
+    /// (`None`: its SDP agreed none). A dialog without an entry has the
+    /// default mapping, `101 telephone-event/8000`.
+    pub(super) telephone_events:
+        Arc<DashMap<DialogId, Option<rvoip_rtp_core::transport::TelephoneEventFormat>>>,
+
     /// Codec mapper for payload type resolution
     pub(super) codec_mapper: Arc<CodecMapper>,
 
@@ -1641,6 +1650,9 @@ pub struct MediaSessionController {
     /// `session-core::Config::comfort_noise_enabled` via
     /// [`Self::set_comfort_noise_enabled`].
     pub(super) comfort_noise_enabled: Arc<std::sync::atomic::AtomicBool>,
+    /// Per leg, whether comfort noise (PT 13) was negotiated with the peer;
+    /// see [`Self::set_comfort_noise_negotiated`].
+    pub(super) comfort_noise_legs: Arc<DashMap<DialogId, bool>>,
 
     /// Per-dialog RTP/audio direction. This is the media-core enforcement
     /// point for SIP hold/resume and remote direction changes.
@@ -1769,6 +1781,7 @@ impl MediaSessionController {
             transcode_inputs: Arc::new(DashMap::new()),
             audio_frame_callbacks: Arc::new(DashMap::with_capacity(capacity_hint)),
             dtmf_callbacks: Arc::new(DashMap::with_capacity(capacity_hint)),
+            telephone_events: Arc::new(DashMap::new()),
             codec_mapper,
             rtp_bridge,
             bridges: Arc::default(),
@@ -1779,6 +1792,7 @@ impl MediaSessionController {
             )),
             cn_gate_state: Arc::new(DashMap::with_capacity(capacity_hint)),
             comfort_noise_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            comfort_noise_legs: Arc::new(DashMap::new()),
             media_directions: Arc::new(DashMap::with_capacity(capacity_hint)),
             codec_runtimes: Arc::new(DashMap::with_capacity(capacity_hint)),
             rtp_session_buffer_config,
@@ -1802,6 +1816,9 @@ impl MediaSessionController {
     /// (speech→silence transition / §4.1 refresh). Wired from
     /// `session-core::Config::comfort_noise_enabled` at coordinator
     /// boot via the media adapter.
+    ///
+    /// The switch alone does not send comfort noise to a leg whose peer did
+    /// not negotiate it; see [`Self::set_comfort_noise_negotiated`].
     pub fn set_comfort_noise_enabled(&self, enabled: bool) {
         self.comfort_noise_enabled
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
@@ -1810,6 +1827,28 @@ impl MediaSessionController {
             // re-enabled the gate will rebuild fresh.
             self.cn_gate_state.clear();
         }
+    }
+
+    /// Record whether comfort noise (RFC 3389, payload type 13) was
+    /// negotiated on a leg: both sides listed it in the offer/answer.
+    ///
+    /// With `false`, no PT 13 packet is sent to the leg: the silence gate
+    /// sends its audio, and a bridge drops comfort noise relayed from the
+    /// other leg. A leg this was never called for is governed by
+    /// [`Self::set_comfort_noise_enabled`] and its codec alone.
+    pub fn set_comfort_noise_negotiated(&self, dialog_id: &DialogId, negotiated: bool) {
+        self.comfort_noise_legs
+            .insert(dialog_id.clone(), negotiated);
+        if !negotiated {
+            self.cn_gate_state.remove(dialog_id);
+        }
+    }
+
+    /// What [`Self::set_comfort_noise_negotiated`] recorded for the leg.
+    pub fn comfort_noise_negotiated(&self, dialog_id: &DialogId) -> Option<bool> {
+        self.comfort_noise_legs
+            .get(dialog_id)
+            .map(|negotiated| *negotiated)
     }
 
     /// Register an RTP event callback with the RTP bridge
@@ -2110,6 +2149,7 @@ impl MediaSessionController {
             transcode_inputs: Arc::new(DashMap::new()),
             audio_frame_callbacks: Arc::new(DashMap::new()),
             dtmf_callbacks: Arc::new(DashMap::new()),
+            telephone_events: Arc::new(DashMap::new()),
             codec_mapper,
             rtp_bridge,
             bridges: Arc::default(),
@@ -2120,6 +2160,7 @@ impl MediaSessionController {
             )),
             cn_gate_state: Arc::new(DashMap::new()),
             comfort_noise_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            comfort_noise_legs: Arc::new(DashMap::new()),
             media_directions: Arc::new(DashMap::new()),
             codec_runtimes: Arc::new(DashMap::new()),
             rtp_session_buffer_config: RtpSessionBufferConfig::default(),
@@ -2795,6 +2836,8 @@ impl MediaSessionController {
         self.advanced_processors.remove(dialog_id);
         self.audio_frame_callbacks.remove(dialog_id);
         self.dtmf_callbacks.remove(dialog_id);
+        self.telephone_events.remove(dialog_id);
+        self.comfort_noise_legs.remove(dialog_id);
         self.cn_gate_state.remove(dialog_id);
         self.codec_runtimes.remove(dialog_id);
         self.dtls_status.remove(dialog_id);
@@ -3283,6 +3326,7 @@ impl MediaSessionController {
         let audio_frame_callbacks = self.audio_frame_callbacks.clone();
         let transcode_inputs = self.transcode_inputs.clone();
         let dtmf_callbacks = self.dtmf_callbacks.clone();
+        let telephone_events = self.telephone_events.clone();
         let codec_runtimes = self.codec_runtimes.clone();
         let media_directions = self.media_directions.clone();
 
@@ -3374,11 +3418,13 @@ impl MediaSessionController {
                                     );
                                     // A delayed audio packet from an earlier negotiation
                                     // must never become raw audio on the other leg.
-                                    let non_audio = matches!(
-                                        packet.header.payload_type,
-                                        crate::codec::audio::payload_type::COMFORT_NOISE
-                                            | bridge::TELEPHONE_EVENT_PAYLOAD_TYPE
-                                    );
+                                    // M5: a telephone-event on the leg's negotiated
+                                    // payload type never gets here (the transport
+                                    // hands it up as a typed event). A packet on
+                                    // 101 when the leg agreed another mapping, or
+                                    // none, is not an event and is not forwarded.
+                                    let non_audio = packet.header.payload_type
+                                        == crate::codec::audio::payload_type::COMFORT_NOISE;
                                     // Telephone-event and comfort-noise packets share
                                     // the audio SSRC's sequence space. The reorder
                                     // window must step over them, or it waits for
@@ -3614,10 +3660,18 @@ impl MediaSessionController {
                                     12..=15 => (b'A' + (event - 12)) as char,
                                     _ => '?',
                                 };
-                                // RFC 4733 telephone-event clock is
-                                // 8 kHz by default; one timestamp tick
-                                // is 1/8 ms, hence / 8.
-                                let duration_ms = (duration as u32) / 8;
+                                // M5: the duration field counts in the
+                                // clock of the leg's telephone-event
+                                // mapping (8 kHz next to G.711, 48 kHz
+                                // next to Opus).
+                                let duration_ms = telephone_events
+                                    .get(&dialog_id)
+                                    .map_or_else(
+                                        || Some(Default::default()),
+                                        |entry| *entry.value(),
+                                    )
+                                    .unwrap_or_default()
+                                    .duration_ms(duration);
                                 let notification = DtmfNotification {
                                     digit,
                                     duration_ms,

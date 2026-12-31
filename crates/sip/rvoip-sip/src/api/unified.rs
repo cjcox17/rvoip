@@ -12389,6 +12389,25 @@ impl UnifiedCoordinator {
         self.media_adapter.media_quality_exact(handle).await
     }
 
+    /// Name the sources mixed into the audio the application sends on
+    /// `session`: a conference lists, on each participant's leg, the SSRCs
+    /// of the other participants whose audio is in the mix that leg gets.
+    /// A participant's SSRC is
+    /// [`MediaDiagnostics::remote_ssrc`](crate::MediaDiagnostics) of its own
+    /// leg. They are sent as the CSRC list of the leg's audio packets
+    /// (RFC 3550 5.1), under the leg's own SSRC, until set again; an empty
+    /// list sends none (the default). At most 15 are named. Bridged
+    /// packets, telephone-events and comfort noise carry no list.
+    pub async fn set_contributing_sources(
+        &self,
+        session: &SessionId,
+        sources: &[u32],
+    ) -> Result<()> {
+        self.media_adapter
+            .set_contributing_sources(session, sources)
+            .await
+    }
+
     /// Snapshot one call's media plumbing for diagnosis; see
     /// [`crate::MediaDiagnostics`]. `None` when the call has no media session.
     pub async fn media_diagnostics(&self, session: &SessionId) -> Option<crate::MediaDiagnostics> {
@@ -12939,6 +12958,78 @@ impl UnifiedCoordinator {
         session_id: &SessionId,
     ) -> Result<Option<crate::api::types::DialogIdentity>> {
         self.dialog_adapter.dialog_identity(session_id).await
+    }
+
+    /// Choose the RFC 4028 session timer for one call, instead of
+    /// [`Config::session_timer_secs`].
+    ///
+    /// For an incoming call, call this before answering: the 2xx is then
+    /// negotiated with this choice.
+    /// [`SessionTimerOverride::Disabled`](crate::api::SessionTimerOverride::Disabled)
+    /// answers without `Session-Expires` and this side never ends the call
+    /// over a missing refresh;
+    /// [`SessionTimerOverride::Interval`](crate::api::SessionTimerOverride::Interval)
+    /// runs the timer with that interval (at least the configured `Min-SE`,
+    /// and at least 90 seconds) even when the endpoint has timers off.
+    /// For an outgoing call use
+    /// [`OutboundCallBuilder::with_session_timer`](crate::api::send::OutboundCallBuilder::with_session_timer),
+    /// which applies from the first INVITE. On an answered call the choice
+    /// only affects refreshes negotiated after it is set.
+    pub fn set_session_timer(
+        &self,
+        session_id: &SessionId,
+        session_timer: crate::api::SessionTimerOverride,
+    ) -> Result<()> {
+        if let crate::api::SessionTimerOverride::Interval(secs) = session_timer {
+            if secs < 90 {
+                return Err(SessionError::InvalidInput(
+                    "a session timer interval is at least 90 seconds (RFC 4028 section 5)"
+                        .to_string(),
+                ));
+            }
+        }
+        self.dialog_adapter
+            .set_session_timer_override(session_id, session_timer)
+    }
+
+    /// Resolve the `Replaces` header (RFC 3891) of an incoming INVITE to
+    /// the call of this endpoint it names. `None` when the request has no
+    /// such header or it names no live call that may be replaced.
+    ///
+    /// [`IncomingCall::replaces`](crate::api::incoming::IncomingCall::replaces)
+    /// calls this with the INVITE it holds. Nothing is replaced here; see
+    /// [`ReplacesRequest`](crate::api::types::ReplacesRequest).
+    pub async fn replaces_for_invite(
+        &self,
+        request: &rvoip_sip_core::Request,
+    ) -> Option<crate::api::types::ReplacesRequest> {
+        use rvoip_sip_dialog::manager::ReplacesMatch;
+
+        let dialog_core = self.dialog_adapter.dialog_api.dialog_manager().core();
+        let ReplacesMatch::Dialog {
+            dialog_id,
+            early,
+            early_only,
+            initiated_locally,
+        } = dialog_core.match_replaces(request)
+        else {
+            return None;
+        };
+        if (early_only && !early) || (early && !initiated_locally) {
+            return None;
+        }
+        let dialog_id: crate::state_table::DialogId = dialog_id.into();
+        let session = self
+            .helpers
+            .state_machine
+            .store
+            .find_by_dialog(&dialog_id)
+            .await?;
+        Some(crate::api::types::ReplacesRequest {
+            replaced_call: session.session_id,
+            early_only,
+            replaced_is_early: early,
+        })
     }
 
     pub(crate) async fn dialog_identity_exact(
@@ -14154,7 +14245,8 @@ impl UnifiedCoordinator {
             &snapshot,
             pai_uri,
             transferor_lifecycle_handle,
-        );
+        )
+        .bound_to_current_refer(&self.helpers.state_machine.store);
         let handle = self
             .helpers
             .state_machine

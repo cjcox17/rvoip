@@ -886,3 +886,35 @@ async fn expired_nat_binding_after_successful_updates_drains_dialog_and_media() 
     assert_eq!(h.mock.refreshes().len(), 3);
     h.shutdown().await;
 }
+
+/// RFC 4028 section 7.4: the refresh may be sent as UPDATE or as re-INVITE.
+/// A peer that refuses the UPDATE refresh (here 501; some answer 405 or 500)
+/// gets the one further attempt of the interval as a re-INVITE, which every
+/// UA supports, instead of the same UPDATE again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_update_refresh_is_retried_as_a_reinvite() {
+    let h = start_call(
+        12,
+        None,
+        vec![Reply::Status(501, vec![])],
+        default_ok(12),
+        47900,
+    )
+    .await;
+
+    h.wait_until(Duration::from_secs(10), "the retry", |mock| {
+        mock.refreshes().len() >= 2
+    })
+    .await;
+    let refreshes = h.mock.refreshes();
+    assert_eq!(refreshes[0].method, Method::Update, "{refreshes:#?}");
+    assert_eq!(
+        refreshes[1].method,
+        Method::Invite,
+        "the retry after a refused UPDATE refresh: {refreshes:#?}"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(h.mock.byes().is_empty(), "{:#?}", h.mock.seen());
+    assert!(h.handle.is_active().await);
+    h.shutdown().await;
+}

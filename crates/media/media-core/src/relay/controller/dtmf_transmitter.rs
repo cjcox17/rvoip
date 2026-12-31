@@ -132,8 +132,11 @@ pub fn validate_dtmf_sequence(
 /// session.
 pub struct DtmfTransmitter {
     rtp_session: Arc<Mutex<RtpSession>>,
-    /// The audio stream's RTP clock rate, which the events share.
+    /// The clock the events' duration field counts in.
     clock_rate: u32,
+    /// The payload type to send on; `None` asks the transport for the
+    /// leg's negotiated one with every packet.
+    payload_type: Option<u8>,
 }
 
 impl DtmfTransmitter {
@@ -146,6 +149,25 @@ impl DtmfTransmitter {
         Self {
             rtp_session,
             clock_rate: DEFAULT_CLOCK_RATE,
+            payload_type: None,
+        }
+    }
+
+    /// M5: a transmitter for a leg's negotiated telephone-event mapping:
+    /// events go out on its payload type, with durations in its clock
+    /// (`telephone-event/48000` next to Opus, `/8000` next to G.711).
+    pub fn with_format(
+        rtp_session: Arc<Mutex<RtpSession>>,
+        format: rvoip_rtp_core::transport::TelephoneEventFormat,
+    ) -> Self {
+        Self {
+            rtp_session,
+            clock_rate: if format.clock_rate == 0 {
+                DEFAULT_CLOCK_RATE
+            } else {
+                format.clock_rate
+            },
+            payload_type: Some(format.payload_type),
         }
     }
 
@@ -158,6 +180,7 @@ impl DtmfTransmitter {
             } else {
                 clock_rate
             },
+            payload_type: None,
         }
     }
 
@@ -168,7 +191,10 @@ impl DtmfTransmitter {
     pub fn send_digit(&self, digit: char, duration_ms: u32) -> tokio::task::JoinHandle<Result<()>> {
         let rtp_session = self.rtp_session.clone();
         let clock_rate = self.clock_rate;
-        tokio::spawn(async move { run_schedule(rtp_session, digit, duration_ms, clock_rate).await })
+        let payload_type = self.payload_type;
+        tokio::spawn(async move {
+            run_schedule(rtp_session, digit, duration_ms, clock_rate, payload_type).await
+        })
     }
 
     /// Send a prevalidated sequence without overlapping telephone events.
@@ -202,6 +228,7 @@ async fn run_schedule(
     digit: char,
     duration_ms: u32,
     clock_rate: u32,
+    payload_type: Option<u8>,
 ) -> Result<()> {
     let per_tick = samples_per_tick(clock_rate);
     let event_code = DtmfEvent::from_digit(digit)
@@ -223,9 +250,11 @@ async fn run_schedule(
     // duration is never truncated; the final interval below may be shorter
     // than one full tick and carries the exact requested sample duration.
     let total_ticks = duration_ms.div_ceil(20).max(1);
+    // The duration field is 16 bits (RFC 4733 §2.3.5). At 48 kHz that is
+    // 1.36 s, so a longer event reports the largest value the field holds
+    // instead of failing or wrapping; the tone still lasts `duration_ms`.
     let final_duration_samples =
-        u16::try_from(u64::from(duration_ms) * u64::from(clock_rate) / 1000)
-            .map_err(|_| Error::config("DTMF duration exceeds the telephone-event clock range"))?;
+        u16::try_from(u64::from(duration_ms) * u64::from(clock_rate) / 1000).unwrap_or(u16::MAX);
 
     // Start packet: E=0, marker=1, duration = one tick.
     let mut duration_samples: u16 = per_tick;
@@ -237,6 +266,7 @@ async fn run_schedule(
         duration_samples,
         start_timestamp,
         true,
+        payload_type,
     )
     .await?;
 
@@ -255,6 +285,7 @@ async fn run_schedule(
             duration_samples,
             start_timestamp,
             false,
+            payload_type,
         )
         .await?;
     }
@@ -280,6 +311,7 @@ async fn run_schedule(
             duration_samples,
             start_timestamp,
             false,
+            payload_type,
         )
         .await?;
     }
@@ -299,6 +331,7 @@ async fn send_packet(
     duration: u16,
     timestamp: u32,
     marker: bool,
+    payload_type: Option<u8>,
 ) -> Result<()> {
     let tele = TelephoneEvent {
         event,
@@ -309,15 +342,23 @@ async fn send_packet(
     let wire = tele.encode();
     let session = rtp_session.lock().await;
     // The payload type the leg's SDP mapped to telephone-event (101 unless
-    // the peer offered another).
-    let transport = session.transport();
-    let payload_type = transport
-        .as_any()
-        .downcast_ref::<rvoip_rtp_core::transport::UdpRtpTransport>()
-        .map_or(
-            rvoip_rtp_core::transport::DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE,
-            rvoip_rtp_core::transport::UdpRtpTransport::telephone_event_payload_type,
-        );
+    // the peer offered another). A leg that negotiated none sends nothing.
+    let payload_type = match payload_type {
+        Some(payload_type) => payload_type,
+        None => {
+            let transport = session.transport();
+            match transport
+                .as_any()
+                .downcast_ref::<rvoip_rtp_core::transport::UdpRtpTransport>()
+            {
+                Some(udp) => udp.telephone_event().map(|format| format.payload_type),
+                None => Some(rvoip_rtp_core::transport::DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE),
+            }
+            .ok_or_else(|| {
+                Error::config("telephone-event was not negotiated on this leg".to_string())
+            })?
+        }
+    };
     session
         .send_packet_with_pt(
             timestamp,

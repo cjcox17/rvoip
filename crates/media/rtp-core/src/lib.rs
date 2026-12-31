@@ -133,7 +133,8 @@ pub use packet::rtp::RtpPacket;
 // Re-export session types
 pub use session::{
     PeerReceptionReport, PeerRtcpBye, RtpSendHandle, RtpSession, RtpSessionBufferConfig,
-    RtpSessionConfig, RtpSessionEvent, RtpSessionStats, RtpStream, RtpStreamStats, TimelineSource,
+    RtpSessionConfig, RtpSessionEvent, RtpSessionStats, RtpStream, RtpStreamStats,
+    SsrcCollisionStats, TimelineSource,
 };
 
 // Re-export transport types

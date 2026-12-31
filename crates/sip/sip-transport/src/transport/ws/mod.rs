@@ -65,6 +65,9 @@ struct WebSocketTransportInner {
     tasks: Arc<TransportTaskSet>,
     handshake_admission: HandshakeAdmissionConfig,
     lifecycle: ConnectionLifecycleConfig,
+    /// Lets a test shorten the idle/age limits of connections made later.
+    #[cfg(test)]
+    lifecycle_override: std::sync::Mutex<Option<ConnectionLifecycleConfig>>,
     outbound_dials: Arc<OutboundDialCoordinator<WebSocketConnectionKey>>,
     inbound_established: Arc<Semaphore>,
     outbound_established: Arc<Semaphore>,
@@ -76,6 +79,17 @@ struct WebSocketTransportInner {
     /// for `wss://` (matches pre-Phase-4-polish behaviour).
     #[cfg(feature = "wss")]
     tls_connector: Option<TlsConnector>,
+}
+
+impl WebSocketTransportInner {
+    /// Idle, age and drain limits for a connection established now.
+    fn connection_lifecycle(&self) -> ConnectionLifecycleConfig {
+        #[cfg(test)]
+        if let Some(lifecycle) = *self.lifecycle_override.lock().unwrap() {
+            return lifecycle;
+        }
+        self.lifecycle
+    }
 }
 
 #[derive(Clone)]
@@ -149,9 +163,20 @@ struct WebSocketConnectionKey {
     authority: WebSocketAuthority,
     trust_context: u64,
     secure: bool,
+    /// `Some(generation)` once the connection passed its idle or age limit.
+    /// A retired connection still answers exact-flow sends and keeps
+    /// reading, but no lookup by destination picks it for new work.
+    retired: Option<u64>,
 }
 
 impl WebSocketConnectionKey {
+    fn retired(&self, generation: u64) -> Self {
+        Self {
+            retired: Some(generation),
+            ..self.clone()
+        }
+    }
+
     fn outbound(
         remote_addr: SocketAddr,
         authority: WebSocketAuthority,
@@ -164,6 +189,7 @@ impl WebSocketConnectionKey {
             authority,
             trust_context,
             secure,
+            retired: None,
         }
     }
 
@@ -179,6 +205,7 @@ impl WebSocketConnectionKey {
             authority: WebSocketAuthority::for_address(local_addr),
             trust_context,
             secure,
+            retired: None,
         }
     }
 }
@@ -520,6 +547,8 @@ impl WebSocketTransport {
                 tasks: TransportTaskSet::new(),
                 handshake_admission,
                 lifecycle,
+                #[cfg(test)]
+                lifecycle_override: std::sync::Mutex::new(None),
                 outbound_dials: OutboundDialCoordinator::new(
                     handshake_admission.max_concurrent,
                     lifecycle.max_pending_dials,
@@ -591,6 +620,8 @@ impl WebSocketTransport {
                 tasks: TransportTaskSet::new(),
                 handshake_admission,
                 lifecycle,
+                #[cfg(test)]
+                lifecycle_override: std::sync::Mutex::new(None),
                 outbound_dials: OutboundDialCoordinator::new(
                     handshake_admission.max_concurrent,
                     lifecycle.max_pending_dials,
@@ -741,7 +772,7 @@ impl WebSocketTransport {
                                 inner.inbound_trust_context,
                                 inner.secure,
                             );
-                            let lifecycle = inner.lifecycle;
+                            let lifecycle = inner.connection_lifecycle();
                             let mut connections =
                                 match tokio::time::timeout_at(deadline, inner.connections.lock())
                                     .await
@@ -812,6 +843,7 @@ impl WebSocketTransport {
         let mut activity = connection.activity_receiver();
         let mut writer_closed = connection.writer_closed_receiver();
         let established_at = tokio::time::Instant::now();
+        let mut retired_at: Option<tokio::time::Instant> = None;
 
         loop {
             let Some(inner) = weak_inner.upgrade() else {
@@ -825,7 +857,11 @@ impl WebSocketTransport {
             }
             drop(inner);
 
-            let deadline = lifecycle.next_deadline(*activity.borrow(), established_at);
+            let last_activity = *activity.borrow();
+            let deadline = match retired_at {
+                None => lifecycle.next_deadline(last_activity, established_at),
+                Some(retired_at) => lifecycle.quiet_deadline(last_activity, retired_at),
+            };
             let next_message = tokio::select! {
                 message = reader.next() => Some(message),
                 changed = activity.changed() => {
@@ -836,8 +872,33 @@ impl WebSocketTransport {
                 }
                 _ = writer_closed.changed() => break,
                 _ = tokio::time::sleep_until(deadline) => {
-                    debug!(destination = %peer_addr, "WebSocket connection lifecycle deadline reached");
-                    break;
+                    if retired_at.is_some() {
+                        debug!(destination = %peer_addr, "retired WebSocket connection is quiet; closing");
+                        break;
+                    }
+                    // Idle or age limit: stop offering this connection for
+                    // new work, but let what is already on it finish. A
+                    // WebSocket never retransmits, so an abrupt close here
+                    // lost the requests and responses still in flight. An
+                    // idle connection has been quiet for longer than the
+                    // drain period already and closes on the next pass.
+                    debug!(destination = %peer_addr, "WebSocket connection lifecycle deadline reached; retiring");
+                    let Some(inner) = weak_inner.upgrade() else {
+                        break;
+                    };
+                    let mut connections = inner.connections.lock().await;
+                    if connections
+                        .get(&key)
+                        .is_some_and(|record| record.generation == generation)
+                    {
+                        if let Some(record) = connections.remove(&key) {
+                            connections.insert(key.retired(generation), record);
+                        }
+                    }
+                    drop(connections);
+                    drop(inner);
+                    retired_at = Some(tokio::time::Instant::now());
+                    None
                 }
             };
             let Some(next_message) = next_message else {
@@ -988,15 +1049,12 @@ impl WebSocketTransport {
         if let Some(inner) = weak_inner.upgrade() {
             let removed = {
                 let mut connections = inner.connections.lock().await;
-                if connections
+                let live = connections
                     .get(&key)
                     .is_some_and(|record| record.generation == generation)
-                {
-                    connections.remove(&key);
-                    true
-                } else {
-                    false
-                }
+                    && connections.remove(&key).is_some();
+                let retired = connections.remove(&key.retired(generation)).is_some();
+                live || retired
             };
             if removed {
                 let _ = send_control_event(
@@ -1265,7 +1323,7 @@ impl WebSocketTransport {
                             let (start_tx, start_rx) = tokio::sync::oneshot::channel();
                             let reader_connection = connection_arc.clone();
                             let reader_key = key.clone();
-                            let lifecycle = inner.lifecycle;
+                            let lifecycle = inner.connection_lifecycle();
                             let reader_task = tokio::time::timeout_at(
                                 deadline,
                                 inner.tasks.spawn(async move {
@@ -1580,8 +1638,10 @@ impl Transport for WebSocketTransport {
         }
 
         let mut matches = connections.iter().filter_map(|(key, record)| {
-            (key.remote_addr == route.destination && !record.connection.is_closed())
-                .then_some(record.flow_id)
+            (key.remote_addr == route.destination
+                && key.retired.is_none()
+                && !record.connection.is_closed())
+            .then_some(record.flow_id)
         });
         let first = matches.next()?;
         matches.next().is_none().then_some(first)
@@ -1615,8 +1675,10 @@ impl Transport for WebSocketTransport {
         }
 
         let mut matches = connections.iter().filter_map(|(key, record)| {
-            (key.remote_addr == route.destination && !record.connection.is_closed())
-                .then_some(record.flow_id)
+            (key.remote_addr == route.destination
+                && key.retired.is_none()
+                && !record.connection.is_closed())
+            .then_some(record.flow_id)
         });
         let first = matches.next()?;
         matches.next().is_none().then_some(first)
@@ -2447,6 +2509,124 @@ mod tests {
 
         second_client.close().await.unwrap();
         first_client.close().await.unwrap();
+        server.close().await.unwrap();
+    }
+
+    fn h4_request(call_id: &str) -> rvoip_sip_core::Request {
+        SimpleRequestBuilder::new(Method::Options, "sip:service@localhost;transport=ws")
+            .unwrap()
+            .from("alice", "sip:alice@localhost", Some("tag"))
+            .to("service", "sip:service@localhost", None)
+            .call_id(call_id)
+            .cseq(1)
+            .build()
+    }
+
+    async fn h4_next_message(
+        events: &mut mpsc::Receiver<TransportEvent>,
+    ) -> Option<(Message, SocketAddr, TransportFlowId)> {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), events.recv()).await {
+                Ok(Some(TransportEvent::MessageReceived {
+                    message,
+                    source,
+                    flow_id: Some(flow_id),
+                    ..
+                })) => return Some((message, source, flow_id)),
+                Ok(Some(_)) => continue,
+                _ => return None,
+            }
+        }
+    }
+
+    /// H4: a WebSocket connection that reaches its age limit while a
+    /// transaction is still open on it must finish that transaction, and
+    /// must not be picked for the next one.
+    #[cfg(feature = "ws")]
+    #[tokio::test]
+    async fn h4_aged_websocket_connection_finishes_open_work_and_takes_no_new_work() {
+        let (server, mut server_events) =
+            WebSocketTransport::bind("127.0.0.1:0".parse().unwrap(), false, None, None, None)
+                .await
+                .unwrap();
+        let destination = server.local_addr().unwrap();
+        let (client, mut client_events) =
+            WebSocketTransport::bind("127.0.0.1:0".parse().unwrap(), false, None, None, None)
+                .await
+                .unwrap();
+        // The age limit is 3,600 s in production; 400 ms here. The drain
+        // period (30 s in production, counted from the last traffic) is
+        // 1.5 s.
+        let mut lifecycle = client.inner.lifecycle;
+        lifecycle.authentication_lifetime = Duration::from_millis(400);
+        lifecycle.drain_quiet = Duration::from_millis(1_500);
+        *client.inner.lifecycle_override.lock().unwrap() = Some(lifecycle);
+        let route = TransportRoute::new(destination)
+            .with_transport_type(TransportType::Ws)
+            .with_authority(TransportAuthority::dns("localhost").unwrap());
+
+        let first = h4_request("h4-ws-first");
+        client
+            .send_message_on_route(Message::Request(first.clone()), route.clone())
+            .await
+            .unwrap();
+        let (_, source, first_flow) = h4_next_message(&mut server_events)
+            .await
+            .expect("first request reaches the server");
+        // Later connections get the production limits again.
+        *client.inner.lifecycle_override.lock().unwrap() = None;
+
+        // The transaction is still open when the connection ages out.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+
+        let response = rvoip_sip_core::builder::SimpleResponseBuilder::response_from_request(
+            &first,
+            StatusCode::Ok,
+            Some("OK"),
+        )
+        .build();
+        let answered = server
+            .send_message_via(
+                Message::Response(response),
+                TransportRoute::new(source)
+                    .with_transport_type(TransportType::Ws)
+                    .with_flow_id(first_flow),
+            )
+            .await;
+        let delivered = match answered {
+            Ok(()) => matches!(
+                h4_next_message(&mut client_events).await,
+                Some((Message::Response(_), _, _))
+            ),
+            Err(_) => false,
+        };
+        assert!(
+            delivered,
+            "the response to a request sent before the age limit was lost with the connection"
+        );
+
+        client
+            .send_message_on_route(Message::Request(h4_request("h4-ws-second")), route)
+            .await
+            .unwrap();
+        let (_, _, second_flow) = h4_next_message(&mut server_events)
+            .await
+            .expect("second request reaches the server");
+        assert_ne!(
+            first_flow, second_flow,
+            "a connection past its age limit must not carry a new transaction"
+        );
+
+        // The retired connection goes away once it has been quiet.
+        assert_eq!(client.inner.connections.lock().await.len(), 2);
+        tokio::time::sleep(Duration::from_millis(1_900)).await;
+        assert_eq!(
+            client.inner.connections.lock().await.len(),
+            1,
+            "the retired connection is closed after its quiet period"
+        );
+
+        client.close().await.unwrap();
         server.close().await.unwrap();
     }
 

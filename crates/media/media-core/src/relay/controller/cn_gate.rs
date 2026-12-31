@@ -64,6 +64,24 @@ pub(super) fn supports_rfc3389_comfort_noise(codec_name: &str) -> bool {
     matches!(normalized.as_str(), "PCMU" | "PCMA") || normalized.starts_with("G729")
 }
 
+/// Whether a PT 13 comfort-noise packet may be sent to this leg.
+///
+/// Three things have to hold: the controller sends comfort noise at all,
+/// the leg's codec can carry it, and the leg negotiated it. `legs` holds
+/// what the signalling layer reported per leg: `false` when the peer's SDP
+/// did not list PT 13 next to ours. A leg nobody reported on (a caller of
+/// this crate that does no SDP) is governed by the first two alone.
+pub(super) fn leg_takes_comfort_noise(
+    enabled: bool,
+    legs: &dashmap::DashMap<crate::types::DialogId, bool>,
+    dialog_id: &crate::types::DialogId,
+    codec_name: &str,
+) -> bool {
+    enabled
+        && supports_rfc3389_comfort_noise(codec_name)
+        && legs.get(dialog_id).is_none_or(|negotiated| *negotiated)
+}
+
 /// Decision returned by [`CnGate::process_frame`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CnGateDecision {

@@ -95,6 +95,52 @@ pub struct DtlsOffer {
     pub fingerprint_sha256: [u8; 32],
     /// Peer's chosen setup role.
     pub setup_role: SetupRole,
+    /// The peer's `a=tls-id` (RFC 8842 section 4), when it sent a
+    /// well-formed one: the identity of its side of the DTLS association.
+    pub tls_id: Option<String>,
+}
+
+/// Whether `value` is a well-formed `tls-id` (RFC 8842 section 4.1):
+/// 20 to 255 letters, digits, `+`, `/`, `-` or `_`.
+#[must_use]
+pub fn valid_tls_id(value: &str) -> bool {
+    (20..=255).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'-' | b'_'))
+}
+
+/// A new `tls-id` for a new DTLS association: 128 random bits as 32 hex
+/// digits (RFC 8842 asks for at least 120 bits of randomness).
+#[must_use]
+pub fn new_tls_id() -> String {
+    let bytes: [u8; 16] = rand::random();
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The `a=tls-id` of the audio section (a media-level attribute; one given
+/// at session level is accepted as its default). A malformed one is
+/// treated as absent.
+fn audio_tls_id(sdp: &SdpSession) -> Option<String> {
+    let find = |attributes: &[ParsedAttribute]| {
+        attributes.iter().find_map(|attribute| match attribute {
+            ParsedAttribute::TlsId(value) => Some(value.trim().to_string()),
+            ParsedAttribute::Value(name, value) if name.eq_ignore_ascii_case("tls-id") => {
+                Some(value.trim().to_string())
+            }
+            ParsedAttribute::Other(name, Some(value)) if name.eq_ignore_ascii_case("tls-id") => {
+                Some(value.trim().to_string())
+            }
+            _ => None,
+        })
+    };
+    let audio = sdp
+        .media_descriptions
+        .iter()
+        .find(|media| media.media.eq_ignore_ascii_case("audio"))?;
+    find(&audio.generic_attributes)
+        .or_else(|| find(&sdp.generic_attributes))
+        .filter(|value| valid_tls_id(value))
 }
 
 fn parse_sha256_fingerprint(value: &str) -> Result<[u8; 32]> {
@@ -205,6 +251,7 @@ pub fn parse_dtls_offer(sdp: &SdpSession) -> Result<Option<DtlsOffer>> {
         fingerprint,
         fingerprint_sha256,
         setup_role,
+        tls_id: audio_tls_id(sdp),
     }))
 }
 
@@ -289,6 +336,35 @@ mod tests {
                 .expect("DTLS attributes detected");
             assert_eq!(parsed.fingerprint, sha256);
         }
+    }
+
+    /// tls-id (RFC 8842 4.1): read from the audio section, with a session
+    /// default; a malformed one counts as absent.
+    #[test]
+    fn tls_id_is_read_when_well_formed() {
+        let with = |level: &str, value: &str| {
+            let mut text =
+                dtls_audio_offer("sha-256", &"AB:".repeat(32)[..95], "actpass").to_string();
+            let line = format!("a=tls-id:{value}\r\n");
+            match level {
+                "media" => text.push_str(&line),
+                _ => text = text.replacen("t=0 0\r\n", &format!("t=0 0\r\n{line}"), 1),
+            }
+            let parsed = SdpSession::from_str(&text).expect("sdp");
+            parse_dtls_offer(&parsed).unwrap().unwrap().tls_id
+        };
+        let id = "abcdefghij0123456789+/-_";
+        assert_eq!(with("media", id).as_deref(), Some(id));
+        assert_eq!(with("session", id).as_deref(), Some(id));
+        assert_eq!(with("media", "tooshort"), None);
+        assert_eq!(with("media", "abcdefghij0123456789!!"), None);
+        let none = dtls_audio_offer("sha-256", &"AB:".repeat(32)[..95], "actpass");
+        assert_eq!(parse_dtls_offer(&none).unwrap().unwrap().tls_id, None);
+
+        let fresh = new_tls_id();
+        assert!(valid_tls_id(&fresh), "{fresh}");
+        assert_eq!(fresh.len(), 32);
+        assert_ne!(fresh, new_tls_id());
     }
 
     #[test]

@@ -198,7 +198,8 @@ impl StateMachineHelpers {
                     transferor_session_id,
                     transferor_lifecycle_handle,
                     extra_headers,
-                ),
+                )
+                .bound_to_current_refer(&self.state_machine.store),
             )
             .await?;
 

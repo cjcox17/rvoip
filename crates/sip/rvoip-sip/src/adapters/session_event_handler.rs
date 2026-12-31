@@ -6460,6 +6460,17 @@ impl SessionCrossCrateEventHandler {
             ));
         }
 
+        // SIP_API_DESIGN_2 Phase E: re-parse the inbound REFER bytes
+        // into a typed `IncomingRequest`. The coordinator hook stays
+        // `None` on the bus path; the surface consumer rehydrates it
+        // before dispatching to application code.
+        let request = build_incoming_request_from_bytes(session_id.clone(), raw_request, transport);
+        let refer_cseq = request
+            .as_ref()
+            .and_then(|request| request.request.as_ref())
+            .and_then(|request| request.cseq())
+            .map(|cseq| cseq.seq);
+
         self.state_machine
             .stage_transfer_request_exact(
                 lifecycle_handle,
@@ -6468,16 +6479,11 @@ impl SessionCrossCrateEventHandler {
                     transaction_id.clone(),
                     referred_by.clone(),
                     replaces.clone(),
-                ),
+                )
+                .with_cseq(refer_cseq),
             )
             .await
             .map_err(|error| anyhow::anyhow!("failed to record exact transfer request: {error}"))?;
-
-        // SIP_API_DESIGN_2 Phase E: re-parse the inbound REFER bytes
-        // into a typed `IncomingRequest`. The coordinator hook stays
-        // `None` on the bus path; the surface consumer rehydrates it
-        // before dispatching to application code.
-        let request = build_incoming_request_from_bytes(session_id.clone(), raw_request, transport);
 
         // Publish ReferReceived event to the global coordinator's "session_to_app" channel.
         debug!("🔍 [DEBUG] Publishing ReferReceived event to global coordinator");

@@ -623,6 +623,48 @@ impl TerminatedByeDeadlineQueue {
     }
 }
 
+/// How the `Replaces` header of an INVITE (RFC 3891) relates to the dialogs
+/// of this UA. See [`DialogManager::match_replaces`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplacesMatch {
+    /// The request has no `Replaces` header.
+    NoHeader,
+    /// More than one header, or one without Call-ID, `to-tag` or `from-tag`.
+    Malformed,
+    /// The header names no dialog of this UA.
+    NoDialog,
+    /// The header names a dialog that has ended.
+    Terminated,
+    /// The header names a live dialog.
+    Dialog {
+        /// The dialog the INVITE asks to replace.
+        dialog_id: DialogId,
+        /// Whether that dialog is still early (not answered).
+        early: bool,
+        /// The header carries `early-only`.
+        early_only: bool,
+        /// Whether this UA sent the INVITE that created that dialog.
+        initiated_locally: bool,
+    },
+}
+
+/// Smallest `merged_invite_guard` size that triggers a sweep of entries
+/// whose transaction is gone.
+const MERGED_INVITE_GUARD_MIN_SWEEP: usize = 1_024;
+
+/// How long after its arrival an initial INVITE counts for merged-request
+/// detection even when its transaction is already gone: 64*T1.
+const MERGED_INVITE_GUARD_MIN_LIFETIME: Duration = Duration::from_secs(32);
+
+/// (Call-ID, From tag, CSeq number) of a request, the identity RFC 3261
+/// section 8.2.2.2 compares to find a merged request.
+fn merged_invite_key(request: &Request) -> Option<(String, String, u32)> {
+    let call_id = request.call_id()?.to_string();
+    let from_tag = request.from().and_then(|from| from.tag())?.to_string();
+    let cseq = request.cseq()?.seq;
+    Some((call_id, from_tag, cseq))
+}
+
 #[derive(Clone)]
 pub struct DialogManager {
     /// Reference to transaction manager (handles transport for us)
@@ -683,6 +725,15 @@ pub struct DialogManager {
     /// call route from request-bearing events so later lifecycle events for
     /// the same transaction do not get sent to a different dialog worker.
     transaction_dialog_route_hash: Arc<DashMap<TransactionKey, u64>>,
+
+    /// Initial INVITEs by (Call-ID, From tag, CSeq number) and the server
+    /// transaction that carries each, for merged-request detection
+    /// (RFC 3261 section 8.2.2.2). An entry counts for as long as that
+    /// transaction exists and for at least 64*T1 after the INVITE arrived;
+    /// stale entries are swept on insert.
+    merged_invite_guard: Arc<DashMap<(String, String, u32), (TransactionKey, Instant)>>,
+    /// `merged_invite_guard` size at which the next sweep runs.
+    merged_invite_guard_sweep_at: Arc<std::sync::atomic::AtomicUsize>,
 
     /// Dialog to INVITE transaction mapping. This is the reverse hot-path
     /// index for CANCEL and authenticated-INVITE retry handling; callers
@@ -1124,6 +1175,10 @@ impl DialogManager {
             outbound_transport_by_transaction: Arc::new(DashMap::with_capacity(index_capacity)),
             outbound_transport_by_request_key: Arc::new(DashMap::with_capacity(index_capacity)),
             transaction_dialog_route_hash: Arc::new(DashMap::with_capacity(index_capacity)),
+            merged_invite_guard: Arc::new(DashMap::new()),
+            merged_invite_guard_sweep_at: Arc::new(std::sync::atomic::AtomicUsize::new(
+                MERGED_INVITE_GUARD_MIN_SWEEP,
+            )),
             dialog_invite_transactions: Arc::new(DashMap::with_capacity(index_capacity)),
             invite_failover_plans: Arc::new(DashMap::with_capacity(
                 retained_plan_capacity.min(INITIAL_RETAINED_PLAN_INDEX_CAPACITY),
@@ -1868,6 +1923,10 @@ impl DialogManager {
             outbound_transport_by_transaction: Arc::new(DashMap::with_capacity(index_capacity)),
             outbound_transport_by_request_key: Arc::new(DashMap::with_capacity(index_capacity)),
             transaction_dialog_route_hash,
+            merged_invite_guard: Arc::new(DashMap::new()),
+            merged_invite_guard_sweep_at: Arc::new(std::sync::atomic::AtomicUsize::new(
+                MERGED_INVITE_GUARD_MIN_SWEEP,
+            )),
             dialog_invite_transactions: Arc::new(DashMap::with_capacity(index_capacity)),
             invite_failover_plans: Arc::new(DashMap::with_capacity(
                 retained_plan_capacity.min(INITIAL_RETAINED_PLAN_INDEX_CAPACITY),
@@ -2678,7 +2737,9 @@ impl DialogManager {
                 // initial INVITE handling. Same pattern as the REFER arm
                 // below.
                 if request.to().and_then(|to| to.tag()).is_none() {
-                    if let Some(response) = self.refuse_initial_invite(&request).await {
+                    if let Some(response) =
+                        self.refuse_initial_invite(transaction_id, &request).await
+                    {
                         warn!(
                             "initial INVITE from {} refused with {}",
                             source,
@@ -2717,6 +2778,8 @@ impl DialogManager {
                         .await?;
                     return Ok(());
                 }
+
+                self.remember_initial_invite(transaction_id, &request).await;
 
                 tracing::debug!(
                     "🎯 FOUND UNASSOCIATED INVITE: Processing new incoming INVITE from {}",
@@ -2824,9 +2887,14 @@ impl DialogManager {
     /// - 481 for a `Replaces` header that names no dialog here (RFC 3891
     ///   section 3);
     /// - 482 for a merged request: the same Call-ID, From tag and CSeq as an
-    ///   INVITE that is still being set up, arriving as another transaction
+    ///   INVITE whose server transaction still exists (ringing, or answered
+    ///   and inside Timer H/I/L), arriving as another transaction
     ///   (RFC 3261 section 8.2.2.2).
-    async fn refuse_initial_invite(&self, request: &Request) -> Option<Response> {
+    async fn refuse_initial_invite(
+        &self,
+        transaction_id: &TransactionKey,
+        request: &Request,
+    ) -> Option<Response> {
         use crate::transaction::utils::response_builders;
         use rvoip_sip_core::StatusCode;
 
@@ -2841,18 +2909,27 @@ impl DialogManager {
                 request,
             ));
         }
-        if let Some((call_id, to_tag, from_tag)) = response_builders::replaces_target(request) {
-            let (key1, key2) = crate::manager::utils::DialogUtils::create_bidirectional_keys(
-                &call_id, &to_tag, &from_tag,
-            );
-            let known =
-                self.dialog_lookup.contains_key(&key1) || self.dialog_lookup.contains_key(&key2);
-            if !known {
-                return Some(response_builders::create_response(
-                    request,
-                    StatusCode::CallOrTransactionDoesNotExist,
-                ));
-            }
+        // RFC 3891 section 3. What passes here reaches the application as
+        // an ordinary incoming call that names the dialog it wants to
+        // replace; nothing is replaced unless the application does it.
+        let replaces_refusal = match self.match_replaces(request) {
+            ReplacesMatch::NoHeader => None,
+            ReplacesMatch::Malformed => Some(StatusCode::BadRequest),
+            ReplacesMatch::NoDialog => Some(StatusCode::CallOrTransactionDoesNotExist),
+            ReplacesMatch::Terminated => Some(StatusCode::Decline),
+            ReplacesMatch::Dialog {
+                early, early_only, ..
+            } if early_only && !early => Some(StatusCode::BusyHere),
+            // An early dialog can be replaced only by the UA that started it.
+            ReplacesMatch::Dialog {
+                early,
+                initiated_locally,
+                ..
+            } if early && !initiated_locally => Some(StatusCode::CallOrTransactionDoesNotExist),
+            ReplacesMatch::Dialog { .. } => None,
+        };
+        if let Some(status) = replaces_refusal {
+            return Some(response_builders::create_response(request, status));
         }
         if let Some(dialog_id) = self.find_dialog_for_request(request).await {
             let same_cseq = self
@@ -2867,7 +2944,119 @@ impl DialogManager {
                 ));
             }
         }
+        if let Some(key) = merged_invite_key(request) {
+            let first = self
+                .merged_invite_guard
+                .get(&key)
+                .map(|entry| entry.value().clone());
+            if let Some((first, arrived)) = first {
+                if first != *transaction_id {
+                    // The transaction of a refused INVITE can be released
+                    // before Timer H; the arrival time covers that case.
+                    if arrived.elapsed() < MERGED_INVITE_GUARD_MIN_LIFETIME
+                        || self.transaction_manager.transaction_exists(&first).await
+                    {
+                        return Some(response_builders::create_response(
+                            request,
+                            StatusCode::LoopDetected,
+                        ));
+                    }
+                    self.merged_invite_guard
+                        .remove_if(&key, |_, owner| owner.0 == first);
+                }
+            }
+        }
         None
+    }
+
+    /// Resolve the `Replaces` header of an INVITE against the dialogs of
+    /// this UA (RFC 3891 section 3): `to-tag` is compared with the local
+    /// tag and `from-tag` with the remote tag.
+    pub fn match_replaces(&self, request: &Request) -> ReplacesMatch {
+        use crate::manager::utils::DialogUtils;
+        use crate::transaction::utils::response_builders::{parse_replaces, ReplacesParse};
+
+        let header = match parse_replaces(request) {
+            ReplacesParse::Absent => return ReplacesMatch::NoHeader,
+            ReplacesParse::Malformed => return ReplacesMatch::Malformed,
+            ReplacesParse::One(header) => header,
+        };
+        let confirmed_key =
+            DialogUtils::create_lookup_key(&header.call_id, &header.to_tag, &header.from_tag);
+        let early_key = DialogUtils::create_early_lookup_key(&header.call_id, &header.from_tag);
+        let candidates = [
+            self.dialog_lookup
+                .get(&confirmed_key)
+                .map(|entry| entry.value().clone()),
+            self.early_dialog_lookup
+                .get(&early_key)
+                .map(|entry| entry.value().clone()),
+        ];
+        for dialog_id in candidates.into_iter().flatten() {
+            let Some(dialog) = self.dialogs.get(&dialog_id) else {
+                continue;
+            };
+            if dialog.call_id != header.call_id
+                || dialog.local_tag.as_deref() != Some(header.to_tag.as_str())
+                || dialog.remote_tag.as_deref() != Some(header.from_tag.as_str())
+            {
+                continue;
+            }
+            return match &dialog.state {
+                DialogState::Terminated => ReplacesMatch::Terminated,
+                state => ReplacesMatch::Dialog {
+                    dialog_id: dialog_id.clone(),
+                    early: matches!(state, DialogState::Initial | DialogState::Early),
+                    early_only: header.early_only,
+                    initiated_locally: dialog.is_initiator,
+                },
+            };
+        }
+        // A tombstone carries no direction: a dialog that ended with these
+        // identifiers is reported as terminated only for the tag order a
+        // live dialog would have matched or its mirror.
+        let ended =
+            TerminatedByeDialogKey::canonical(&header.call_id, &header.to_tag, &header.from_tag);
+        if self.terminated_bye_lookup.contains_key(&ended) {
+            return ReplacesMatch::Terminated;
+        }
+        ReplacesMatch::NoDialog
+    }
+
+    /// Record an accepted initial INVITE for merged-request detection.
+    async fn remember_initial_invite(&self, transaction_id: &TransactionKey, request: &Request) {
+        let Some(key) = merged_invite_key(request) else {
+            return;
+        };
+        self.merged_invite_guard
+            .insert(key, (transaction_id.clone(), Instant::now()));
+
+        let sweep_at = self
+            .merged_invite_guard_sweep_at
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if self.merged_invite_guard.len() < sweep_at {
+            return;
+        }
+        let entries: Vec<_> = self
+            .merged_invite_guard
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect();
+        for (key, (owner, arrived)) in entries {
+            if arrived.elapsed() >= MERGED_INVITE_GUARD_MIN_LIFETIME
+                && !self.transaction_manager.transaction_exists(&owner).await
+            {
+                self.merged_invite_guard
+                    .remove_if(&key, |_, current| current.0 == owner);
+            }
+        }
+        self.merged_invite_guard_sweep_at.store(
+            self.merged_invite_guard
+                .len()
+                .saturating_mul(2)
+                .max(MERGED_INVITE_GUARD_MIN_SWEEP),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Materialize the one authoritative UAS response sequence for an inbound
@@ -3229,7 +3418,9 @@ impl DialogManager {
     /// - a method with no handler: 405 with `Allow` (RFC 3261 section 8.2.1);
     /// - an in-dialog request whose CSeq is lower than the dialog's remote
     ///   sequence number: 500 with `Retry-After` (section 12.2.2);
-    /// - an in-dialog REFER with no usable `Refer-To`: 400 (RFC 3515 2.4.2).
+    /// - an in-dialog REFER without exactly one usable `Refer-To`: 400
+    ///   (RFC 3515 2.4.2); one whose target is not a `sip`, `sips` or `tel`
+    ///   URI: 416.
     ///
     /// Returns `true` when the request was answered here.
     pub(crate) async fn answer_unprocessable_request(
@@ -3272,15 +3463,39 @@ impl DialogManager {
                             || (method == Method::Update && cseq == remote_cseq));
                     if out_of_order {
                         Some(response_builders::create_out_of_order_response(request))
-                    } else if method == Method::Refer
-                        && request
-                            .typed_header::<rvoip_sip_core::types::refer_to::ReferTo>()
-                            .is_none()
-                    {
-                        Some(response_builders::create_response(
-                            request,
-                            StatusCode::BadRequest,
-                        ))
+                    } else if method == Method::Refer {
+                        // RFC 3515 2.4.2: exactly one Refer-To, or 400.
+                        let refer_to_headers = request
+                            .headers
+                            .iter()
+                            .filter(|header| {
+                                header.name() == rvoip_sip_core::types::HeaderName::ReferTo
+                            })
+                            .count();
+                        let refer_to =
+                            request.typed_header::<rvoip_sip_core::types::refer_to::ReferTo>();
+                        match refer_to {
+                            Some(refer_to) if refer_to_headers == 1 => {
+                                // A target this stack cannot call is refused
+                                // now instead of accepted and never dialled.
+                                let dialable = matches!(
+                                    refer_to.uri().scheme,
+                                    rvoip_sip_core::types::uri::Scheme::Sip
+                                        | rvoip_sip_core::types::uri::Scheme::Sips
+                                        | rvoip_sip_core::types::uri::Scheme::Tel
+                                );
+                                (!dialable).then(|| {
+                                    response_builders::create_response(
+                                        request,
+                                        StatusCode::UnsupportedUriScheme,
+                                    )
+                                })
+                            }
+                            _ => Some(response_builders::create_response(
+                                request,
+                                StatusCode::BadRequest,
+                            )),
+                        }
                     } else {
                         None
                     }
@@ -3611,6 +3826,7 @@ impl DialogManager {
         self.outbound_transport_by_transaction.clear();
         self.outbound_transport_by_request_key.clear();
         self.transaction_dialog_route_hash.clear();
+        self.merged_invite_guard.clear();
         self.dialog_invite_transactions.clear();
         {
             let _registry = self
@@ -5745,6 +5961,223 @@ mod outbound_flow_handler_tests {
         );
         assert_eq!(destination.port(), 5081, "and follows that fork's route");
         assert_eq!(second.uri().to_string(), "sip:bob@127.0.0.1:5094");
+    }
+
+    /// A forked outgoing INVITE on a recording transport: the manager, the
+    /// transport, the dialog, its INVITE transaction and the INVITE.
+    async fn forked_invite_fixture(
+        call_id: &str,
+        preloaded_route: Option<&str>,
+    ) -> (
+        DialogManager,
+        Arc<CancelRecordingTransport>,
+        DialogId,
+        TransactionKey,
+        Request,
+    ) {
+        let (manager, transport) = make_recording_manager().await;
+        let mut dialog = Dialog::new(
+            call_id.to_string(),
+            "sip:alice@127.0.0.1:5060".parse().unwrap(),
+            "sip:bob@peer-aor.invalid".parse().unwrap(),
+            Some("alice-tag".to_string()),
+            None,
+            true,
+        );
+        dialog.invite_cseq = Some(1);
+        if let Some(route) = preloaded_route {
+            dialog.route_set = vec![route.parse().unwrap()];
+        }
+        let dialog_id = dialog.id.clone();
+        manager.store_dialog(dialog).await.expect("store dialog");
+        let branch = format!("z9hG4bK-{call_id}");
+        let invite = rvoip_sip_core::builder::SimpleRequestBuilder::new(
+            Method::Invite,
+            "sip:bob@peer-aor.invalid",
+        )
+        .unwrap()
+        .from("Alice", "sip:alice@127.0.0.1:5060", Some("alice-tag"))
+        .to("Bob", "sip:bob@peer-aor.invalid", None)
+        .call_id(call_id)
+        .cseq(1)
+        .via("127.0.0.1:5060", "UDP", Some(&branch))
+        .build();
+        let transaction_id = TransactionKey::new(branch, Method::Invite, false);
+        (manager, transport, dialog_id, transaction_id, invite)
+    }
+
+    /// A reliable 183 from the fork with To tag `tag`.
+    fn fork_progress(
+        invite: &Request,
+        tag: &str,
+        proxy_port: Option<u16>,
+        contact_port: u16,
+        rseq: u32,
+    ) -> Response {
+        use rvoip_sip_core::prelude::RecordRoute;
+        use rvoip_sip_core::types::{RSeq, Require, TypedHeader};
+
+        let mut response = rvoip_sip_core::builder::SimpleResponseBuilder::response_from_request(
+            invite,
+            rvoip_sip_core::StatusCode::SessionProgress,
+            None,
+        )
+        .to("Bob", "sip:bob@peer-aor.invalid", Some(tag))
+        .contact(&format!("sip:bob@127.0.0.1:{contact_port}"), None)
+        .build();
+        if let Some(proxy_port) = proxy_port {
+            response.headers.push(TypedHeader::RecordRoute(
+                RecordRoute::from_str(&format!("<sip:127.0.0.1:{proxy_port};lr>")).unwrap(),
+            ));
+        }
+        response
+            .headers
+            .push(TypedHeader::Require(Require::with_tag("100rel")));
+        response.headers.push(TypedHeader::RSeq(RSeq::new(rseq)));
+        response
+    }
+
+    async fn sent_pracks(transport: &CancelRecordingTransport) -> Vec<(Request, SocketAddr)> {
+        transport
+            .sent
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(message, destination)| match message {
+                rvoip_sip_core::Message::Request(request) if request.method() == Method::Prack => {
+                    Some((request.clone(), *destination))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Forked early dialogs each keep their own RSeq space, route set and
+    /// target: a retransmitted reliable provisional of a fork that was
+    /// already acknowledged is not acknowledged again after another fork
+    /// answered in between, and that fork's next provisional is acknowledged
+    /// on its own dialog.
+    #[tokio::test]
+    async fn fork_each_early_dialog_keeps_its_own_rseq_route_and_target() {
+        let (manager, transport, dialog_id, transaction_id, invite) =
+            forked_invite_fixture("fork-interleaved", None).await;
+
+        for (tag, proxy_port, contact_port, rseq) in [
+            ("fork-a", 5080, 5093, 1),
+            ("fork-b", 5081, 5094, 1),
+            // Fork A retransmits its first provisional.
+            ("fork-a", 5080, 5093, 1),
+        ] {
+            manager
+                .handle_transaction_provisional_response(
+                    &dialog_id,
+                    &transaction_id,
+                    fork_progress(&invite, tag, Some(proxy_port), contact_port, rseq),
+                )
+                .await
+                .expect("reliable provisional is handled");
+        }
+        assert_eq!(
+            sent_pracks(&transport).await.len(),
+            2,
+            "a retransmitted provisional of an acknowledged fork got a second PRACK"
+        );
+
+        manager
+            .handle_transaction_provisional_response(
+                &dialog_id,
+                &transaction_id,
+                fork_progress(&invite, "fork-a", Some(5080), 5093, 2),
+            )
+            .await
+            .expect("second provisional of fork A is handled");
+        let pracks = sent_pracks(&transport).await;
+        assert_eq!(
+            pracks.len(),
+            3,
+            "fork A's second provisional is acknowledged"
+        );
+        let (prack, destination) = &pracks[2];
+        assert_eq!(prack.to().and_then(|to| to.tag()), Some("fork-a"));
+        assert_eq!(destination.port(), 5080, "on fork A's route");
+        assert_eq!(prack.uri().to_string(), "sip:bob@127.0.0.1:5093");
+    }
+
+    /// A fork whose provisional records no route keeps the route the dialog
+    /// started with (RFC 3608 Service-Route or outbound-proxy preload), not
+    /// another fork's Record-Route and not an empty set.
+    #[tokio::test]
+    async fn fork_without_record_route_keeps_the_preloaded_route() {
+        let (manager, transport, dialog_id, transaction_id, invite) =
+            forked_invite_fixture("fork-preload", Some("sip:127.0.0.1:5070;lr")).await;
+
+        for (tag, proxy_port, contact_port) in
+            [("fork-a", Some(5080), 5093), ("fork-b", None, 5094)]
+        {
+            manager
+                .handle_transaction_provisional_response(
+                    &dialog_id,
+                    &transaction_id,
+                    fork_progress(&invite, tag, proxy_port, contact_port, 1),
+                )
+                .await
+                .expect("reliable provisional is handled");
+        }
+        let pracks = sent_pracks(&transport).await;
+        assert_eq!(pracks.len(), 2);
+        let (prack, destination) = &pracks[1];
+        assert_eq!(prack.to().and_then(|to| to.tag()), Some("fork-b"));
+        assert_eq!(
+            destination.port(),
+            5070,
+            "the PRACK for a fork without Record-Route follows the preloaded route"
+        );
+        assert_eq!(prack.uri().to_string(), "sip:bob@127.0.0.1:5094");
+    }
+
+    /// RFC 4028 per call: a call the application took the session timer off
+    /// for does not follow a `Session-Expires` the 2xx names anyway, so it
+    /// is never ended for a refresh that did not come.
+    #[tokio::test]
+    async fn session_timer_disabled_for_a_call_ignores_the_timer_in_the_2xx() {
+        use crate::dialog::SessionTimerOverride;
+        use rvoip_sip_core::types::session_expires::{Refresher, SessionExpires};
+        use rvoip_sip_core::types::TypedHeader;
+
+        for (choice, expected) in [
+            (None, Some(90)),
+            (Some(SessionTimerOverride::Disabled), None),
+        ] {
+            let (manager, _transport, dialog_id, transaction_id, invite) =
+                forked_invite_fixture("timer-2xx", None).await;
+            manager
+                .set_session_timer_override(&dialog_id, choice)
+                .expect("dialog exists");
+            let mut ok = rvoip_sip_core::builder::SimpleResponseBuilder::response_from_request(
+                &invite,
+                rvoip_sip_core::StatusCode::Ok,
+                None,
+            )
+            .to("Bob", "sip:bob@peer-aor.invalid", Some("bob-tag"))
+            .contact("sip:bob@127.0.0.1:5093", None)
+            .build();
+            ok.headers
+                .push(TypedHeader::SessionExpires(SessionExpires::new(
+                    90,
+                    Some(Refresher::Uas),
+                )));
+            let _ = manager
+                .handle_transaction_success_response(&dialog_id, &transaction_id, ok, None)
+                .await;
+            assert_eq!(
+                manager
+                    .get_dialog(&dialog_id)
+                    .expect("dialog")
+                    .session_expires_secs,
+                expected,
+                "session timer after the 2xx with choice {choice:?}"
+            );
+        }
     }
 
     #[tokio::test]

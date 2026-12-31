@@ -371,6 +371,79 @@ pub fn replaces_target(request: &Request) -> Option<(String, String, String)> {
     Some((call_id, to_tag, from_tag))
 }
 
+/// One `Replaces` header (RFC 3891 section 6.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacesHeader {
+    /// Call-ID of the dialog to replace.
+    pub call_id: String,
+    /// Tag of the UA that receives the INVITE (its local tag).
+    pub to_tag: String,
+    /// Tag of the other party of the dialog to replace.
+    pub from_tag: String,
+    /// `early-only`: replace the dialog only while it is still early.
+    pub early_only: bool,
+}
+
+/// The `Replaces` header of a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplacesParse {
+    /// The request has no `Replaces` header.
+    Absent,
+    /// More than one `Replaces` header, or one without a Call-ID, `to-tag`
+    /// or `from-tag` (RFC 3891 section 3: answered 400).
+    Malformed,
+    /// Exactly one well-formed header.
+    One(ReplacesHeader),
+}
+
+/// Parse the `Replaces` header of `request` (RFC 3891).
+pub fn parse_replaces(request: &Request) -> ReplacesParse {
+    let mut values = request.headers.iter().filter_map(|header| {
+        let line = header.to_string();
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("Replaces")
+            .then(|| value.trim().to_string())
+    });
+    let Some(value) = values.next() else {
+        return ReplacesParse::Absent;
+    };
+    if values.next().is_some() {
+        return ReplacesParse::Malformed;
+    }
+    let mut parts = value.split(';');
+    let call_id = parts.next().unwrap_or_default().trim().to_string();
+    let mut to_tag: Option<String> = None;
+    let mut from_tag: Option<String> = None;
+    let mut early_only = false;
+    for part in parts {
+        let (key, value) = match part.split_once('=') {
+            Some((key, value)) => (key.trim(), Some(value.trim())),
+            None => (part.trim(), None),
+        };
+        match (key.to_ascii_lowercase().as_str(), value) {
+            ("to-tag", Some(value)) if to_tag.is_none() => to_tag = Some(value.to_string()),
+            ("from-tag", Some(value)) if from_tag.is_none() => from_tag = Some(value.to_string()),
+            ("to-tag" | "from-tag", _) => return ReplacesParse::Malformed,
+            ("early-only", None) => early_only = true,
+            _ => {}
+        }
+    }
+    match (to_tag, from_tag) {
+        (Some(to_tag), Some(from_tag))
+            if !call_id.is_empty() && !to_tag.is_empty() && !from_tag.is_empty() =>
+        {
+            ReplacesParse::One(ReplacesHeader {
+                call_id,
+                to_tag,
+                from_tag,
+                early_only,
+            })
+        }
+        _ => ReplacesParse::Malformed,
+    }
+}
+
 pub fn create_ok_response_for_options(request: &Request, allowed_methods: &[Method]) -> Response {
     let mut response = create_response(request, StatusCode::Ok);
 

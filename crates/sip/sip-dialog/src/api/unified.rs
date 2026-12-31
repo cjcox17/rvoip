@@ -414,6 +414,9 @@ pub struct InviteRequestOptions {
     /// Advertise RFC 3262 support for this call even when the manager-wide
     /// policy is `NotSupported`.
     pub supported_100rel: bool,
+    /// RFC 4028 session-timer setting for this call alone. `None` follows
+    /// the endpoint configuration.
+    pub session_timer: Option<crate::dialog::SessionTimerOverride>,
     /// Pre-validated exact stream routes for an RFC 5626 registered flow.
     ///
     /// This is an internal application-facade handoff. Each route must carry
@@ -956,6 +959,7 @@ mod retained_request_debug_tests {
             precomputed_authorization: Some(format!("Bearer {SECRET}")),
             outbound_proxy_uri: Some(format!("sip:{SECRET}@proxy.invalid").parse().unwrap()),
             supported_100rel: true,
+            session_timer: None,
             registered_flow_routes: Vec::new(),
             extra_headers: vec![secret_header()],
         };

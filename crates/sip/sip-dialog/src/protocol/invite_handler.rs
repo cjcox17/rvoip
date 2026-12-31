@@ -421,7 +421,7 @@ impl DialogManager {
         // our Min-SE gets 422 with our Min-SE, as on the initial INVITE.
         if let UasSessionTimerDecision::Reject422 { min_se } = negotiate_uas_refresh_session_timer(
             &request,
-            self.config_session_timer_settings(),
+            self.session_timer_settings_for_dialog_id(&dialog_id),
             current_session_timer,
         ) {
             warn!(

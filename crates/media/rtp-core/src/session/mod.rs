@@ -4,6 +4,7 @@
 //! configuration, packet sending/receiving, and jitter buffer management.
 
 mod admission;
+mod relay_sequence;
 mod scheduling;
 mod stream;
 mod timeline;
@@ -32,7 +33,7 @@ use crate::packet::{RtpHeader, RtpPacket};
 use crate::transport::{
     RtpTransport, RtpTransportBufferConfig, RtpTransportConfig, SymmetricRtpPolicy, UdpRtpTransport,
 };
-use crate::{Result, RtpSsrc, RtpTimestamp};
+use crate::{Result, RtpSequenceNumber, RtpSsrc, RtpTimestamp};
 
 #[cfg(feature = "memory-diagnostics")]
 fn spawn_memory_tracked<F>(kind: &'static str, future: F) -> JoinHandle<F::Output>
@@ -570,7 +571,9 @@ impl Default for RtpSessionConfig {
 struct RtpPacketSender {
     transport: Arc<dyn RtpTransport>,
     remote_addr: parking_lot::RwLock<Option<SocketAddr>>,
-    ssrc: RtpSsrc,
+    /// The SSRC packets are sent with. It changes only when the session
+    /// resolves an SSRC collision (RFC 3550 §8.2).
+    ssrc: AtomicU32,
     sequence: Arc<AtomicU16>,
     stats: Arc<parking_lot::Mutex<RtpSessionStats>>,
     sender_octets: Arc<AtomicU64>,
@@ -590,6 +593,11 @@ struct RtpPacketSender {
     send_clock: parking_lot::Mutex<Option<SendClockAnchor>>,
     /// The one timeline every producer on this SSRC is rebased onto.
     timeline: parking_lot::Mutex<OutgoingTimeline>,
+    /// Keeps a relayed source's sequence gaps and order on this SSRC.
+    relay_sequence: parking_lot::Mutex<relay_sequence::RelaySequence>,
+    /// The sources mixed into the media this session produces itself: the
+    /// CSRC list of its media packets (RFC 3550 section 5.1).
+    contributing: parking_lot::RwLock<Vec<RtpSsrc>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -601,6 +609,9 @@ struct SendClockAnchor {
 
 /// Static comfort-noise payload type (RFC 3389); it shares the media clock.
 const COMFORT_NOISE_PAYLOAD_TYPE: u8 = 13;
+
+/// The most contributing sources one RTP header names (RFC 3550 5.1).
+const MAX_CONTRIBUTING: usize = crate::csrc::MAX_CSRC_COUNT as usize;
 
 struct RtpPacketSenderState {
     send_buffer: BytesMut,
@@ -623,7 +634,7 @@ impl RtpPacketSender {
         Self {
             transport,
             remote_addr: parking_lot::RwLock::new(remote_addr),
-            ssrc,
+            ssrc: AtomicU32::new(ssrc),
             sequence,
             stats,
             sender_octets,
@@ -638,7 +649,28 @@ impl RtpPacketSender {
             clock_rate,
             send_clock: parking_lot::Mutex::new(None),
             timeline: parking_lot::Mutex::new(OutgoingTimeline::default()),
+            relay_sequence: parking_lot::Mutex::new(relay_sequence::RelaySequence::default()),
+            contributing: parking_lot::RwLock::new(Vec::new()),
         }
+    }
+
+    /// See [`RtpSendHandle::set_contributing_sources`].
+    fn set_contributing_sources(&self, sources: &[RtpSsrc]) {
+        let own = self.ssrc();
+        let mut list: Vec<RtpSsrc> = Vec::with_capacity(sources.len().min(MAX_CONTRIBUTING));
+        for source in sources {
+            if list.len() == MAX_CONTRIBUTING {
+                break;
+            }
+            if *source != own && !list.contains(source) {
+                list.push(*source);
+            }
+        }
+        *self.contributing.write() = list;
+    }
+
+    fn contributing_sources(&self) -> Vec<RtpSsrc> {
+        self.contributing.read().clone()
     }
 
     /// The timestamp a new producer starting now would be sent with; see
@@ -683,6 +715,35 @@ impl RtpPacketSender {
     async fn send_payload_from(
         &self,
         source: TimelineSource,
+        timestamp: RtpTimestamp,
+        payload: Bytes,
+        marker: bool,
+        payload_type: u8,
+    ) -> Result<()> {
+        self.send_payload_sequenced(source, None, timestamp, payload, marker, payload_type)
+            .await
+    }
+
+    /// The SSRC this session sends with now.
+    fn ssrc(&self) -> RtpSsrc {
+        self.ssrc.load(Ordering::Acquire)
+    }
+
+    /// A packet of `source` with this sequence number arrived and is not
+    /// relayed (see [`RtpSendHandle::skip_relayed_sequence`]).
+    fn skip_relayed_sequence(&self, source: TimelineSource, source_sequence: RtpSequenceNumber) {
+        self.relay_sequence.lock().skip(source, source_sequence);
+    }
+
+    /// Send one payload stamped by `source`. With `source_sequence`, the
+    /// number the packet arrived with, the packet keeps its place among the
+    /// source's packets: a gap or reordering in the source shows in what is
+    /// sent (see [`relay_sequence`]). Without it the packet takes the next
+    /// number.
+    async fn send_payload_sequenced(
+        &self,
+        source: TimelineSource,
+        source_sequence: Option<RtpSequenceNumber>,
         timestamp: RtpTimestamp,
         payload: Bytes,
         marker: bool,
@@ -733,9 +794,33 @@ impl RtpPacketSender {
             Instant::now(),
         );
         let timestamp = mapped.timestamp;
-        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
-        let mut header = RtpHeader::new(payload_type, sequence, timestamp, self.ssrc);
+        let sequence = match source_sequence {
+            None => self.sequence.fetch_add(1, Ordering::Relaxed),
+            Some(source_sequence) => {
+                let (sequence, next) = self.relay_sequence.lock().assign(
+                    self.sequence.load(Ordering::Relaxed),
+                    source,
+                    source_sequence,
+                    mapped.reanchored,
+                );
+                self.sequence.store(next, Ordering::Relaxed);
+                sequence
+            }
+        };
+        let mut header = RtpHeader::new(payload_type, sequence, timestamp, self.ssrc());
         header.marker = marker || mapped.marker;
+        // A mixer names the sources in its mix (RFC 3550 section 5.1). That
+        // is media this session produced itself: a relayed packet is one
+        // source's own stream, and an event or comfort noise is not a mix.
+        if source_sequence.is_none()
+            && payload_type == self.media_payload_type.load(Ordering::Relaxed)
+        {
+            let contributing = self.contributing.read();
+            if !contributing.is_empty() {
+                header.csrc.clone_from(&contributing);
+                header.cc = contributing.len() as u8;
+            }
+        }
         let packet = RtpPacket::new(header, payload);
 
         debug!(
@@ -799,7 +884,11 @@ const MAX_RTCP_ONLY_MEMBERS: usize = 64;
 /// RTCP state shared by the periodic report task, manual reports, and the
 /// close-time BYE: interval timing, sender state, CNAME, and XR policy.
 struct RtcpReporter {
-    ssrc: RtpSsrc,
+    /// SSRC collisions and loops seen on this session (RFC 3550 §8.2).
+    conflicts: parking_lot::Mutex<SsrcConflicts>,
+    /// Sender totals when the SSRC last changed: a new SSRC is a new
+    /// source, whose SR counts start at zero (RFC 3550 §6.4.1).
+    sent_base: parking_lot::Mutex<(u32, u32)>,
     generator: parking_lot::Mutex<crate::stats::reports::RtcpReportGenerator>,
     stats: Arc<parking_lot::Mutex<RtpSessionStats>>,
     sender_octets: Arc<AtomicU64>,
@@ -816,11 +905,132 @@ struct RtcpReporter {
     reschedule: tokio::sync::Notify,
 }
 
+/// How long a transport address stays on the conflict list after its last
+/// conflicting packet. RFC 3550 §8.2 asks for ten RTCP report intervals;
+/// the minimum interval is five seconds.
+const SSRC_CONFLICT_EXPIRY: Duration = Duration::from_secs(50);
+
+/// Transport addresses a packet carrying this session's own SSRC came from.
+const MAX_SSRC_CONFLICT_ADDRS: usize = 8;
+
+/// What a received packet carrying this session's own SSRC means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnSsrcSeen {
+    /// Another participant chose the same SSRC: this session takes a new
+    /// one and says BYE for the old.
+    Collision,
+    /// The address already conflicted: these are this session's own packets
+    /// coming back, or a peer that keeps the SSRC. Dropped, nothing changes.
+    Loop,
+}
+
+/// RFC 3550 §8.2 conflict list and counters.
+#[derive(Debug, Default)]
+struct SsrcConflicts {
+    addrs: Vec<(SocketAddr, Instant)>,
+    collisions: u64,
+    looped_packets: u64,
+}
+
+impl SsrcConflicts {
+    fn own_ssrc_seen(&mut self, source: SocketAddr, now: Instant) -> OwnSsrcSeen {
+        self.addrs
+            .retain(|(_, seen)| now.saturating_duration_since(*seen) < SSRC_CONFLICT_EXPIRY);
+        if let Some(entry) = self.addrs.iter_mut().find(|(addr, _)| *addr == source) {
+            entry.1 = now;
+            self.looped_packets += 1;
+            return OwnSsrcSeen::Loop;
+        }
+        if self.addrs.len() >= MAX_SSRC_CONFLICT_ADDRS {
+            self.addrs.remove(0);
+        }
+        self.addrs.push((source, now));
+        self.collisions += 1;
+        OwnSsrcSeen::Collision
+    }
+}
+
+/// SSRC collisions a session resolved and looped packets it dropped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SsrcCollisionStats {
+    /// Times a participant was seen using this session's SSRC and the
+    /// session moved to a new one.
+    pub collisions: u64,
+    /// Packets carrying this session's own SSRC that were dropped as a loop
+    /// (from an address that had already conflicted).
+    pub looped_packets: u64,
+}
+
 impl RtcpReporter {
+    /// The SSRC this session sends and reports with now.
+    fn ssrc(&self) -> RtpSsrc {
+        self.packet_sender.ssrc()
+    }
+
+    /// Packets and octets sent with the current SSRC.
+    fn sent_totals(&self) -> (u32, u32) {
+        let (packets, octets) = sender_report_totals(&self.stats, &self.sender_octets);
+        let (base_packets, base_octets) = *self.sent_base.lock();
+        (
+            packets.wrapping_sub(base_packets),
+            octets.wrapping_sub(base_octets),
+        )
+    }
+
+    fn collision_stats(&self) -> SsrcCollisionStats {
+        let conflicts = self.conflicts.lock();
+        SsrcCollisionStats {
+            collisions: conflicts.collisions,
+            looped_packets: conflicts.looped_packets,
+        }
+    }
+
+    /// A packet carrying this session's own SSRC arrived from `source`
+    /// (RFC 3550 §8.2). The packet is never this session's to deliver.
+    ///
+    /// The first one from an address is a collision: the result is the
+    /// compound BYE for the old SSRC, built before the session moved to a
+    /// new one, for the caller to send. Later ones from that address are a
+    /// loop and change nothing.
+    fn resolve_own_ssrc(
+        &self,
+        source: SocketAddr,
+    ) -> Option<crate::packet::rtcp::RtcpCompoundPacket> {
+        let old = self.ssrc();
+        if self.conflicts.lock().own_ssrc_seen(source, Instant::now()) == OwnSsrcSeen::Loop {
+            return None;
+        }
+        let bye = self.build(
+            Some(crate::packet::rtcp::RtcpGoodbye::new_with_reason(
+                old,
+                "SSRC collision".to_string(),
+            )),
+            false,
+        );
+        let mut rng = rand::thread_rng();
+        let new = loop {
+            let candidate: RtpSsrc = rng.gen();
+            if candidate != old
+                && !self.streams.contains_key(&candidate)
+                && !self.rtcp_members.contains_key(&candidate)
+            {
+                break candidate;
+            }
+        };
+        *self.sent_base.lock() = sender_report_totals(&self.stats, &self.sender_octets);
+        self.generator.lock().set_local_ssrc(new);
+        self.packet_sender.ssrc.store(new, Ordering::Release);
+        warn!(
+            "SSRC collision: a participant uses this session's SSRC {:08x}; now sending as {:08x}",
+            old, new
+        );
+        Some(bye)
+    }
+
     /// Refresh sender totals and session membership, then draw the next
     /// RFC 3550 report interval.
     fn next_interval(&self) -> Duration {
-        let (packets, octets) = sender_report_totals(&self.stats, &self.sender_octets);
+        let (packets, octets) = self.sent_totals();
         let remote_senders = self.streams.len() as u32;
         let rtcp_only = self
             .rtcp_members
@@ -839,7 +1049,7 @@ impl RtcpReporter {
     fn observe_received(&self, data: &[u8]) {
         self.generator.lock().on_report_received(data.len());
         if let Some(ssrc) = rtcp_sender_ssrc(data) {
-            if ssrc != self.ssrc && self.rtcp_members.len() < MAX_RTCP_ONLY_MEMBERS {
+            if ssrc != self.ssrc() && self.rtcp_members.len() < MAX_RTCP_ONLY_MEMBERS {
                 self.rtcp_members.insert(ssrc, ());
             }
         }
@@ -856,7 +1066,7 @@ impl RtcpReporter {
     ) -> crate::packet::rtcp::RtcpCompoundPacket {
         use crate::packet::rtcp::{RtcpCompoundPacket, RtcpReceiverReport, RtcpSenderReport};
 
-        let (packets, octets) = sender_report_totals(&self.stats, &self.sender_octets);
+        let (packets, octets) = self.sent_totals();
         let report_blocks = take_rtcp_report_blocks(&self.streams);
         let mut generator = self.generator.lock();
         generator.set_sent_totals(packets, octets);
@@ -868,7 +1078,7 @@ impl RtcpReporter {
                 wallclock_rtp_timestamp(self.clock_rate.load(Ordering::Relaxed))
             });
             RtcpCompoundPacket::new_with_sr(RtcpSenderReport {
-                ssrc: self.ssrc,
+                ssrc: self.ssrc(),
                 ntp_timestamp,
                 rtp_timestamp,
                 sender_packet_count: packets,
@@ -877,7 +1087,7 @@ impl RtcpReporter {
             })
         } else {
             RtcpCompoundPacket::new_with_rr(RtcpReceiverReport {
-                ssrc: self.ssrc,
+                ssrc: self.ssrc(),
                 report_blocks: report_blocks.clone(),
             })
         };
@@ -894,7 +1104,7 @@ impl RtcpReporter {
             {
                 let stats_snapshot = self.stats.lock().clone();
                 if let Some(xr) = build_voip_metrics_xr(
-                    self.ssrc,
+                    self.ssrc(),
                     &report_blocks,
                     &stats_snapshot,
                     self.clock_rate.load(Ordering::Relaxed),
@@ -984,6 +1194,52 @@ impl RtpSendHandle {
             .await
     }
 
+    /// Relay a packet of another stream onto this session, keeping its
+    /// place in that stream.
+    ///
+    /// Like [`Self::send_packet_from`], and in addition the packet's
+    /// sequence number keeps its distance from the source's other packets:
+    /// a packet the source stream lost is missing from what this session
+    /// sends as well, and a reordered packet leaves reordered. The far
+    /// end's jitter buffer, loss concealment and RTCP loss figures then see
+    /// what really happened (RFC 3550 §7.1 has a translator keep them). The
+    /// numbers continue with the session's next one when the source
+    /// changes, restarts, or jumps further than loss explains.
+    pub async fn send_relayed_packet_from(
+        &self,
+        source: TimelineSource,
+        source_sequence: RtpSequenceNumber,
+        timestamp: RtpTimestamp,
+        payload: Bytes,
+        marker: bool,
+        payload_type: u8,
+    ) -> Result<()> {
+        self.packet_sender
+            .send_payload_sequenced(
+                source,
+                Some(source_sequence),
+                timestamp,
+                payload,
+                marker,
+                payload_type,
+            )
+            .await
+    }
+
+    /// Tell the relay that a packet of `source` with this sequence number
+    /// arrived and is deliberately not relayed (a telephone-event the
+    /// application re-sends as its own, a payload type the destination did
+    /// not negotiate). The relayed numbers close up over it, so it does not
+    /// show as loss at the far end.
+    pub fn skip_relayed_sequence(
+        &self,
+        source: TimelineSource,
+        source_sequence: RtpSequenceNumber,
+    ) {
+        self.packet_sender
+            .skip_relayed_sequence(source, source_sequence);
+    }
+
     /// The RTP timestamp a producer starting now would be sent with: just
     /// after the last packet this session sent, advanced by the wall time
     /// since. `None` until the session has sent a packet.
@@ -995,9 +1251,27 @@ impl RtpSendHandle {
         self.packet_sender.next_timestamp()
     }
 
-    /// Get the session's SSRC (immutable post-construction).
+    /// Name the sources mixed into the media this session sends: a mixer
+    /// (a conference bridge) lists the SSRCs of the participants whose
+    /// audio is in the mix, as it received them (RFC 3550 sections 5.1 and
+    /// 7.1). They go out as the CSRC list of every media packet the session
+    /// produces itself, under the session's own SSRC, until the list is set
+    /// again; an empty list sends none. At most 15 are named (the first 15
+    /// given); duplicates and the session's own SSRC are left out. Relayed
+    /// packets, telephone-events and comfort noise carry no list.
+    pub fn set_contributing_sources(&self, sources: &[RtpSsrc]) {
+        self.packet_sender.set_contributing_sources(sources);
+    }
+
+    /// The CSRC list set by [`Self::set_contributing_sources`].
+    pub fn contributing_sources(&self) -> Vec<RtpSsrc> {
+        self.packet_sender.contributing_sources()
+    }
+
+    /// The SSRC the session sends with now. It changes only when the
+    /// session resolves an SSRC collision (RFC 3550 §8.2).
     pub fn ssrc(&self) -> RtpSsrc {
-        self.packet_sender.ssrc
+        self.packet_sender.ssrc()
     }
 }
 
@@ -1127,9 +1401,6 @@ pub struct RtpSession {
     /// Live RTP clock used when receive streams are created after a codec
     /// renegotiation.
     clock_rate: Arc<AtomicU32>,
-
-    /// SSRC for this session
-    ssrc: RtpSsrc,
 
     /// Transport for sending/receiving packets
     transport: Arc<dyn RtpTransport>,
@@ -1361,7 +1632,8 @@ impl RtpSession {
         );
         let streams = Arc::new(DashMap::new());
         let rtcp_reporter = Arc::new(RtcpReporter {
-            ssrc,
+            conflicts: parking_lot::Mutex::new(SsrcConflicts::default()),
+            sent_base: parking_lot::Mutex::new((0, 0)),
             generator: parking_lot::Mutex::new(rtcp_generator),
             stats: stats.clone(),
             sender_octets: sender_octets.clone(),
@@ -1383,7 +1655,6 @@ impl RtpSession {
         let mut session = Self {
             config,
             clock_rate,
-            ssrc,
             transport,
             streams,
             received_sender_reports: Arc::new(DashMap::new()),
@@ -1443,7 +1714,7 @@ impl RtpSession {
         let event_tx_recv = self.event_tx.clone();
         let clock_rate = self.clock_rate.clone();
         let _payload_type = self.config.payload_type;
-        let ssrc = self.ssrc;
+        let recv_rtcp_mux = self.rtcp_mux.clone();
         let streams_map = self.streams.clone();
         let received_sender_reports = self.received_sender_reports.clone();
         let _jitter_buffer_enabled = self.config.enable_jitter_buffer;
@@ -1625,7 +1896,7 @@ impl RtpSession {
                                             // bidirectional peer that sends SRs never populates
                                             // quality RTT despite reflecting our timestamps.
                                             for block in &sr.report_blocks {
-                                                if block.ssrc == ssrc {
+                                                if block.ssrc == rtcp_ingress_sender.ssrc() {
                                                     record_peer_reception_report(
                                                         &stats_recv,
                                                         report_ssrc,
@@ -1659,10 +1930,10 @@ impl RtpSession {
 
                                             // If there's a report block about our SSRC, process it
                                             for block in &rr.report_blocks {
-                                                if block.ssrc == ssrc {
+                                                if block.ssrc == rtcp_ingress_sender.ssrc() {
                                                     debug!(
                                                 "Processing report block about our SSRC={:08x}",
-                                                ssrc
+                                                block.ssrc
                                             );
 
                                                     // This block describes loss of our outbound
@@ -1743,6 +2014,30 @@ impl RtpSession {
 
                         // Use the SSRC from the event
                         let packet_ssrc = ssrc_from_event;
+
+                        // RFC 3550 §8.2: a packet carrying this session's
+                        // own SSRC is another participant that chose the
+                        // same one, or this session's packets coming back.
+                        // Neither is media to deliver or relay.
+                        if packet_ssrc == rtcp_ingress_sender.ssrc() {
+                            if let Some(bye) = rtcp_ingress_reporter.resolve_own_ssrc(source) {
+                                if let Some(destination) = rtcp_report_destination(
+                                    &rtcp_ingress_transport,
+                                    &rtcp_ingress_sender,
+                                    recv_rtcp_mux.load(Ordering::Acquire),
+                                )
+                                .await
+                                {
+                                    if let Err(error) = rtcp_ingress_reporter
+                                        .send(&rtcp_ingress_transport, &bye, destination)
+                                        .await
+                                    {
+                                        debug!("RTCP BYE for a collided SSRC not sent: {error}");
+                                    }
+                                }
+                            }
+                            continue;
+                        }
 
                         // An SSRC without a record earns one (S4): at once
                         // when the session has no live stream, after a short
@@ -1915,7 +2210,6 @@ impl RtpSession {
         // tick; taking the generator only when a peer existed stranded late SDP.
         {
             let transport = self.transport.clone();
-            let ssrc = self.ssrc;
             let event_tx = self.event_tx.clone();
             let reporter = self.rtcp_reporter.clone();
             let rtcp_mux = self.rtcp_mux.clone();
@@ -1958,7 +2252,7 @@ impl RtpSession {
                             debug!("Sent periodic RTCP compound report to {}", remote_addr);
                             if let Some(sr) = compound.get_sr() {
                                 let _ = event_tx.send(RtpSessionEvent::RtcpSenderReport {
-                                    ssrc,
+                                    ssrc: sr.ssrc,
                                     ntp_timestamp: sr.ntp_timestamp,
                                     rtp_timestamp: sr.rtp_timestamp,
                                     packet_count: sr.sender_packet_count,
@@ -1981,7 +2275,7 @@ impl RtpSession {
         self.recv_task = Some(recv_task);
         self.active = true;
 
-        info!("Started RTP session with SSRC={:08x}", ssrc);
+        info!("Started RTP session with SSRC={:08x}", self.get_ssrc());
         Ok(())
     }
 
@@ -2037,6 +2331,40 @@ impl RtpSession {
         self.packet_sender
             .send_payload_from(source, timestamp, payload, marker, payload_type)
             .await
+    }
+
+    /// Relay a packet of another stream, keeping its place in that stream;
+    /// see [`RtpSendHandle::send_relayed_packet_from`].
+    pub async fn send_relayed_packet_from(
+        &self,
+        source: TimelineSource,
+        source_sequence: RtpSequenceNumber,
+        timestamp: RtpTimestamp,
+        payload: Bytes,
+        marker: bool,
+        payload_type: u8,
+    ) -> Result<()> {
+        self.packet_sender
+            .send_payload_sequenced(
+                source,
+                Some(source_sequence),
+                timestamp,
+                payload,
+                marker,
+                payload_type,
+            )
+            .await
+    }
+
+    /// A packet of a relayed stream is not relayed; see
+    /// [`RtpSendHandle::skip_relayed_sequence`].
+    pub fn skip_relayed_sequence(
+        &self,
+        source: TimelineSource,
+        source_sequence: RtpSequenceNumber,
+    ) {
+        self.packet_sender
+            .skip_relayed_sequence(source, source_sequence);
     }
 
     /// The RTP timestamp a producer starting now would be sent with; see
@@ -2199,7 +2527,7 @@ impl RtpSession {
         if let Some(remote_addr) = bye_destination {
             // Create BYE packet
             let bye = crate::packet::rtcp::RtcpGoodbye::new_with_reason(
-                self.ssrc,
+                self.get_ssrc(),
                 "Session closed".to_string(),
             );
 
@@ -2244,7 +2572,7 @@ impl RtpSession {
         let _ = self.transport.close().await;
 
         self.active = false;
-        info!("Closed RTP session with SSRC={:08x}", self.ssrc);
+        info!("Closed RTP session with SSRC={:08x}", self.get_ssrc());
 
         Ok(())
     }
@@ -2305,9 +2633,52 @@ impl RtpSession {
         (timestamp_secs + timestamp_fraction) as u32
     }
 
-    /// Get the SSRC of this session
+    /// The SSRC this session sends with now. It changes only when the
+    /// session resolves an SSRC collision (RFC 3550 §8.2); see
+    /// [`Self::ssrc_collision_stats`].
     pub fn get_ssrc(&self) -> RtpSsrc {
-        self.ssrc
+        self.packet_sender.ssrc()
+    }
+
+    /// Name the sources mixed into the media this session sends: a mixer
+    /// (a conference bridge) lists the SSRCs of the participants whose
+    /// audio is in the mix, as it received them (RFC 3550 sections 5.1 and
+    /// 7.1). They go out as the CSRC list of every media packet the session
+    /// produces itself, under the session's own SSRC, until the list is set
+    /// again; an empty list sends none. At most 15 are named (the first 15
+    /// given); duplicates and the session's own SSRC are left out. Relayed
+    /// packets, telephone-events and comfort noise carry no list.
+    pub fn set_contributing_sources(&self, sources: &[RtpSsrc]) {
+        self.packet_sender.set_contributing_sources(sources);
+    }
+
+    /// The CSRC list set by [`Self::set_contributing_sources`].
+    pub fn contributing_sources(&self) -> Vec<RtpSsrc> {
+        self.packet_sender.contributing_sources()
+    }
+
+    /// The SSRC the peer is sending with: that of the stream a packet was
+    /// last received on. `None` until a packet arrives. This is what a
+    /// mixer lists for this participant in the CSRC of what it sends the
+    /// others ([`Self::set_contributing_sources`]).
+    pub fn remote_ssrc(&self) -> Option<RtpSsrc> {
+        self.streams
+            .iter()
+            .filter(|entry| entry.value().get_stats().packets_received > 0)
+            .max_by_key(|entry| entry.value().last_packet_time())
+            .map(|entry| *entry.key())
+    }
+
+    /// SSRC collisions this session resolved and looped packets it dropped
+    /// (RFC 3550 §8.2).
+    ///
+    /// A packet that arrives carrying the session's own SSRC is never
+    /// delivered. The first from a transport address is a collision: the
+    /// session sends an RTCP BYE for its SSRC (where RTCP runs) and goes on
+    /// with a new random one. Later packets from that address still carrying
+    /// one of the session's SSRCs are a loop and are dropped.
+    pub fn ssrc_collision_stats(&self) -> SsrcCollisionStats {
+        self.rtcp_reporter.collision_stats()
     }
 
     /// Subscribe to session events
@@ -2464,7 +2835,7 @@ impl RtpSession {
 
         // Create BYE packet
         let bye = crate::packet::rtcp::RtcpGoodbye::new_with_reason(
-            self.ssrc,
+            self.get_ssrc(),
             reason.unwrap_or_else(|| "Session terminated".to_string()),
         );
 
@@ -2509,7 +2880,7 @@ impl RtpSession {
             sender_report_totals(&self.stats, &self.sender_octets);
 
         // Create a new SR packet
-        let mut sr = crate::packet::rtcp::RtcpSenderReport::new(self.ssrc);
+        let mut sr = crate::packet::rtcp::RtcpSenderReport::new(self.get_ssrc());
 
         // RFC 3550 §6.4.1: the RTP timestamp names the same instant as the
         // NTP timestamp, on the media clock — the last sent media timestamp
@@ -2535,10 +2906,12 @@ impl RtpSession {
         // This ensures our own timing data flows into MediaSync for API access
         if let Some(media_sync) = &self.media_sync {
             if let Ok(mut sync) = media_sync.write() {
-                sync.update_from_sr(self.ssrc, sr.ntp_timestamp, sr.rtp_timestamp);
+                sync.update_from_sr(self.get_ssrc(), sr.ntp_timestamp, sr.rtp_timestamp);
                 debug!(
                     "Updated MediaSync with our own SR: SSRC={:08x}, NTP={:?}, RTP={}",
-                    self.ssrc, sr.ntp_timestamp, sr.rtp_timestamp
+                    self.get_ssrc(),
+                    sr.ntp_timestamp,
+                    sr.rtp_timestamp
                 );
             }
         }
@@ -2578,7 +2951,7 @@ impl RtpSession {
         };
 
         // Create a new RR packet
-        let mut rr = crate::packet::rtcp::RtcpReceiverReport::new(self.ssrc);
+        let mut rr = crate::packet::rtcp::RtcpReceiverReport::new(self.get_ssrc());
 
         // Add report blocks for active streams (remote SSRCs we're receiving from)
         // Up to 31 streams per RTCP packet.
@@ -2606,7 +2979,7 @@ impl RtpSession {
 
         // Register our stream
         if let Ok(mut media_sync) = sync.write() {
-            media_sync.register_stream(self.ssrc, self.config.clock_rate);
+            media_sync.register_stream(self.get_ssrc(), self.config.clock_rate);
         }
 
         sync
@@ -2822,14 +3195,14 @@ mod tests {
             .unwrap()
             .unwrap();
         let report = crate::packet::rtcp::RtcpCompoundPacket::parse(&bytes[..n]).unwrap();
-        assert_eq!(report.get_rr().unwrap().ssrc, session.ssrc);
+        assert_eq!(report.get_rr().unwrap().ssrc, session.get_ssrc());
         session.set_remote_addr(second.local_addr().unwrap()).await;
         let (n, _) = tokio::time::timeout(Duration::from_secs(2), second.recv_from(&mut bytes))
             .await
             .unwrap()
             .unwrap();
         let report = crate::packet::rtcp::RtcpCompoundPacket::parse(&bytes[..n]).unwrap();
-        assert_eq!(report.get_rr().unwrap().ssrc, session.ssrc);
+        assert_eq!(report.get_rr().unwrap().ssrc, session.get_ssrc());
         session.close().await.unwrap();
         // Drain any report already in flight and the synchronous compound
         // BYE, then require the report task to stop.
@@ -2847,7 +3220,7 @@ mod tests {
                 break bytes[..n].to_vec();
             }
         };
-        assert_compound_bye(&bye, session.ssrc, "Session closed");
+        assert_compound_bye(&bye, session.get_ssrc(), "Session closed");
         assert!(
             tokio::time::timeout(Duration::from_secs(1), second.recv_from(&mut bytes))
                 .await
@@ -2882,7 +3255,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let report = crate::packet::rtcp::RtcpCompoundPacket::parse(&bytes[..n]).unwrap();
-        assert_eq!(report.get_rr().unwrap().ssrc, session.ssrc);
+        assert_eq!(report.get_rr().unwrap().ssrc, session.get_ssrc());
         session.close().await.unwrap();
     }
 
@@ -2891,6 +3264,257 @@ mod tests {
     fn fast_rtcp(session: &mut RtpSession) {
         session.set_bandwidth(2_000_000);
         session.set_rtcp_reduced_minimum(true);
+    }
+
+    /// LOW-6 (RFC 3550 5.1, 7.1): what a mixer sends carries the sources in
+    /// the mix as its CSRC list, at most 15, under the mixer's own SSRC.
+    /// Relayed packets and telephone-events carry none.
+    #[tokio::test]
+    async fn low6_mixed_media_names_its_contributing_sources() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ours: RtpSsrc = 0x0C5C_0001;
+        let session = RtpSession::new(RtpSessionConfig {
+            local_addr: "127.0.0.1:0".parse().unwrap(),
+            remote_addr: Some(peer.local_addr().unwrap()),
+            ssrc: Some(ours),
+            ..RtpSessionConfig::default()
+        })
+        .await
+        .unwrap();
+        let handle = session.send_handle().expect("send handle");
+        let next = || async {
+            let mut bytes = [0u8; 2048];
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut bytes))
+                .await
+                .expect("RTP from the session")
+                .unwrap();
+            RtpPacket::parse(&bytes[..n]).unwrap()
+        };
+        let audio = || Bytes::from_static(&[0x55; 160]);
+
+        // No list set: an ordinary endpoint.
+        session.send_packet(0, audio(), false).await.unwrap();
+        let plain = next().await;
+        assert_eq!((plain.header.cc, plain.header.csrc.len()), (0, 0));
+
+        // Two participants in the mix.
+        session.set_contributing_sources(&[0xAAAA_0001, 0xBBBB_0002]);
+        session.send_packet(160, audio(), false).await.unwrap();
+        let mixed = next().await;
+        assert_eq!(
+            mixed.header.ssrc, ours,
+            "the mixer sends under its own SSRC"
+        );
+        assert_eq!(mixed.header.cc, 2);
+        assert_eq!(mixed.header.csrc, vec![0xAAAA_0001, 0xBBBB_0002]);
+        assert_eq!(mixed.payload, audio(), "the payload follows the CSRC list");
+
+        // The same through the send handle, which media-core uses.
+        handle
+            .send_packet_with_pt(320, audio(), false, 0)
+            .await
+            .unwrap();
+        assert_eq!(next().await.header.csrc, vec![0xAAAA_0001, 0xBBBB_0002]);
+
+        // A telephone-event and a relayed packet are not a mix.
+        handle
+            .send_packet_with_pt(480, Bytes::from_static(&[5, 0x0A, 0, 160]), true, 101)
+            .await
+            .unwrap();
+        assert_eq!(next().await.header.cc, 0, "telephone-event");
+        handle
+            .send_relayed_packet_from(TimelineSource::new_origin(), 900, 640, audio(), false, 0)
+            .await
+            .unwrap();
+        assert_eq!(next().await.header.cc, 0, "relayed packet");
+
+        // Twenty sources, one twice and the session's own among them: the
+        // first fifteen others are named.
+        let many: Vec<RtpSsrc> = [0x1000_0001, ours, 0x1000_0001]
+            .into_iter()
+            .chain((2..20).map(|index| 0x1000_0000 + index))
+            .collect();
+        handle.set_contributing_sources(&many);
+        assert_eq!(
+            handle.contributing_sources(),
+            session.contributing_sources()
+        );
+        session.send_packet(800, audio(), false).await.unwrap();
+        let full = next().await;
+        assert_eq!(full.header.cc, 15);
+        assert_eq!(
+            full.header.csrc,
+            (1..=15)
+                .map(|index| 0x1000_0000 + index)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(full.payload, audio());
+
+        // Alone again.
+        session.set_contributing_sources(&[]);
+        session.send_packet(960, audio(), false).await.unwrap();
+        assert_eq!(next().await.header.cc, 0);
+    }
+
+    /// LOW-6: the SSRC a mixer lists for a participant is the one that
+    /// participant is sending with now.
+    #[tokio::test]
+    async fn low6_the_peers_current_ssrc_is_reported() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut session = RtpSession::new(RtpSessionConfig {
+            local_addr: "127.0.0.1:0".parse().unwrap(),
+            remote_addr: Some(peer.local_addr().unwrap()),
+            ..RtpSessionConfig::default()
+        })
+        .await
+        .unwrap();
+        let to = session.local_addr().unwrap();
+        assert_eq!(session.remote_ssrc(), None);
+        let mut events = session.subscribe();
+        for (sequence, ssrc) in [(1u16, 0x0BEE_0001u32), (2, 0x0BEE_0001), (3, 0x0BEE_0001)] {
+            let packet = RtpPacket::new(
+                RtpHeader::new(0, sequence, u32::from(sequence) * 160, ssrc),
+                Bytes::from_static(&[0x55; 160]),
+            );
+            peer.send_to(&packet.serialize().unwrap(), to)
+                .await
+                .unwrap();
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while session.remote_ssrc().is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "no stream recorded");
+            let _ = tokio::time::timeout(Duration::from_millis(50), events.recv()).await;
+        }
+        assert_eq!(session.remote_ssrc(), Some(0x0BEE_0001));
+        let _ = session.close().await;
+    }
+
+    /// RFC 3550 §8.2: a peer that sends with this session's own SSRC is a
+    /// collision. The session says BYE for the SSRC and goes on with a new
+    /// one; the colliding packets are never delivered (or relayed, which
+    /// reads the same events); and its own packets coming back afterwards
+    /// are a loop that changes nothing.
+    #[tokio::test]
+    async fn low3_a_peer_using_our_ssrc_makes_the_session_take_a_new_one() {
+        async fn rtp(peer: &UdpSocket, to: SocketAddr, sequence: u16, ssrc: RtpSsrc) {
+            let packet = RtpPacket::new(
+                RtpHeader::new(0, sequence, u32::from(sequence) * 160, ssrc),
+                Bytes::from_static(&[0x55; 160]),
+            );
+            peer.send_to(&packet.serialize().unwrap(), to)
+                .await
+                .unwrap();
+        }
+        /// The next RTP packet (not RTCP) the peer receives.
+        async fn next_rtp(peer: &UdpSocket) -> RtpPacket {
+            let mut bytes = [0u8; 2048];
+            loop {
+                let (n, _) =
+                    tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut bytes))
+                        .await
+                        .expect("RTP from the session")
+                        .unwrap();
+                if !(192..=223).contains(&bytes[1]) {
+                    return RtpPacket::parse(&bytes[..n]).unwrap();
+                }
+            }
+        }
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ours: RtpSsrc = 0x0C01_11DE;
+        let mut session = RtpSession::new(RtpSessionConfig {
+            local_addr: "127.0.0.1:0".parse().unwrap(),
+            remote_addr: Some(peer.local_addr().unwrap()),
+            ssrc: Some(ours),
+            ..RtpSessionConfig::default()
+        })
+        .await
+        .unwrap();
+        session.set_rtcp_mux(true);
+        let to = session.local_addr().unwrap();
+        let mut events = session.subscribe();
+
+        session
+            .send_packet(0, Bytes::from_static(&[0; 160]), false)
+            .await
+            .unwrap();
+        assert_eq!(next_rtp(&peer).await.header.ssrc, ours);
+
+        // The peer's stream uses the same SSRC.
+        rtp(&peer, to, 10, ours).await;
+
+        // BYE for the old SSRC, in a compound packet that reports as it.
+        let mut bytes = [0u8; 2048];
+        let bye = loop {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut bytes))
+                .await
+                .expect("an RTCP BYE for the collided SSRC")
+                .unwrap();
+            if bytes[1] == 200 || bytes[1] == 201 {
+                let compound = crate::packet::rtcp::RtcpCompoundPacket::parse(&bytes[..n]).unwrap();
+                if compound
+                    .packets
+                    .iter()
+                    .any(|p| matches!(p, crate::packet::rtcp::RtcpPacket::Goodbye(_)))
+                {
+                    break bytes[..n].to_vec();
+                }
+            }
+        };
+        assert_compound_bye(&bye, ours, "SSRC collision");
+
+        let new = session.get_ssrc();
+        assert_ne!(new, ours, "the session kept a collided SSRC");
+        assert_eq!(session.send_handle().expect("send handle").ssrc(), new);
+        session
+            .send_packet(160, Bytes::from_static(&[0; 160]), false)
+            .await
+            .unwrap();
+        assert_eq!(next_rtp(&peer).await.header.ssrc, new);
+
+        // The peer goes on with the SSRC, which is now only its own: its
+        // stream is delivered. The session's own packets coming back from
+        // that address are a loop: dropped, and nothing changes again.
+        rtp(&peer, to, 11, ours).await;
+        rtp(&peer, to, 12, new).await;
+        rtp(&peer, to, 13, ours).await;
+        let mut delivered = Vec::new();
+        while delivered.len() < 2 {
+            match tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .expect("the peer's stream is delivered")
+                .unwrap()
+            {
+                RtpSessionEvent::PacketReceived(packet) => {
+                    delivered.push((packet.header.ssrc, packet.header.sequence_number));
+                }
+                _ => continue,
+            }
+        }
+        assert_eq!(
+            delivered,
+            vec![(ours, 11), (ours, 13)],
+            "the colliding packet (10) and the looped one (12) are not delivered"
+        );
+        assert_eq!(session.get_ssrc(), new);
+        assert_eq!(
+            session.ssrc_collision_stats(),
+            SsrcCollisionStats {
+                collisions: 1,
+                looped_packets: 1,
+            }
+        );
+        assert!(
+            session.streams.get(&ours).is_some() && session.streams.get(&new).is_none(),
+            "the peer keeps the old SSRC as its own stream; the loop gets no record"
+        );
+
+        // The next report is from the new SSRC and counts only what it sent.
+        let report = session.rtcp_reporter.build(None, false);
+        let sender = report.get_sr().expect("the session sent RTP");
+        assert_eq!(sender.ssrc, new);
+        assert_eq!(sender.sender_packet_count, 1);
+        session.close().await.unwrap();
     }
 
     #[tokio::test]

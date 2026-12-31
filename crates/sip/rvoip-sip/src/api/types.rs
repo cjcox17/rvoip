@@ -754,6 +754,26 @@ pub struct DialogIdentity {
     pub remote_tag: Option<String>,
 }
 
+/// The call an incoming INVITE asks to replace (`Replaces`, RFC 3891).
+///
+/// The stack has already checked the header: it names exactly one live
+/// dialog of this endpoint, `early-only` is not violated, and an early
+/// dialog is only named if this endpoint started it. It has **not** checked
+/// that the sender may take over that call, and it replaces nothing.
+/// The application decides: to honour the request, accept the new call and
+/// end `replaced_call` (hang it up, or cancel it while it is still early);
+/// to refuse, reject the new call. Accepting without ending the replaced
+/// call gives two independent calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacesRequest {
+    /// The existing call the INVITE asks to replace.
+    pub replaced_call: crate::state_table::types::SessionId,
+    /// The header carries `early-only`.
+    pub early_only: bool,
+    /// Whether the call to replace was still unanswered when asked.
+    pub replaced_is_early: bool,
+}
+
 impl fmt::Debug for DialogIdentity {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter

@@ -1109,6 +1109,9 @@ impl UnifiedDialogManager {
         {
             dialog.route_set = service_route;
         }
+        // RFC 4028: the application's choice for this call is fixed before
+        // the first INVITE and holds for every retry and refresh.
+        dialog.session_timer_override = options.session_timer;
 
         let owner = InitialInviteOwner {
             dialog_id: dialog.id.clone(),
@@ -2371,6 +2374,7 @@ impl UnifiedDialogManager {
                     precomputed_authorization: None,
                     outbound_proxy_uri,
                     supported_100rel,
+                    session_timer: None,
                     registered_flow_routes,
                     extra_headers,
                 },

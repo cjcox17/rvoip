@@ -332,7 +332,20 @@ async fn run_deferred_transfer_notify(
             ).await;
         }
     };
-    if notify_sequence.terminal_issued
+    if effect.opens_subscription {
+        // RFC 3515 2.4.6: every accepted REFER is its own subscription with
+        // its own progress, so a new one starts the sequence again.
+        *notify_sequence = crate::adapters::dialog_adapter::TransferNotifyDispatchState {
+            refer_cseq: effect.refer_cseq,
+            ..Default::default()
+        };
+    }
+    let other_refer = matches!(
+        (notify_sequence.refer_cseq, effect.refer_cseq),
+        (Some(current), Some(reported)) if current != reported
+    );
+    if other_refer
+        || notify_sequence.terminal_issued
         || notify_sequence
             .last_status_code
             .is_some_and(|status| effect.status_code <= status)
@@ -901,10 +914,22 @@ pub(crate) struct OutboundSessionStateInput {
     pub(crate) leg_media: Option<crate::LegMedia>,
     transferor_session_id: Option<SessionId>,
     transferor_lifecycle_handle: Option<SessionRegistryHandle>,
+    transferor_refer_cseq: Option<u32>,
     extra_headers: Vec<rvoip_sip_core::types::TypedHeader>,
 }
 
 impl OutboundSessionStateInput {
+    /// Bind the new transfer leg to the REFER the transferor is handling
+    /// now (RFC 3515 2.4.6), read from the transferor's exact lifetime.
+    pub(crate) fn bound_to_current_refer(mut self, store: &SessionStore) -> Self {
+        self.transferor_refer_cseq = self
+            .transferor_lifecycle_handle
+            .as_ref()
+            .and_then(|handle| store.get_session_snapshot_exact(handle).ok())
+            .and_then(|transferor| transferor.refer_cseq);
+        self
+    }
+
     pub(crate) fn new(
         credentials: Option<crate::types::Credentials>,
         auth: Option<crate::auth::SipClientAuth>,
@@ -922,6 +947,7 @@ impl OutboundSessionStateInput {
             leg_media: None,
             transferor_session_id,
             transferor_lifecycle_handle,
+            transferor_refer_cseq: None,
             extra_headers,
         }
     }
@@ -940,6 +966,7 @@ impl OutboundSessionStateInput {
             leg_media: snapshot.leg_media,
             transferor_session_id: snapshot.transfer_leg.clone(),
             transferor_lifecycle_handle,
+            transferor_refer_cseq: None,
             extra_headers: snapshot.extra_headers.clone(),
         }
     }
@@ -982,9 +1009,16 @@ pub(crate) struct TransferRequestStateInput {
     transaction_id: String,
     referred_by: Option<String>,
     replaces: Option<String>,
+    cseq: Option<u32>,
 }
 
 impl TransferRequestStateInput {
+    /// The REFER's CSeq number: the `id` of its implicit subscription.
+    pub(crate) fn with_cseq(mut self, cseq: Option<u32>) -> Self {
+        self.cseq = cseq;
+        self
+    }
+
     pub(crate) fn new(
         refer_to: String,
         transaction_id: String,
@@ -996,6 +1030,7 @@ impl TransferRequestStateInput {
             transaction_id,
             referred_by,
             replaces,
+            cseq: None,
         }
     }
 }
@@ -1112,6 +1147,7 @@ impl EventStateInput {
             session.is_transfer_call = input.transferor_session_id.is_some();
             session.transferor_session_id = input.transferor_session_id;
             session.transferor_lifecycle_handle = input.transferor_lifecycle_handle;
+            session.transferor_refer_cseq = input.transferor_refer_cseq;
             session.extra_headers = input.extra_headers;
         }
         if let Some(input) = self.registration_start {
@@ -1125,6 +1161,8 @@ impl EventStateInput {
             session.transfer_target = Some(input.refer_to);
             session.transfer_notify_dialog = session.dialog_id;
             session.refer_transaction_id = Some(input.transaction_id);
+            session.refer_cseq = input.cseq;
+            session.refer_count = session.refer_count.saturating_add(1);
             session.referred_by = input.referred_by;
             session.replaces_header = input.replaces;
         }
@@ -2793,11 +2831,17 @@ impl StateMachine {
                     transferor_session_id.to_string(),
                 )) as Box<dyn std::error::Error + Send + Sync>
             })?;
+        let transferor_refer_cseq = self
+            .store
+            .get_session_snapshot_exact(&transferor_lifecycle_handle)
+            .ok()
+            .and_then(|transferor| transferor.refer_cseq);
         let (handle, _state_machine_lane) = self.acquire_state_machine_lane(session_id).await?;
         self.store
             .update_session_exact_with(&handle, None, |session| {
                 session.transferor_session_id = Some(transferor_session_id);
                 session.transferor_lifecycle_handle = Some(transferor_lifecycle_handle);
+                session.transferor_refer_cseq = transferor_refer_cseq;
                 session.is_transfer_call = true;
             })?;
         Ok(())
@@ -7482,6 +7526,8 @@ a=recvonly\r\n";
             transferor: handle.clone(),
             status_code: 180,
             reason: "Ringing".to_string(),
+            opens_subscription: false,
+            refer_cseq: None,
             observations: vec![crate::api::events::Event::ReferProgress {
                 call_id: session_id,
                 status_code: 180,
@@ -7547,6 +7593,8 @@ a=recvonly\r\n";
                 status_code: 180,
                 reason: "Ringing".to_string(),
             }],
+            opens_subscription: false,
+            refer_cseq: None,
         };
         let authority = Arc::clone(store.authority());
         let operation_store = Arc::clone(&store);

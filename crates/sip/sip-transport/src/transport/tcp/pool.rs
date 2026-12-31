@@ -234,7 +234,12 @@ impl ConnectionPool {
         // Collect addresses of connections to remove
         let idle_addrs: Vec<SocketAddr> = connections
             .iter()
-            .filter(|(_, meta)| now.duration_since(meta.last_activity) > idle_timeout)
+            .filter(|(_, meta)| {
+                // Idle means nothing in either direction: a lookup for a
+                // send, or bytes written or read on the socket itself.
+                let last_activity = meta.last_activity.max(meta.connection.last_activity());
+                now.saturating_duration_since(last_activity) > idle_timeout
+            })
             .map(|(addr, _)| *addr)
             .collect();
 
@@ -393,5 +398,65 @@ mod tests {
 
         assert_eq!(pool.resolve_flow_id_for(&destination).await, None);
         assert!(connection.is_closed());
+    }
+
+    /// H4 (TCP): a connection the peer is still using must not be closed as
+    /// idle. Only pool lookups for a send used to count as activity, so a
+    /// connection that was only receiving (responses to a long transaction,
+    /// RFC 5626 keep-alives) was closed under the peer, and whatever was in
+    /// flight on it was lost: TCP does not retransmit.
+    #[tokio::test]
+    async fn h4_tcp_connection_with_inbound_traffic_is_not_closed_as_idle() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = listener.local_addr().unwrap();
+        let dialing = tokio::spawn(async move { TcpConnection::connect(destination).await });
+        let (mut server_stream, _) = listener.accept().await.unwrap();
+        let connection = Arc::new(dialing.await.unwrap().unwrap());
+        let flow_id = connection.flow_id();
+
+        let pool = ConnectionPool::new(PoolConfig {
+            max_connections: 2,
+            idle_timeout: Duration::from_millis(200),
+        });
+        pool.add_connection(destination, connection.clone())
+            .await
+            .unwrap();
+        let reader = connection.clone();
+        let reading = tokio::spawn(async move {
+            let mut pongs = 0u32;
+            while let Ok(Some(_)) = reader.receive_frame().await {
+                pongs += 1;
+            }
+            pongs
+        });
+
+        // The peer keeps the flow alive for twice the idle timeout; this
+        // side sends nothing.
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            server_stream.write_all(b"\r\n").await.unwrap();
+            server_stream.flush().await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        pool.cleanup_idle_connections().await;
+
+        assert!(
+            !connection.is_closed(),
+            "a connection that is still receiving was closed as idle"
+        );
+        assert_eq!(
+            pool.resolve_flow_id_for(&destination).await,
+            Some(flow_id),
+            "a connection that is still receiving left the pool"
+        );
+
+        // Once the peer goes quiet too, it is idle and is closed.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        pool.cleanup_idle_connections().await;
+        assert!(connection.is_closed());
+        assert_eq!(pool.resolve_flow_id_for(&destination).await, None);
+        assert!(reading.await.unwrap() >= 8);
     }
 }

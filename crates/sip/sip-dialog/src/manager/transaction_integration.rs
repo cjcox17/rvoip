@@ -2452,7 +2452,7 @@ impl DialogManager {
                 inject_100rel_policy(&mut request, self.config_100rel_policy());
                 // RFC 4028: advertise session timers. Only emitted when the
                 // config has `session_timer_secs = Some(_)`.
-                if let Some((secs, min_se)) = self.config_session_timer_settings() {
+                if let Some((secs, min_se)) = self.session_timer_settings_for(&dialog) {
                     let in_dialog = dialog
                         .remote_tag
                         .as_deref()
@@ -2605,8 +2605,31 @@ impl DialogManager {
             // INVITE was negotiated when it arrived.
             if let (Some(dialog_id), Some(request)) = (dialog_id.as_ref(), request.as_ref()) {
                 let in_dialog = request.to().is_some_and(|to| to.tag().is_some());
+                if !in_dialog && request.method() == Method::Invite {
+                    // The application may have set a per-call timer choice
+                    // after the INVITE was negotiated on arrival; the 2xx
+                    // answers with that choice.
+                    let chosen = self
+                        .get_dialog(dialog_id)
+                        .ok()
+                        .filter(|dialog| dialog.session_timer_override.is_some())
+                        .map(|dialog| self.session_timer_settings_for(&dialog));
+                    if let Some(local) = chosen {
+                        if let UasSessionTimerDecision::Accept {
+                            session_secs,
+                            uas_refreshes,
+                        } = negotiate_uas_session_timer(request, local)
+                        {
+                            if let Ok(mut dialog) = self.get_dialog_mut(dialog_id) {
+                                dialog.session_expires_secs = session_secs;
+                                dialog.is_session_refresher =
+                                    session_secs.is_some() && uas_refreshes;
+                            }
+                        }
+                    }
+                }
                 if in_dialog {
-                    let local = self.config_session_timer_settings();
+                    let local = self.session_timer_settings_for_dialog_id(dialog_id);
                     if let Ok(mut dialog) = self.get_dialog_mut(dialog_id) {
                         let current = dialog
                             .session_expires_secs
@@ -4976,6 +4999,7 @@ impl DialogManager {
                 precomputed_authorization: None,
                 outbound_proxy_uri: opts.outbound_proxy_uri.clone(),
                 supported_100rel: opts.supported_100rel,
+                session_timer: preview_dialog.session_timer_override,
                 registered_flow_routes: opts.registered_flow_routes.clone(),
                 extra_headers: preview_headers,
             },
@@ -5057,7 +5081,7 @@ impl DialogManager {
             }
             match timer_policy {
                 InitialInviteTimerPolicy::Configured => {
-                    if let Some((session_secs, min_se)) = self.config_session_timer_settings() {
+                    if let Some((session_secs, min_se)) = self.session_timer_settings_for(&dialog) {
                         inject_session_timer_headers(&mut request, session_secs, min_se);
                     }
                 }
@@ -7032,7 +7056,7 @@ impl DialogManager {
     }
 
     /// Handle successful responses from transactions
-    async fn handle_transaction_success_response(
+    pub(crate) async fn handle_transaction_success_response(
         &self,
         dialog_id: &DialogId,
         transaction_id: &TransactionKey,
@@ -7049,8 +7073,32 @@ impl DialogManager {
             // Update dialog with response information (remote tag, etc.)
             if let Some(to_header) = response.to() {
                 if let Some(to_tag) = to_header.tag() {
-                    info!(dialog=%dialog_id, remote_tag_len=to_tag.len(), "Updating remote tag for dialog");
-                    dialog.set_remote_tag(to_tag.to_string());
+                    let dialog_forming = transaction_id.method() == &rvoip_sip_core::Method::Invite
+                        && matches!(
+                            dialog.state,
+                            crate::dialog::DialogState::Initial | crate::dialog::DialogState::Early
+                        );
+                    if dialog_forming {
+                        // RFC 3261 §13.2.2.4: the fork that sends the 2xx is
+                        // the dialog, whichever fork rang last. Take that
+                        // fork's own route set and target (or the ones the
+                        // INVITE started with) before the 2xx is applied.
+                        info!(dialog=%dialog_id, remote_tag_len=to_tag.len(), "Updating remote tag for dialog");
+                        dialog.select_early_fork(to_tag);
+                    } else if dialog
+                        .remote_tag
+                        .as_deref()
+                        .is_some_and(|known| known != to_tag)
+                    {
+                        // A confirmed dialog never changes identity. A 2xx
+                        // with another To tag is another fork's dialog.
+                        warn!(
+                            dialog=%dialog_id,
+                            "2xx carries a To tag other than the confirmed dialog's; keeping the dialog identity"
+                        );
+                    } else {
+                        dialog.set_remote_tag(to_tag.to_string());
+                    }
                 } else {
                     warn!("200 OK response has no To tag for dialog {}", dialog_id);
                 }
@@ -7148,6 +7196,7 @@ impl DialogManager {
                 match dialog.state {
                     crate::dialog::DialogState::Initial | crate::dialog::DialogState::Early => {
                         dialog.state = crate::dialog::DialogState::Confirmed;
+                        dialog.early_forks = None;
 
                         // RFC 3261 §12.1.2: the UAC route set comes from the
                         // dialog-forming 2xx's Record-Route, reversed, URI
@@ -7188,9 +7237,15 @@ impl DialogManager {
                                 None
                             }
                         }) {
-                            dialog.session_expires_secs = Some(se.delta_seconds);
+                            let disabled = dialog.session_timer_override
+                                == Some(crate::dialog::SessionTimerOverride::Disabled);
+                            // A call the application took the timer off for
+                            // did not offer one; a 2xx that names one anyway
+                            // is not followed (the peer refreshes or not, as
+                            // it likes; this side never ends the call for it).
+                            dialog.session_expires_secs = (!disabled).then_some(se.delta_seconds);
                             dialog.is_session_refresher =
-                                matches!(se.refresher, None | Some(Refresher::Uac),);
+                                !disabled && matches!(se.refresher, None | Some(Refresher::Uac),);
                             info!(
                                 "UAC session timer negotiated: expires={}s, we_refresh={}",
                                 se.delta_seconds, dialog.is_session_refresher
@@ -7506,21 +7561,14 @@ impl DialogManager {
                 if let Some(to_tag) = to_header.tag() {
                     // RFC 3261 §12.1.2 / §13.2.2.4: a provisional with another
                     // To tag comes from another fork of the INVITE and is its
-                    // own early dialog. This stack keeps one early dialog per
-                    // INVITE, so it follows the newest fork as a whole (tag,
-                    // route set, target, RSeq space) instead of mixing that
-                    // fork's answer into the first fork's dialog.
-                    let other_fork = dialog.state != crate::dialog::DialogState::Confirmed
-                        && dialog
-                            .remote_tag
-                            .as_deref()
-                            .is_some_and(|known| known != to_tag);
-                    if other_fork {
-                        dialog.last_rseq_acked = None;
-                        dialog.route_set.clear();
-                    }
-                    if dialog.remote_tag.is_none() || other_fork {
-                        dialog.set_remote_tag(to_tag.to_string());
+                    // own early dialog. The dialog describes the fork that
+                    // answered last as a whole (tag, route set, target, RSeq
+                    // space) and keeps the same for every other fork, so
+                    // each fork's reliable provisionals are acknowledged on
+                    // that fork and none is acknowledged twice.
+                    let new_fork = dialog.state != crate::dialog::DialogState::Confirmed
+                        && dialog.select_early_fork(to_tag);
+                    if new_fork {
                         // RFC 3261 §12.1.2: the response that creates the
                         // early dialog also fixes its route set. Without it
                         // PRACK and early UPDATE skip every record-routing
@@ -8246,6 +8294,56 @@ impl DialogManager {
                     .map(|secs| (secs, dc.session_timer_min_se))
             })
         })
+    }
+
+    /// Session-timer settings for one dialog: the application's per-call
+    /// choice ([`SessionTimerOverride`](crate::dialog::SessionTimerOverride))
+    /// when there is one, otherwise the endpoint configuration.
+    ///
+    /// Returns `Some((session_expires_secs, min_se_secs))`, or `None` when
+    /// no timer is to run on this dialog.
+    pub fn session_timer_settings_for(&self, dialog: &crate::dialog::Dialog) -> Option<(u32, u32)> {
+        use crate::dialog::SessionTimerOverride;
+
+        match dialog.session_timer_override {
+            None => self.config_session_timer_settings(),
+            Some(SessionTimerOverride::Disabled) => None,
+            Some(SessionTimerOverride::Interval(secs)) => {
+                let min_se = self
+                    .config
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|c| c.dialog_config().session_timer_min_se))
+                    .unwrap_or(90)
+                    .max(90);
+                Some((secs.max(min_se), min_se))
+            }
+        }
+    }
+
+    /// [`Self::session_timer_settings_for`] by dialog id; the endpoint
+    /// configuration when the dialog is gone.
+    pub fn session_timer_settings_for_dialog_id(&self, dialog_id: &DialogId) -> Option<(u32, u32)> {
+        match self.get_dialog(dialog_id) {
+            Ok(dialog) => self.session_timer_settings_for(&dialog),
+            Err(_) => self.config_session_timer_settings(),
+        }
+    }
+
+    /// Set or clear the application's session-timer choice for one call
+    /// (RFC 4028). For an incoming call, set it before the call is answered:
+    /// the 2xx is negotiated with it. For an outgoing call use
+    /// [`InviteRequestOptions::session_timer`](crate::api::unified::InviteRequestOptions::session_timer),
+    /// which applies from the first INVITE. Later in-dialog refreshes sent
+    /// or answered by this side follow the value in force at that time.
+    pub fn set_session_timer_override(
+        &self,
+        dialog_id: &DialogId,
+        session_timer: Option<crate::dialog::SessionTimerOverride>,
+    ) -> DialogResult<()> {
+        let mut dialog = self.get_dialog_mut(dialog_id)?;
+        dialog.session_timer_override = session_timer;
+        Ok(())
     }
 
     /// [`DialogConfig::session_timer_requires_peer`](crate::api::config::DialogConfig::session_timer_requires_peer).
