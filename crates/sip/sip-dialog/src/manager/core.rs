@@ -652,6 +652,10 @@ pub enum ReplacesMatch {
 /// whose transaction is gone.
 const MERGED_INVITE_GUARD_MIN_SWEEP: usize = 1_024;
 
+/// How long after its arrival an initial INVITE counts for merged-request
+/// detection even when its transaction is already gone: 64*T1.
+const MERGED_INVITE_GUARD_MIN_LIFETIME: Duration = Duration::from_secs(32);
+
 /// (Call-ID, From tag, CSeq number) of a request, the identity RFC 3261
 /// section 8.2.2.2 compares to find a merged request.
 fn merged_invite_key(request: &Request) -> Option<(String, String, u32)> {
@@ -725,8 +729,9 @@ pub struct DialogManager {
     /// Initial INVITEs by (Call-ID, From tag, CSeq number) and the server
     /// transaction that carries each, for merged-request detection
     /// (RFC 3261 section 8.2.2.2). An entry counts for as long as that
-    /// transaction exists; stale entries are swept on insert.
-    merged_invite_guard: Arc<DashMap<(String, String, u32), TransactionKey>>,
+    /// transaction exists and for at least 64*T1 after the INVITE arrived;
+    /// stale entries are swept on insert.
+    merged_invite_guard: Arc<DashMap<(String, String, u32), (TransactionKey, Instant)>>,
     /// `merged_invite_guard` size at which the next sweep runs.
     merged_invite_guard_sweep_at: Arc<std::sync::atomic::AtomicUsize>,
 
@@ -2944,16 +2949,20 @@ impl DialogManager {
                 .merged_invite_guard
                 .get(&key)
                 .map(|entry| entry.value().clone());
-            if let Some(first) = first {
+            if let Some((first, arrived)) = first {
                 if first != *transaction_id {
-                    if self.transaction_manager.transaction_exists(&first).await {
+                    // The transaction of a refused INVITE can be released
+                    // before Timer H; the arrival time covers that case.
+                    if arrived.elapsed() < MERGED_INVITE_GUARD_MIN_LIFETIME
+                        || self.transaction_manager.transaction_exists(&first).await
+                    {
                         return Some(response_builders::create_response(
                             request,
                             StatusCode::LoopDetected,
                         ));
                     }
                     self.merged_invite_guard
-                        .remove_if(&key, |_, owner| *owner == first);
+                        .remove_if(&key, |_, owner| owner.0 == first);
                 }
             }
         }
@@ -3019,7 +3028,8 @@ impl DialogManager {
         let Some(key) = merged_invite_key(request) else {
             return;
         };
-        self.merged_invite_guard.insert(key, transaction_id.clone());
+        self.merged_invite_guard
+            .insert(key, (transaction_id.clone(), Instant::now()));
 
         let sweep_at = self
             .merged_invite_guard_sweep_at
@@ -3032,10 +3042,12 @@ impl DialogManager {
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().clone()))
             .collect();
-        for (key, owner) in entries {
-            if !self.transaction_manager.transaction_exists(&owner).await {
+        for (key, (owner, arrived)) in entries {
+            if arrived.elapsed() >= MERGED_INVITE_GUARD_MIN_LIFETIME
+                && !self.transaction_manager.transaction_exists(&owner).await
+            {
                 self.merged_invite_guard
-                    .remove_if(&key, |_, current| *current == owner);
+                    .remove_if(&key, |_, current| current.0 == owner);
             }
         }
         self.merged_invite_guard_sweep_at.store(

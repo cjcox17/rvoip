@@ -56,10 +56,14 @@ async fn start_uas(name: &str, answer: Answer) -> (SocketAddr, Arc<AtomicUsize>,
         .expect("uas");
     let stop = peer.shutdown_handle();
     let task = tokio::spawn(async move { peer.run().await });
-    (format!("127.0.0.1:{port}").parse().unwrap(), calls, move || {
-        stop.shutdown();
-        task.abort();
-    })
+    (
+        format!("127.0.0.1:{port}").parse().unwrap(),
+        calls,
+        move || {
+            stop.shutdown();
+            task.abort();
+        },
+    )
 }
 
 struct Probe {
@@ -177,7 +181,6 @@ fn to_tag(response: &Response) -> Option<String> {
 const SDP: &str = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
                    m=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
 
-
 fn invite<'a>(call_id: &'a str, branch: &'a str) -> Req<'a> {
     let mut invite = Req::new("INVITE", call_id, branch);
     invite.content_type = Some("application/sdp");
@@ -195,7 +198,9 @@ async fn ack(probe: &Probe, call_id: &str, branch: &str, tag: &str) {
 async fn merged_invite_after_the_first_was_answered_gets_482_and_makes_no_second_call() {
     let (uas, calls, stop) = start_uas("r2-482-answered", Answer::Accept).await;
     let probe = Probe::new(uas).await;
-    probe.send(&invite("r2-merged-1", "z9hG4bK-r2-merged-a")).await;
+    probe
+        .send(&invite("r2-merged-1", "z9hG4bK-r2-merged-a"))
+        .await;
     let ok = probe
         .response(Method::Invite, 200, 699)
         .await
@@ -206,7 +211,9 @@ async fn merged_invite_after_the_first_was_answered_gets_482_and_makes_no_second
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     // The copy that took the other path arrives after the call was set up.
-    probe.send(&invite("r2-merged-1", "z9hG4bK-r2-merged-b")).await;
+    probe
+        .send(&invite("r2-merged-1", "z9hG4bK-r2-merged-b"))
+        .await;
     let answer = probe
         .response(Method::Invite, 200, 699)
         .await
@@ -224,14 +231,18 @@ async fn merged_invite_after_the_first_was_answered_gets_482_and_makes_no_second
 async fn merged_invite_after_the_first_was_refused_gets_482() {
     let (uas, calls, stop) = start_uas("r2-482-refused", Answer::Busy).await;
     let probe = Probe::new(uas).await;
-    probe.send(&invite("r2-merged-2", "z9hG4bK-r2-merged-c")).await;
+    probe
+        .send(&invite("r2-merged-2", "z9hG4bK-r2-merged-c"))
+        .await;
     let busy = probe
         .response(Method::Invite, 300, 699)
         .await
         .expect("first INVITE refused");
     assert_eq!(busy.status_code(), 486);
     // No ACK yet: the server transaction is in Completed.
-    probe.send(&invite("r2-merged-2", "z9hG4bK-r2-merged-d")).await;
+    probe
+        .send(&invite("r2-merged-2", "z9hG4bK-r2-merged-d"))
+        .await;
     let mut answer = probe
         .response(Method::Invite, 300, 699)
         .await
@@ -252,12 +263,16 @@ async fn merged_invite_after_the_first_was_refused_gets_482() {
 async fn merged_invite_while_ringing_still_gets_482() {
     let (uas, calls, stop) = start_uas("r2-482-ringing", Answer::Ring).await;
     let probe = Probe::new(uas).await;
-    probe.send(&invite("r2-merged-3", "z9hG4bK-r2-merged-e")).await;
+    probe
+        .send(&invite("r2-merged-3", "z9hG4bK-r2-merged-e"))
+        .await;
     probe
         .response(Method::Invite, 180, 199)
         .await
         .expect("first INVITE rings");
-    probe.send(&invite("r2-merged-3", "z9hG4bK-r2-merged-f")).await;
+    probe
+        .send(&invite("r2-merged-3", "z9hG4bK-r2-merged-f"))
+        .await;
     let answer = probe
         .response(Method::Invite, 300, 699)
         .await
@@ -273,7 +288,9 @@ async fn merged_invite_while_ringing_still_gets_482() {
 async fn new_attempt_with_a_higher_cseq_is_not_a_merged_request() {
     let (uas, calls, stop) = start_uas("r2-482-retry", Answer::Busy).await;
     let probe = Probe::new(uas).await;
-    probe.send(&invite("r2-merged-4", "z9hG4bK-r2-merged-g")).await;
+    probe
+        .send(&invite("r2-merged-4", "z9hG4bK-r2-merged-g"))
+        .await;
     let busy = probe
         .response(Method::Invite, 300, 699)
         .await
@@ -306,12 +323,16 @@ async fn new_attempt_with_a_higher_cseq_is_not_a_merged_request() {
 async fn retransmitted_invite_is_not_answered_482() {
     let (uas, calls, stop) = start_uas("r2-482-retransmit", Answer::Ring).await;
     let probe = Probe::new(uas).await;
-    probe.send(&invite("r2-merged-5", "z9hG4bK-r2-merged-i")).await;
+    probe
+        .send(&invite("r2-merged-5", "z9hG4bK-r2-merged-i"))
+        .await;
     probe
         .response(Method::Invite, 180, 199)
         .await
         .expect("first INVITE rings");
-    probe.send(&invite("r2-merged-5", "z9hG4bK-r2-merged-i")).await;
+    probe
+        .send(&invite("r2-merged-5", "z9hG4bK-r2-merged-i"))
+        .await;
     assert!(
         probe.response(Method::Invite, 300, 699).await.is_none(),
         "a retransmission must not get a final refusal"
