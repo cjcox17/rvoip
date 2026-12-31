@@ -271,6 +271,22 @@ the same link). Nothing inside `dimpl` was changed.
 - Not covered: BYE and CANCEL with an unknown Require are still processed
   (refusing a hangup helps nobody).
 
+### M3: busy-lamp SUBSCRIBE: not fixed in rvoip (left to builder C, as the plan says)
+
+- The edge answers it: `deploy/kamailio/kamailio.cfg.tmpl` route
+  `MWI_SUBSCRIBE` in the sibling sudosip worktree already sends
+  `489 Bad Event` with `Allow-Events: message-summary` for `Event: dialog`
+  (builder C's change), so such a SUBSCRIBE never reaches a node.
+- Checked in rvoip anyway: a probe test (SUBSCRIBE `Event: dialog` sent
+  straight to a `CallbackPeer`) got `200`, not 489, because rvoip-sip ships a
+  dialog event package (`api/dialog_package.rs`) and its subscription manager
+  accepts the subscription. That is a library feature the application
+  chooses to serve, so it was not turned off here; the probe was removed
+  again and is not in the tree.
+- If a node must refuse it too (defence in depth), that is a node decision
+  for builder D: do not install the dialog package handler, or reject the
+  subscription in the application callback.
+
 ## For builder D
 
 ### S2: redirect event and switch
