@@ -2687,6 +2687,25 @@ impl DialogManager {
                     return Ok(());
                 }
 
+                // RFC 3261 §12.2.2: a request with a To tag that matches no
+                // dialog is not a new call. Answer 481 before any dialog,
+                // session event or media exists, so a forged in-dialog
+                // INVITE can never enter the initial-INVITE path (which the
+                // application authenticates as a fresh call).
+                if request.to().and_then(|to| to.tag()).is_some() {
+                    warn!(
+                        "INVITE from {} carries a To tag that matches no dialog — rejecting with 481",
+                        source
+                    );
+                    let response = crate::transaction::utils::response_builders::create_response(
+                        &request,
+                        rvoip_sip_core::StatusCode::CallOrTransactionDoesNotExist,
+                    );
+                    self.send_unowned_final_response_classified(transaction_id, response)
+                        .await?;
+                    return Ok(());
+                }
+
                 tracing::debug!(
                     "🎯 FOUND UNASSOCIATED INVITE: Processing new incoming INVITE from {}",
                     source
@@ -9087,6 +9106,172 @@ mod outbound_flow_handler_tests {
             .get_dialog(&dialog_id)
             .expect("dialog still indexed");
         assert_eq!(stored.state, DialogState::Terminated);
+    }
+
+    fn s1_invite(call_id: &str, to_tag: Option<&str>, branch: &str) -> Request {
+        s1_invite_cseq(call_id, to_tag, branch, 1)
+    }
+
+    fn s1_invite_cseq(call_id: &str, to_tag: Option<&str>, branch: &str, cseq: u32) -> Request {
+        SimpleRequestBuilder::new(Method::Invite, "sip:service@127.0.0.1:5060")
+            .unwrap()
+            .from("Caller", "sip:caller@example.invalid", Some("caller-tag"))
+            .to("Service", "sip:service@127.0.0.1:5060", to_tag)
+            .call_id(call_id)
+            .cseq(cseq)
+            .via("127.0.0.1:5076", "UDP", Some(branch))
+            .contact("sip:caller@127.0.0.1:5076", None)
+            .max_forwards(70)
+            .build()
+    }
+
+    async fn s1_sent_statuses(transport: &CancelRecordingTransport) -> Vec<u16> {
+        transport
+            .sent
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(message, _)| match message {
+                rvoip_sip_core::Message::Response(response) => Some(response.status_code()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// S1: an INVITE carrying a To tag that matches no dialog must be
+    /// answered 481 on the transaction-event ingress path, before a dialog
+    /// or an IncomingCall event exists.
+    #[tokio::test]
+    async fn s1_unknown_to_tag_invite_is_answered_481_and_creates_nothing() {
+        let (manager, transport) = make_recording_manager().await;
+        let (sc_tx, mut sc_rx) = mpsc::channel::<SessionCoordinationEvent>(16);
+        *manager.session_coordinator.write().await = Some(sc_tx);
+        let source = dest_addr(5076);
+        let request = s1_invite("s1-forged-tag", Some("forged-tag"), "z9hG4bK-s1-forged");
+        let transaction = manager
+            .transaction_manager()
+            .create_server_transaction(request.clone(), source)
+            .await
+            .expect("INVITE server transaction");
+        let transaction_id = transaction.id().clone();
+
+        manager
+            .handle_unassociated_transaction_event(
+                &transaction_id,
+                TransactionEvent::InviteRequest {
+                    transaction_id: transaction_id.clone(),
+                    request,
+                    source,
+                },
+            )
+            .await
+            .expect("forged in-dialog INVITE handled");
+
+        assert_eq!(
+            manager.dialog_count(),
+            0,
+            "an unknown-To-tag INVITE must not create a dialog"
+        );
+        assert!(
+            sc_rx.try_recv().is_err(),
+            "an unknown-To-tag INVITE must not reach the application"
+        );
+        let statuses = s1_sent_statuses(&transport).await;
+        assert!(
+            statuses.contains(&481),
+            "expected 481 for an unknown-To-tag INVITE, sent {statuses:?}"
+        );
+    }
+
+    /// S1 regression: an INVITE with no To tag is still a new call.
+    #[tokio::test]
+    async fn s1_initial_invite_without_to_tag_still_creates_a_call() {
+        let (manager, transport) = make_recording_manager().await;
+        let (sc_tx, mut sc_rx) = mpsc::channel::<SessionCoordinationEvent>(16);
+        *manager.session_coordinator.write().await = Some(sc_tx);
+        let source = dest_addr(5076);
+        let request = s1_invite("s1-initial", None, "z9hG4bK-s1-initial");
+        let transaction = manager
+            .transaction_manager()
+            .create_server_transaction(request.clone(), source)
+            .await
+            .expect("INVITE server transaction");
+        let transaction_id = transaction.id().clone();
+
+        manager
+            .handle_unassociated_transaction_event(
+                &transaction_id,
+                TransactionEvent::InviteRequest {
+                    transaction_id: transaction_id.clone(),
+                    request,
+                    source,
+                },
+            )
+            .await
+            .expect("initial INVITE handled");
+
+        assert_eq!(manager.dialog_count(), 1);
+        assert!(matches!(
+            sc_rx.try_recv(),
+            Ok(SessionCoordinationEvent::IncomingCall { .. })
+        ));
+        assert!(!s1_sent_statuses(&transport).await.contains(&481));
+    }
+
+    /// S1 regression: a re-INVITE (hold, resume, transfer target refresh)
+    /// whose tags match a confirmed dialog is still routed to that dialog.
+    #[tokio::test]
+    async fn s1_reinvite_on_known_dialog_is_not_rejected() {
+        let (manager, transport) = make_recording_manager().await;
+        let (sc_tx, mut sc_rx) = mpsc::channel::<SessionCoordinationEvent>(16);
+        *manager.session_coordinator.write().await = Some(sc_tx);
+        let source = dest_addr(5076);
+        let mut dialog = Dialog::new(
+            "s1-known-dialog".to_string(),
+            "sip:service@127.0.0.1:5060".parse().unwrap(),
+            "sip:caller@example.invalid".parse().unwrap(),
+            Some("service-tag".to_string()),
+            Some("caller-tag".to_string()),
+            false,
+        );
+        dialog.state = DialogState::Confirmed;
+        dialog.remote_cseq = 1;
+        let dialog_id = dialog.id.clone();
+        manager.store_dialog(dialog).await.expect("store dialog");
+
+        let request = s1_invite_cseq(
+            "s1-known-dialog",
+            Some("service-tag"),
+            "z9hG4bK-s1-re",
+            2,
+        );
+        let transaction = manager
+            .transaction_manager()
+            .create_server_transaction(request.clone(), source)
+            .await
+            .expect("re-INVITE server transaction");
+        let transaction_id = transaction.id().clone();
+
+        manager
+            .handle_unassociated_transaction_event(
+                &transaction_id,
+                TransactionEvent::InviteRequest {
+                    transaction_id: transaction_id.clone(),
+                    request,
+                    source,
+                },
+            )
+            .await
+            .expect("re-INVITE handled");
+
+        assert_eq!(manager.dialog_count(), 1);
+        assert!(!s1_sent_statuses(&transport).await.contains(&481));
+        match sc_rx.try_recv() {
+            Ok(SessionCoordinationEvent::ReInvite {
+                dialog_id: seen, ..
+            }) => assert_eq!(seen, dialog_id),
+            other => panic!("expected ReInvite for the known dialog, got {other:?}"),
+        }
     }
 
     fn install_flow(
