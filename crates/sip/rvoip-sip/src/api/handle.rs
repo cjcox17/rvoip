@@ -1519,6 +1519,14 @@ impl SessionHandle {
         }
     }
 
+    /// The audio directions of this call's last committed offer/answer
+    /// ([`UnifiedCoordinator::media_directions`]).
+    pub fn media_directions(
+        &self,
+    ) -> Option<(crate::types::MediaDirection, crate::types::MediaDirection)> {
+        self.coordinator.media_directions(&self.call_id)
+    }
+
     /// Get the current event-bus-backed lifecycle snapshot for this call.
     ///
     /// This is a typed inspection view used by the wait helpers. It combines

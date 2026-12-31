@@ -129,17 +129,22 @@ pub fn parse_dtls_offer(sdp: &SdpSession) -> Result<Option<DtlsOffer>> {
     };
 
     let parse_scope = |attributes: &[ParsedAttribute], scope: &str| {
-        let mut fingerprint = None;
+        let mut fingerprints = Vec::new();
         let mut setup = None;
         for attr in attributes {
             match attr {
                 ParsedAttribute::Fingerprint(hash, value) => {
-                    if fingerprint.is_some() {
+                    // RFC 8122 §5: several fingerprints may be given, at
+                    // most one per hash function.
+                    if fingerprints
+                        .iter()
+                        .any(|(seen, _): &(String, String)| seen.eq_ignore_ascii_case(hash))
+                    {
                         return Err(SessionError::SDPNegotiationFailed(format!(
-                            "DTLS-SRTP {scope} scope contains multiple a=fingerprint attributes"
+                            "DTLS-SRTP {scope} scope contains multiple a=fingerprint attributes for one hash function"
                         )));
                     }
-                    fingerprint = Some((hash.clone(), value.clone()));
+                    fingerprints.push((hash.clone(), value.clone()));
                 }
                 ParsedAttribute::Setup(value) => {
                     if setup.is_some() {
@@ -152,6 +157,14 @@ pub fn parse_dtls_offer(sdp: &SdpSession) -> Result<Option<DtlsOffer>> {
                 _ => {}
             }
         }
+        // The supported hash function (SHA-256) is used wherever it stands
+        // in the list; without one the first is reported as unsupported
+        // below.
+        let fingerprint = fingerprints
+            .iter()
+            .find(|(hash, _)| hash.eq_ignore_ascii_case("sha-256"))
+            .or(fingerprints.first())
+            .cloned();
         Ok((fingerprint, setup))
     };
     let (media_fingerprint, media_setup) = parse_scope(&audio.generic_attributes, "media")?;
@@ -252,6 +265,30 @@ mod tests {
             .expect("SAVPF is a valid DTLS-SRTP transport profile")
             .expect("DTLS attributes detected");
         assert_eq!(parsed.setup_role, SetupRole::Passive);
+    }
+
+    /// LOW (media setup): RFC 8122 §5 allows one fingerprint per hash
+    /// function; the SHA-256 one is used wherever it appears in the list.
+    #[test]
+    fn low_several_fingerprints_accept_the_supported_hash() {
+        let sha256 = "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89";
+        let sha1 = "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01";
+        for sha1_first in [true, false] {
+            let text = dtls_audio_offer("sha-256", sha256, "actpass").to_string();
+            let own = format!("a=fingerprint:sha-256 {sha256}\r\n");
+            let other = format!("a=fingerprint:sha-1 {sha1}\r\n");
+            assert!(text.contains(&own), "{text}");
+            let both = if sha1_first {
+                text.replace(&own, &format!("{other}{own}"))
+            } else {
+                text.replace(&own, &format!("{own}{other}"))
+            };
+            let offer = SdpSession::from_str(&both).expect("offer parses");
+            let parsed = parse_dtls_offer(&offer)
+                .expect("an offer with a SHA-1 and a SHA-256 fingerprint is valid")
+                .expect("DTLS attributes detected");
+            assert_eq!(parsed.fingerprint, sha256);
+        }
     }
 
     #[test]

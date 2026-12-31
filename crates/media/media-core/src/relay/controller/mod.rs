@@ -53,6 +53,24 @@ mod source_timeline;
 const RTP_REORDER_HOLD: Duration = Duration::from_millis(45);
 const RTP_REORDER_MAX_PACKETS: usize = 64;
 const RTP_MAX_CONCEALMENT_PACKETS: u16 = 8;
+/// How long a leg may send no RTP before a keepalive goes out (RFC 6263
+/// recommends 15 s).
+pub const DEFAULT_RTP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Payload type of the keepalive packet: a dynamic one this stack never
+/// offers.
+pub const RTP_KEEPALIVE_PAYLOAD_TYPE: u8 = 125;
+/// In-order packets behind the expected sequence number that show the
+/// sender restarted its numbering (RFC 3550 appendix A.1 uses two; the
+/// third is the first one delivered).
+const RTP_RESTART_PACKETS: u8 = 3;
+/// Decoded frames queued for playout that count as a backlog, how long the
+/// backlog may stand before it is dropped, and what is kept. A burst that
+/// drains by itself (its source went quiet) never stands that long; a
+/// backlog behind a source that keeps sending would otherwise delay the
+/// audio for the rest of the call.
+const PLAYOUT_BACKLOG_FRAMES: usize = 8;
+const PLAYOUT_BACKLOG_PATIENCE: Duration = Duration::from_millis(1_500);
+const PLAYOUT_BACKLOG_KEEP_FRAMES: usize = 2;
 
 /// One sequence number held in the reorder window.
 #[derive(Debug)]
@@ -104,6 +122,9 @@ struct RtpPlayoutBuffer {
     /// the next audio timestamp delta may span a pause and is not a frame
     /// size.
     non_audio_since_last_audio: bool,
+    /// A run of in-order packets behind `expected_sequence`: the sequence
+    /// number that would continue it, and its length so far.
+    restart_run: Option<(u16, u8)>,
 }
 
 impl RtpPlayoutBuffer {
@@ -117,6 +138,7 @@ impl RtpPlayoutBuffer {
             last_timestamp: None,
             timestamp_step: None,
             non_audio_since_last_audio: false,
+            restart_run: None,
         }
     }
 
@@ -155,14 +177,32 @@ impl RtpPlayoutBuffer {
             self.last_timestamp = None;
             self.timestamp_step = None;
             self.non_audio_since_last_audio = false;
+            self.restart_run = None;
         }
         self.active_ssrc = Some(ssrc);
         let sequence = packet.header.sequence_number;
         if self.expected_sequence.is_some_and(|expected| {
             sequence != expected && sequence.wrapping_sub(expected) >= 32_768
         }) {
-            return Vec::new();
+            // Behind the window: late, unless it continues a run of such
+            // packets, which is a sender that restarted its numbering.
+            let run = match self.restart_run {
+                Some((next, run)) if next == sequence => run + 1,
+                _ => 1,
+            };
+            if run < RTP_RESTART_PACKETS {
+                self.restart_run = Some((sequence.wrapping_add(1), run));
+                return Vec::new();
+            }
+            self.pending.clear();
+            self.expected_sequence = None;
+            self.startup_started_at = None;
+            self.gap_started_at = None;
+            self.last_timestamp = None;
+            self.timestamp_step = None;
+            self.non_audio_since_last_audio = false;
         }
+        self.restart_run = None;
         self.pending
             .entry(sequence)
             .or_insert(PendingRtpPacket::Audio(packet));
@@ -334,6 +374,12 @@ struct DecodedPlayoutQueue {
     /// Frames dropped on overflow. The first drop is logged; the rest are
     /// counted so a burst does not flood the log.
     dropped_frames: u64,
+    /// Since when the queue has held a backlog without a break.
+    backlog_since: Option<Instant>,
+    /// Frames dropped to catch up with a live source.
+    caught_up_frames: u64,
+    /// The next frame follows dropped ones: it starts a new talkspurt.
+    mark_next: bool,
 }
 
 impl DecodedPlayoutQueue {
@@ -343,6 +389,9 @@ impl DecodedPlayoutQueue {
             pending: VecDeque::new(),
             next_delivery_at: None,
             dropped_frames: 0,
+            backlog_since: None,
+            caught_up_frames: 0,
+            mark_next: false,
         }
     }
 
@@ -373,7 +422,26 @@ impl DecodedPlayoutQueue {
         if now < deadline {
             return None;
         }
-        let frame = self.pending.pop_front()?;
+        if self.pending.len() >= PLAYOUT_BACKLOG_FRAMES {
+            let since = *self.backlog_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= PLAYOUT_BACKLOG_PATIENCE {
+                let excess = self.pending.len() - PLAYOUT_BACKLOG_KEEP_FRAMES;
+                self.pending.drain(..excess);
+                self.caught_up_frames += excess as u64;
+                self.backlog_since = None;
+                self.mark_next = true;
+                tracing::debug!(
+                    dropped_frames = excess,
+                    "playout backlog behind a live source dropped to catch up"
+                );
+            }
+        } else {
+            self.backlog_since = None;
+        }
+        let mut frame = self.pending.pop_front()?;
+        if std::mem::take(&mut self.mark_next) {
+            frame.marker = true;
+        }
         self.next_delivery_at = Some({
             let duration = frame.audio.duration.max(Duration::from_millis(1));
             // Preserve the packet cadence through ordinary scheduler jitter,
@@ -819,6 +887,64 @@ mod rtp_playout_tests {
                 n as u32 * 160
             );
         }
+    }
+
+    /// M6: a network stall delivers its backlog in one burst. If the source
+    /// then keeps sending in real time, pacing every queued frame would keep
+    /// the whole backlog as delay for the rest of the call.
+    #[test]
+    fn m6_a_backlog_behind_a_live_source_is_dropped_to_catch_up() {
+        let start = Instant::now();
+        let mut playout = DecodedPlayoutQueue::new();
+        let frame = |n: u32| AudioFrame::new(vec![0; 160], 8_000, 1, n * 160);
+        for n in 0..40 {
+            assert!(playout.push(frame(n), false, 8_000, start));
+        }
+        let mut delivered = 0u32;
+        for tick in 0..200u32 {
+            let now = start + Duration::from_millis(20 * u64::from(tick));
+            playout.push(frame(40 + tick), false, 8_000, now);
+            if playout.pop_due(now).is_some() {
+                delivered += 1;
+            }
+        }
+        assert!(delivered > 150, "audio stopped: {delivered} frames in 4 s");
+        assert!(
+            playout.pending.len() <= 8,
+            "{} frames ({} ms) of standing delay after 4 s",
+            playout.pending.len(),
+            playout.pending.len() * 20
+        );
+    }
+
+    /// M7: a sender that restarts its sequence numbers on the same SSRC
+    /// (RFC 3550 appendix A.1) is followed after a few in-order packets, not
+    /// discarded as late until the numbers catch up.
+    #[test]
+    fn m7_a_sequence_restart_is_followed() {
+        let start = Instant::now();
+        let mut buffer = RtpPlayoutBuffer::new();
+        let mut released = Vec::new();
+        for (index, sequence) in (30_000u16..30_005).enumerate() {
+            let now = start + Duration::from_millis(20 * index as u64);
+            released.extend(buffer.push(audio(sequence, u32::from(sequence) * 160), now));
+        }
+        assert_eq!(released.len(), 5);
+
+        let mut after_restart = Vec::new();
+        for (index, sequence) in (100u16..110).enumerate() {
+            let now = start + Duration::from_millis(100 + 20 * index as u64);
+            after_restart.extend(buffer.push(audio(sequence, u32::from(sequence) * 160), now));
+        }
+        assert!(
+            after_restart.len() >= 7,
+            "{} of 10 packets delivered after the sender restarted at 100",
+            after_restart.len()
+        );
+        // One stray late packet is still just late.
+        assert!(buffer
+            .push(audio(50, 8_000), start + Duration::from_millis(400))
+            .is_empty());
     }
 
     #[test]
@@ -1492,6 +1618,9 @@ pub struct MediaSessionController {
     /// re-offer's new association run one after the other, so neither can
     /// steal the other's datagrams or record its result last.
     dtls_handshake_locks: Arc<DashMap<DialogId, Arc<tokio::sync::Mutex<()>>>>,
+    /// RFC 6263 keepalive interval in milliseconds; 0 turns it off
+    /// ([`Self::set_rtp_keepalive_interval`]).
+    rtp_keepalive_interval_ms: Arc<std::sync::atomic::AtomicU64>,
 
     /// Sprint 3.6 C1 follow-up — RFC 3389 comfort-noise gate state per
     /// dialog. Lazily populated on first audio frame for sessions
@@ -1645,6 +1774,9 @@ impl MediaSessionController {
             bridges: Arc::default(),
             dtls_status: Arc::new(DashMap::new()),
             dtls_handshake_locks: Arc::new(DashMap::new()),
+            rtp_keepalive_interval_ms: Arc::new(std::sync::atomic::AtomicU64::new(
+                DEFAULT_RTP_KEEPALIVE_INTERVAL.as_millis() as u64,
+            )),
             cn_gate_state: Arc::new(DashMap::with_capacity(capacity_hint)),
             comfort_noise_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             media_directions: Arc::new(DashMap::with_capacity(capacity_hint)),
@@ -1856,6 +1988,9 @@ impl MediaSessionController {
         // Not from the bottom of the range on every start: a restarted
         // process must not hand its first calls its predecessor's ports.
         config.randomize_start_cursor = true;
+        // And not the previous call's port plus one either: an attacker who
+        // learns one call's port must not know the next (S3).
+        config.randomize_each_allocation = true;
         config.prefer_port_reuse = false;
         config.allocation_retries = configured_port_range_len(base_port, max_port) as u32;
 
@@ -1946,6 +2081,7 @@ impl MediaSessionController {
         port_config.allocation_strategy = AllocationStrategy::Incremental;
         // See `with_port_range`: no fixed starting port across restarts.
         port_config.randomize_start_cursor = true;
+        port_config.randomize_each_allocation = true;
         port_config.prefer_port_reuse = false;
         port_config.allocation_retries = configured_port_range_len(base_port, max_port) as u32;
         let port_allocator = Some(Arc::new(PortAllocator::with_config(port_config)));
@@ -1979,6 +2115,9 @@ impl MediaSessionController {
             bridges: Arc::default(),
             dtls_status: Arc::new(DashMap::new()),
             dtls_handshake_locks: Arc::new(DashMap::new()),
+            rtp_keepalive_interval_ms: Arc::new(std::sync::atomic::AtomicU64::new(
+                DEFAULT_RTP_KEEPALIVE_INTERVAL.as_millis() as u64,
+            )),
             cn_gate_state: Arc::new(DashMap::new()),
             comfort_noise_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             media_directions: Arc::new(DashMap::new()),
@@ -2213,6 +2352,7 @@ impl MediaSessionController {
             "media_core.media_session_info",
             std::mem::size_of::<MediaSessionInfo>(),
         );
+        self.spawn_rtp_keepalive(Arc::downgrade(&rtp_wrapper.session));
         self.sessions.insert(dialog_id.clone(), session_info);
         self.rtp_sessions.insert(dialog_id.clone(), rtp_wrapper);
         self.codec_runtimes.insert(dialog_id.clone(), codec_runtime);
@@ -3070,6 +3210,69 @@ impl MediaSessionController {
         Ok(())
     }
 
+    /// Set how long a leg may send no RTP before a keepalive packet goes out
+    /// (RFC 6263); `None` turns keepalives off. Applies from each session's
+    /// next check. Default [`DEFAULT_RTP_KEEPALIVE_INTERVAL`].
+    pub fn set_rtp_keepalive_interval(&self, interval: Option<Duration>) {
+        self.rtp_keepalive_interval_ms.store(
+            interval.map_or(0, |interval| interval.as_millis().max(1) as u64),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// M8: keep the media path's NAT bindings and the peer's latch alive
+    /// while this side has nothing to send (it only listens, or the call is
+    /// held). RFC 6263 §4.6: an RTP packet with no payload on a payload type
+    /// that is not negotiated, which receivers discard. It is part of the
+    /// leg's one outgoing stream (its sequence numbers continue). Legs under
+    /// ICE are left alone: their connectivity checks keep the path open.
+    fn spawn_rtp_keepalive(&self, session: std::sync::Weak<tokio::sync::Mutex<RtpSession>>) {
+        let interval_ms = self.rtp_keepalive_interval_ms.clone();
+        tokio::spawn(async move {
+            let mut sent_at_last_check: Option<u64> = None;
+            loop {
+                let interval = interval_ms.load(std::sync::atomic::Ordering::Relaxed);
+                let wait = if interval == 0 {
+                    DEFAULT_RTP_KEEPALIVE_INTERVAL
+                } else {
+                    Duration::from_millis(interval)
+                };
+                tokio::time::sleep(wait).await;
+                let Some(session) = session.upgrade() else {
+                    return;
+                };
+                if interval == 0 {
+                    sent_at_last_check = None;
+                    continue;
+                }
+                let session = session.lock().await;
+                let sent = session.get_stats().packets_sent;
+                if sent_at_last_check != Some(sent) {
+                    sent_at_last_check = Some(sent);
+                    continue;
+                }
+                let transport = session.transport();
+                let under_ice = transport
+                    .as_any()
+                    .downcast_ref::<rtp_core::transport::UdpRtpTransport>()
+                    .is_some_and(|udp| udp.ice_selected_rtp_addr().is_some());
+                if !under_ice {
+                    // No destination yet, or no SRTP keys yet: nothing to
+                    // keep alive.
+                    let _ = session
+                        .send_packet_with_pt(
+                            session.current_timestamp(),
+                            bytes::Bytes::new(),
+                            false,
+                            RTP_KEEPALIVE_PAYLOAD_TYPE,
+                        )
+                        .await;
+                }
+                sent_at_last_check = Some(session.get_stats().packets_sent);
+            }
+        });
+    }
+
     /// Spawn a task to handle RTP events and decode audio
     fn spawn_rtp_event_handler(
         &self,
@@ -3181,17 +3384,19 @@ impl MediaSessionController {
                                     // window must step over them, or it waits for
                                     // their sequence numbers and then conceals each
                                     // as lost audio at the next audio timestamp.
-                                    if non_audio
-                                        && skip_non_audio_sequence(
-                                            &mut rtp_playout,
-                                            packet.header.ssrc,
-                                            packet.header.sequence_number,
-                                            receive_codec.as_ref(),
-                                            &dialog_id,
-                                            &mut decoded_playout,
-                                            &mut source_timeline,
-                                        )
-                                        .await
+                                    // The same holds for any other packet that is
+                                    // not this leg's audio, such as an RFC 6263
+                                    // keepalive on an unnegotiated payload type.
+                                    if skip_non_audio_sequence(
+                                        &mut rtp_playout,
+                                        packet.header.ssrc,
+                                        packet.header.sequence_number,
+                                        receive_codec.as_ref(),
+                                        &dialog_id,
+                                        &mut decoded_playout,
+                                        &mut source_timeline,
+                                    )
+                                    .await
                                     {
                                         break 'events;
                                     }
@@ -3422,14 +3627,16 @@ impl MediaSessionController {
                                     dtmf_callbacks.get(&dialog_id).map(|r| r.value().clone());
                                 if let Some(sender) = sender {
                                     match sender.try_send(notification) {
-                                        Ok(_) => info!(
-                                            "☎️  Delivered DTMF '{}' (duration={}ms) for dialog {}",
-                                            digit, duration_ms, dialog_id
+                                        // The digit itself is never logged: digits
+                                        // are PINs and card numbers.
+                                        Ok(_) => debug!(
+                                            "Delivered a DTMF digit (duration={}ms) for dialog {}",
+                                            duration_ms, dialog_id
                                         ),
                                         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                                             warn!(
-                                                "DTMF callback buffer full for dialog {}; dropping '{}'",
-                                                dialog_id, digit
+                                                "DTMF callback buffer full for dialog {}; dropping a digit",
+                                                dialog_id
                                             );
                                         }
                                         Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {

@@ -2677,12 +2677,43 @@ impl DialogManager {
                 // (Call-ID, From-tag, To-tag) before falling through to
                 // initial INVITE handling. Same pattern as the REFER arm
                 // below.
+                if request.to().and_then(|to| to.tag()).is_none() {
+                    if let Some(response) = self.refuse_initial_invite(&request).await {
+                        warn!(
+                            "initial INVITE from {} refused with {}",
+                            source,
+                            response.status_code()
+                        );
+                        self.send_unowned_final_response_classified(transaction_id, response)
+                            .await?;
+                        return Ok(());
+                    }
+                }
                 if let Some(dialog_id) = self.find_dialog_for_request(&request).await {
                     debug!(
                         "INVITE request belongs to existing dialog {} — treating as re-INVITE",
                         dialog_id
                     );
                     self.handle_reinvite(transaction_id.clone(), request, dialog_id)
+                        .await?;
+                    return Ok(());
+                }
+
+                // RFC 3261 §12.2.2: a request with a To tag that matches no
+                // dialog is not a new call. Answer 481 before any dialog,
+                // session event or media exists, so a forged in-dialog
+                // INVITE can never enter the initial-INVITE path (which the
+                // application authenticates as a fresh call).
+                if request.to().and_then(|to| to.tag()).is_some() {
+                    warn!(
+                        "INVITE from {} carries a To tag that matches no dialog — rejecting with 481",
+                        source
+                    );
+                    let response = crate::transaction::utils::response_builders::create_response(
+                        &request,
+                        rvoip_sip_core::StatusCode::CallOrTransactionDoesNotExist,
+                    );
+                    self.send_unowned_final_response_classified(transaction_id, response)
                         .await?;
                     return Ok(());
                 }
@@ -2726,6 +2757,10 @@ impl DialogManager {
                     return self
                         .handle_cancel_request_event(transaction_id, invite_tx_id.as_ref(), request)
                         .await;
+                }
+
+                if self.answer_unprocessable_request(&request, source).await? {
+                    return Ok(());
                 }
 
                 // For REFER requests, check if they belong to an existing dialog
@@ -2780,6 +2815,61 @@ impl DialogManager {
         }
     }
 
+    /// The refusal, if any, for an INVITE that carries no To tag, decided
+    /// before a dialog, session event or media exists:
+    /// - 416 for a Request-URI scheme other than sip, sips or tel
+    ///   (RFC 3261 section 8.2.2.1);
+    /// - 415 with `Accept` for a body that is neither a session description
+    ///   nor multipart (section 8.2.3);
+    /// - 481 for a `Replaces` header that names no dialog here (RFC 3891
+    ///   section 3);
+    /// - 482 for a merged request: the same Call-ID, From tag and CSeq as an
+    ///   INVITE that is still being set up, arriving as another transaction
+    ///   (RFC 3261 section 8.2.2.2).
+    async fn refuse_initial_invite(&self, request: &Request) -> Option<Response> {
+        use crate::transaction::utils::response_builders;
+        use rvoip_sip_core::StatusCode;
+
+        if !response_builders::request_uri_scheme_is_supported(request) {
+            return Some(response_builders::create_response(
+                request,
+                StatusCode::UnsupportedUriScheme,
+            ));
+        }
+        if !response_builders::request_body_type_is_supported(request) {
+            return Some(response_builders::create_unsupported_media_type_response(
+                request,
+            ));
+        }
+        if let Some((call_id, to_tag, from_tag)) = response_builders::replaces_target(request) {
+            let (key1, key2) = crate::manager::utils::DialogUtils::create_bidirectional_keys(
+                &call_id, &to_tag, &from_tag,
+            );
+            let known =
+                self.dialog_lookup.contains_key(&key1) || self.dialog_lookup.contains_key(&key2);
+            if !known {
+                return Some(response_builders::create_response(
+                    request,
+                    StatusCode::CallOrTransactionDoesNotExist,
+                ));
+            }
+        }
+        if let Some(dialog_id) = self.find_dialog_for_request(request).await {
+            let same_cseq = self
+                .dialogs
+                .get(&dialog_id)
+                .zip(request.cseq())
+                .is_some_and(|(dialog, cseq)| dialog.remote_cseq == cseq.seq);
+            if same_cseq {
+                return Some(response_builders::create_response(
+                    request,
+                    StatusCode::LoopDetected,
+                ));
+            }
+        }
+        None
+    }
+
     /// Materialize the one authoritative UAS response sequence for an inbound
     /// CANCEL transaction. Both transaction-event ingress and the direct
     /// protocol facade delegate here; neither caller writes SIP responses.
@@ -2830,10 +2920,17 @@ impl DialogManager {
             .map_err(|_error| DialogError::TransactionError {
                 message: "Failed to fetch pending INVITE for 487".to_string(),
             })?;
-        let terminated = crate::transaction::utils::response_builders::create_response(
+        let mut terminated = crate::transaction::utils::response_builders::create_response(
             &original_invite,
             rvoip_sip_core::StatusCode::RequestTerminated,
         );
+        // RFC 3261 section 8.2.6.2: every response to one request carries
+        // the same To tag. The 180 used the dialog's tag, so the 487 must.
+        if original_invite.to().and_then(|to| to.tag()).is_none() {
+            if let Ok(dialog_id) = self.find_dialog_for_transaction(invite_tx_id) {
+                self.stamp_initial_invite_response_tag(&dialog_id, &mut terminated)?;
+            }
+        }
         self.transaction_manager
             .send_response(invite_tx_id, terminated)
             .await
@@ -3124,6 +3221,91 @@ impl DialogManager {
     /// # Arguments
     /// * `request` - The SIP request to handle
     /// * `source` - Source address of the request
+    /// Give a final answer to a non-INVITE request this stack can never
+    /// process, instead of leaving its server transaction to time out:
+    ///
+    /// - a `Require` naming an extension this stack does not implement: 420
+    ///   with `Unsupported` (RFC 3261 section 8.2.2.3);
+    /// - a method with no handler: 405 with `Allow` (RFC 3261 section 8.2.1);
+    /// - an in-dialog request whose CSeq is lower than the dialog's remote
+    ///   sequence number: 500 with `Retry-After` (section 12.2.2);
+    /// - an in-dialog REFER with no usable `Refer-To`: 400 (RFC 3515 2.4.2).
+    ///
+    /// Returns `true` when the request was answered here.
+    pub(crate) async fn answer_unprocessable_request(
+        &self,
+        request: &Request,
+        source: SocketAddr,
+    ) -> DialogResult<bool> {
+        use crate::transaction::utils::response_builders;
+        use rvoip_sip_core::types::TypedHeader;
+        use rvoip_sip_core::StatusCode;
+
+        let method = request.method();
+        let unsupported = response_builders::unsupported_required_extensions(request);
+        let response = if !unsupported.is_empty() {
+            Some(response_builders::create_bad_extension_response(
+                request,
+                unsupported,
+            ))
+        } else if !response_builders::ALLOWED_METHODS.contains(&method)
+            && !matches!(method, Method::Register | Method::Subscribe)
+        {
+            let mut response =
+                response_builders::create_response(request, StatusCode::MethodNotAllowed);
+            response
+                .headers
+                .push(TypedHeader::Allow(response_builders::allow_header()));
+            Some(response)
+        } else if matches!(
+            method,
+            Method::Update | Method::Info | Method::Refer | Method::Message | Method::Options
+        ) {
+            match self.find_dialog_for_request(request).await {
+                Some(dialog_id) => {
+                    let remote_cseq = self.get_dialog(&dialog_id)?.remote_cseq;
+                    let cseq = request.cseq().map(|cseq| cseq.seq).unwrap_or(0);
+                    // UPDATE advances the remote sequence number, so a
+                    // repeat of the current number is out of order too.
+                    let out_of_order = remote_cseq != 0
+                        && (cseq < remote_cseq
+                            || (method == Method::Update && cseq == remote_cseq));
+                    if out_of_order {
+                        Some(response_builders::create_out_of_order_response(request))
+                    } else if method == Method::Refer
+                        && request
+                            .typed_header::<rvoip_sip_core::types::refer_to::ReferTo>()
+                            .is_none()
+                    {
+                        Some(response_builders::create_response(
+                            request,
+                            StatusCode::BadRequest,
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let Some(response) = response else {
+            return Ok(false);
+        };
+        let server_transaction = self
+            .transaction_manager
+            .create_server_transaction(request.clone(), source)
+            .await
+            .map_err(|_error| DialogError::TransactionError {
+                message: "Failed to create server transaction for a rejected request".to_string(),
+            })?;
+        let transaction_id = server_transaction.id().clone();
+        self.send_unowned_final_response_classified(&transaction_id, response)
+            .await?;
+        Ok(true)
+    }
+
     async fn handle_request(&self, request: Request, source: SocketAddr) -> DialogResult<()> {
         debug!(
             "Handling {} request from {}",
@@ -5386,6 +5568,183 @@ mod outbound_flow_handler_tests {
                 "{method} keeps the AOR in To"
             );
         }
+    }
+
+    /// H5: the PRACK for a reliable provisional follows the Record-Route of
+    /// that provisional (the early dialog's route set, RFC 3261 12.1.2).
+    #[tokio::test]
+    async fn h5_prack_follows_the_record_route_of_the_reliable_provisional() {
+        use rvoip_sip_core::prelude::RecordRoute;
+        use rvoip_sip_core::types::{RSeq, Require, TypedHeader};
+
+        let (manager, transport) = make_recording_manager().await;
+        let mut dialog = Dialog::new(
+            "h5-prack-route".to_string(),
+            "sip:alice@127.0.0.1:5060".parse().unwrap(),
+            "sip:bob@peer-aor.invalid".parse().unwrap(),
+            Some("alice-tag".to_string()),
+            None,
+            true,
+        );
+        dialog.invite_cseq = Some(1);
+        let dialog_id = dialog.id.clone();
+        manager.store_dialog(dialog).await.expect("store dialog");
+
+        let invite = rvoip_sip_core::builder::SimpleRequestBuilder::new(
+            Method::Invite,
+            "sip:bob@peer-aor.invalid",
+        )
+        .unwrap()
+        .from("Alice", "sip:alice@127.0.0.1:5060", Some("alice-tag"))
+        .to("Bob", "sip:bob@peer-aor.invalid", None)
+        .call_id("h5-prack-route")
+        .cseq(1)
+        .via("127.0.0.1:5060", "UDP", Some("z9hG4bK-h5-prack-route"))
+        .build();
+        let transaction_id =
+            TransactionKey::new("z9hG4bK-h5-prack-route".to_string(), Method::Invite, false);
+        let mut ringing = rvoip_sip_core::builder::SimpleResponseBuilder::response_from_request(
+            &invite,
+            rvoip_sip_core::StatusCode::SessionProgress,
+            None,
+        )
+        .to("Bob", "sip:bob@peer-aor.invalid", Some("bob-tag"))
+        .contact("sip:bob@127.0.0.1:5093", None)
+        .build();
+        ringing.headers.push(TypedHeader::RecordRoute(
+            RecordRoute::from_str("<sip:127.0.0.1:5080;lr>").unwrap(),
+        ));
+        ringing
+            .headers
+            .push(TypedHeader::Require(Require::with_tag("100rel")));
+        ringing.headers.push(TypedHeader::RSeq(RSeq::new(1)));
+
+        manager
+            .handle_transaction_provisional_response(&dialog_id, &transaction_id, ringing)
+            .await
+            .expect("reliable provisional is handled");
+
+        let sent = transport.sent.lock().await;
+        let (prack, destination) = sent
+            .iter()
+            .find_map(|(message, destination)| match message {
+                rvoip_sip_core::Message::Request(request) if request.method() == Method::Prack => {
+                    Some((request, destination))
+                }
+                _ => None,
+            })
+            .expect("PRACK was sent");
+        let routes: Vec<String> = prack
+            .headers
+            .iter()
+            .filter_map(|header| match header {
+                TypedHeader::Route(route) => Some(route),
+                _ => None,
+            })
+            .flat_map(|route| route.iter().map(|entry| entry.0.uri.to_string()))
+            .collect();
+        assert_eq!(
+            routes,
+            vec!["sip:127.0.0.1:5080;lr".to_string()],
+            "PRACK must carry the route recorded in the reliable provisional"
+        );
+        assert_eq!(
+            destination.port(),
+            5080,
+            "PRACK next hop is the recorded proxy"
+        );
+        assert_eq!(prack.uri().to_string(), "sip:bob@127.0.0.1:5093");
+    }
+
+    /// LOW (forked early dialogs): a provisional from a second fork (another
+    /// To tag) must not be handled with the first fork's dialog identity.
+    /// The early dialog follows the newest fork: its PRACK carries that
+    /// fork's tag, route and target.
+    #[tokio::test]
+    async fn low_provisional_from_a_second_fork_is_acknowledged_on_that_fork() {
+        use rvoip_sip_core::prelude::RecordRoute;
+        use rvoip_sip_core::types::{RSeq, Require, TypedHeader};
+
+        let (manager, transport) = make_recording_manager().await;
+        let mut dialog = Dialog::new(
+            "low-fork".to_string(),
+            "sip:alice@127.0.0.1:5060".parse().unwrap(),
+            "sip:bob@peer-aor.invalid".parse().unwrap(),
+            Some("alice-tag".to_string()),
+            None,
+            true,
+        );
+        dialog.invite_cseq = Some(1);
+        let dialog_id = dialog.id.clone();
+        manager.store_dialog(dialog).await.expect("store dialog");
+
+        let invite = rvoip_sip_core::builder::SimpleRequestBuilder::new(
+            Method::Invite,
+            "sip:bob@peer-aor.invalid",
+        )
+        .unwrap()
+        .from("Alice", "sip:alice@127.0.0.1:5060", Some("alice-tag"))
+        .to("Bob", "sip:bob@peer-aor.invalid", None)
+        .call_id("low-fork")
+        .cseq(1)
+        .via("127.0.0.1:5060", "UDP", Some("z9hG4bK-low-fork"))
+        .build();
+        let transaction_id =
+            TransactionKey::new("z9hG4bK-low-fork".to_string(), Method::Invite, false);
+        let progress = |tag: &str, proxy_port: u16, contact_port: u16| {
+            let mut response =
+                rvoip_sip_core::builder::SimpleResponseBuilder::response_from_request(
+                    &invite,
+                    rvoip_sip_core::StatusCode::SessionProgress,
+                    None,
+                )
+                .to("Bob", "sip:bob@peer-aor.invalid", Some(tag))
+                .contact(&format!("sip:bob@127.0.0.1:{contact_port}"), None)
+                .build();
+            response.headers.push(TypedHeader::RecordRoute(
+                RecordRoute::from_str(&format!("<sip:127.0.0.1:{proxy_port};lr>")).unwrap(),
+            ));
+            response
+                .headers
+                .push(TypedHeader::Require(Require::with_tag("100rel")));
+            response.headers.push(TypedHeader::RSeq(RSeq::new(1)));
+            response
+        };
+
+        for (tag, proxy_port, contact_port) in [("fork-a", 5080, 5093), ("fork-b", 5081, 5094)] {
+            manager
+                .handle_transaction_provisional_response(
+                    &dialog_id,
+                    &transaction_id,
+                    progress(tag, proxy_port, contact_port),
+                )
+                .await
+                .expect("reliable provisional is handled");
+        }
+
+        let sent = transport.sent.lock().await;
+        let pracks: Vec<_> = sent
+            .iter()
+            .filter_map(|(message, destination)| match message {
+                rvoip_sip_core::Message::Request(request) if request.method() == Method::Prack => {
+                    Some((request, destination))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pracks.len(),
+            2,
+            "each fork's reliable provisional is acknowledged"
+        );
+        let (second, destination) = pracks[1];
+        assert_eq!(
+            second.to().and_then(|to| to.tag()),
+            Some("fork-b"),
+            "the PRACK for the second fork carries that fork's tag"
+        );
+        assert_eq!(destination.port(), 5081, "and follows that fork's route");
+        assert_eq!(second.uri().to_string(), "sip:bob@127.0.0.1:5094");
     }
 
     #[tokio::test]
@@ -9087,6 +9446,167 @@ mod outbound_flow_handler_tests {
             .get_dialog(&dialog_id)
             .expect("dialog still indexed");
         assert_eq!(stored.state, DialogState::Terminated);
+    }
+
+    fn s1_invite(call_id: &str, to_tag: Option<&str>, branch: &str) -> Request {
+        s1_invite_cseq(call_id, to_tag, branch, 1)
+    }
+
+    fn s1_invite_cseq(call_id: &str, to_tag: Option<&str>, branch: &str, cseq: u32) -> Request {
+        SimpleRequestBuilder::new(Method::Invite, "sip:service@127.0.0.1:5060")
+            .unwrap()
+            .from("Caller", "sip:caller@example.invalid", Some("caller-tag"))
+            .to("Service", "sip:service@127.0.0.1:5060", to_tag)
+            .call_id(call_id)
+            .cseq(cseq)
+            .via("127.0.0.1:5076", "UDP", Some(branch))
+            .contact("sip:caller@127.0.0.1:5076", None)
+            .max_forwards(70)
+            .build()
+    }
+
+    async fn s1_sent_statuses(transport: &CancelRecordingTransport) -> Vec<u16> {
+        transport
+            .sent
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(message, _)| match message {
+                rvoip_sip_core::Message::Response(response) => Some(response.status_code()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// S1: an INVITE carrying a To tag that matches no dialog must be
+    /// answered 481 on the transaction-event ingress path, before a dialog
+    /// or an IncomingCall event exists.
+    #[tokio::test]
+    async fn s1_unknown_to_tag_invite_is_answered_481_and_creates_nothing() {
+        let (manager, transport) = make_recording_manager().await;
+        let (sc_tx, mut sc_rx) = mpsc::channel::<SessionCoordinationEvent>(16);
+        *manager.session_coordinator.write().await = Some(sc_tx);
+        let source = dest_addr(5076);
+        let request = s1_invite("s1-forged-tag", Some("forged-tag"), "z9hG4bK-s1-forged");
+        let transaction = manager
+            .transaction_manager()
+            .create_server_transaction(request.clone(), source)
+            .await
+            .expect("INVITE server transaction");
+        let transaction_id = transaction.id().clone();
+
+        manager
+            .handle_unassociated_transaction_event(
+                &transaction_id,
+                TransactionEvent::InviteRequest {
+                    transaction_id: transaction_id.clone(),
+                    request,
+                    source,
+                },
+            )
+            .await
+            .expect("forged in-dialog INVITE handled");
+
+        assert_eq!(
+            manager.dialog_count(),
+            0,
+            "an unknown-To-tag INVITE must not create a dialog"
+        );
+        assert!(
+            sc_rx.try_recv().is_err(),
+            "an unknown-To-tag INVITE must not reach the application"
+        );
+        let statuses = s1_sent_statuses(&transport).await;
+        assert!(
+            statuses.contains(&481),
+            "expected 481 for an unknown-To-tag INVITE, sent {statuses:?}"
+        );
+    }
+
+    /// S1 regression: an INVITE with no To tag is still a new call.
+    #[tokio::test]
+    async fn s1_initial_invite_without_to_tag_still_creates_a_call() {
+        let (manager, transport) = make_recording_manager().await;
+        let (sc_tx, mut sc_rx) = mpsc::channel::<SessionCoordinationEvent>(16);
+        *manager.session_coordinator.write().await = Some(sc_tx);
+        let source = dest_addr(5076);
+        let request = s1_invite("s1-initial", None, "z9hG4bK-s1-initial");
+        let transaction = manager
+            .transaction_manager()
+            .create_server_transaction(request.clone(), source)
+            .await
+            .expect("INVITE server transaction");
+        let transaction_id = transaction.id().clone();
+
+        manager
+            .handle_unassociated_transaction_event(
+                &transaction_id,
+                TransactionEvent::InviteRequest {
+                    transaction_id: transaction_id.clone(),
+                    request,
+                    source,
+                },
+            )
+            .await
+            .expect("initial INVITE handled");
+
+        assert_eq!(manager.dialog_count(), 1);
+        assert!(matches!(
+            sc_rx.try_recv(),
+            Ok(SessionCoordinationEvent::IncomingCall { .. })
+        ));
+        assert!(!s1_sent_statuses(&transport).await.contains(&481));
+    }
+
+    /// S1 regression: a re-INVITE (hold, resume, transfer target refresh)
+    /// whose tags match a confirmed dialog is still routed to that dialog.
+    #[tokio::test]
+    async fn s1_reinvite_on_known_dialog_is_not_rejected() {
+        let (manager, transport) = make_recording_manager().await;
+        let (sc_tx, mut sc_rx) = mpsc::channel::<SessionCoordinationEvent>(16);
+        *manager.session_coordinator.write().await = Some(sc_tx);
+        let source = dest_addr(5076);
+        let mut dialog = Dialog::new(
+            "s1-known-dialog".to_string(),
+            "sip:service@127.0.0.1:5060".parse().unwrap(),
+            "sip:caller@example.invalid".parse().unwrap(),
+            Some("service-tag".to_string()),
+            Some("caller-tag".to_string()),
+            false,
+        );
+        dialog.state = DialogState::Confirmed;
+        dialog.remote_cseq = 1;
+        let dialog_id = dialog.id.clone();
+        manager.store_dialog(dialog).await.expect("store dialog");
+
+        let request = s1_invite_cseq("s1-known-dialog", Some("service-tag"), "z9hG4bK-s1-re", 2);
+        let transaction = manager
+            .transaction_manager()
+            .create_server_transaction(request.clone(), source)
+            .await
+            .expect("re-INVITE server transaction");
+        let transaction_id = transaction.id().clone();
+
+        manager
+            .handle_unassociated_transaction_event(
+                &transaction_id,
+                TransactionEvent::InviteRequest {
+                    transaction_id: transaction_id.clone(),
+                    request,
+                    source,
+                },
+            )
+            .await
+            .expect("re-INVITE handled");
+
+        assert_eq!(manager.dialog_count(), 1);
+        assert!(!s1_sent_statuses(&transport).await.contains(&481));
+        match sc_rx.try_recv() {
+            Ok(SessionCoordinationEvent::ReInvite {
+                dialog_id: seen, ..
+            }) => assert_eq!(seen, dialog_id),
+            other => panic!("expected ReInvite for the known dialog, got {other:?}"),
+        }
     }
 
     fn install_flow(

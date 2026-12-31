@@ -419,6 +419,99 @@ impl MediaSessionController {
         self.start_audio_transmission(dialog_id).await
     }
 
+    /// Name the IP addresses the signalling edge observed this dialog's
+    /// peer at (its NAT's public address). A plain-RTP stream then latches
+    /// only to the signalled address or one of these
+    /// ([`UdpRtpTransport::set_trusted_source_ips`](rvoip_rtp_core::transport::UdpRtpTransport::set_trusted_source_ips)).
+    pub async fn set_trusted_source_ips(
+        &self,
+        dialog_id: &DialogId,
+        ips: Vec<std::net::IpAddr>,
+    ) -> Result<()> {
+        let transport = self
+            .ice_transport(dialog_id)
+            .await
+            .ok_or_else(|| Error::session_not_found(dialog_id.as_str()))?;
+        let udp = transport
+            .as_any()
+            .downcast_ref::<rvoip_rtp_core::transport::UdpRtpTransport>()
+            .ok_or_else(|| {
+                Error::config("trusted source addresses need a UDP RTP transport".to_string())
+            })?;
+        udp.set_trusted_source_ips(ips);
+        Ok(())
+    }
+
+    /// Open a dialog's initial plain-RTP latch to any source
+    /// ([`UdpRtpTransport::set_initial_latch_any_source`](rvoip_rtp_core::transport::UdpRtpTransport::set_initial_latch_any_source)).
+    pub async fn set_initial_latch_any_source(
+        &self,
+        dialog_id: &DialogId,
+        any_source: bool,
+    ) -> Result<()> {
+        let transport = self
+            .ice_transport(dialog_id)
+            .await
+            .ok_or_else(|| Error::session_not_found(dialog_id.as_str()))?;
+        let udp = transport
+            .as_any()
+            .downcast_ref::<rvoip_rtp_core::transport::UdpRtpTransport>()
+            .ok_or_else(|| Error::config("the latch rule needs a UDP RTP transport".to_string()))?;
+        udp.set_initial_latch_any_source(any_source);
+        Ok(())
+    }
+
+    /// Say whether ICE governs a dialog's media: DTLS is then taken only
+    /// from the ICE-nominated address
+    /// ([`UdpRtpTransport::set_dtls_ice_only`](rvoip_rtp_core::transport::UdpRtpTransport::set_dtls_ice_only)).
+    #[cfg(feature = "dtls-srtp")]
+    pub async fn set_dtls_ice_only(&self, dialog_id: &DialogId, ice_only: bool) -> Result<()> {
+        let transport = self
+            .ice_transport(dialog_id)
+            .await
+            .ok_or_else(|| Error::session_not_found(dialog_id.as_str()))?;
+        let udp = transport
+            .as_any()
+            .downcast_ref::<rvoip_rtp_core::transport::UdpRtpTransport>()
+            .ok_or_else(|| Error::config("DTLS needs a UDP RTP transport".to_string()))?;
+        udp.set_dtls_ice_only(ice_only);
+        Ok(())
+    }
+
+    /// Set the payload type a dialog's SDP mapped to RFC 4733
+    /// telephone-event: events are recognised and sent on it.
+    pub async fn set_telephone_event_payload_type(
+        &self,
+        dialog_id: &DialogId,
+        payload_type: u8,
+    ) -> Result<()> {
+        let transport = self
+            .ice_transport(dialog_id)
+            .await
+            .ok_or_else(|| Error::session_not_found(dialog_id.as_str()))?;
+        let udp = transport
+            .as_any()
+            .downcast_ref::<rvoip_rtp_core::transport::UdpRtpTransport>()
+            .ok_or_else(|| {
+                Error::config("telephone-event needs a UDP RTP transport".to_string())
+            })?;
+        udp.set_telephone_event_payload_type(payload_type);
+        Ok(())
+    }
+
+    /// H9: how long a dialog's peer has sent no RTP (see
+    /// [`UdpRtpTransport::rtp_silent_for`](rvoip_rtp_core::transport::UdpRtpTransport::rtp_silent_for)).
+    /// `None` when the dialog has no media session. A held peer may send
+    /// nothing, so the caller applies its no-media rule only to legs that
+    /// are not on hold.
+    pub async fn rtp_silent_for(&self, dialog_id: &DialogId) -> Option<std::time::Duration> {
+        let transport = self.ice_transport(dialog_id).await?;
+        transport
+            .as_any()
+            .downcast_ref::<rvoip_rtp_core::transport::UdpRtpTransport>()
+            .map(rvoip_rtp_core::transport::UdpRtpTransport::rtp_silent_for)
+    }
+
     /// Terminate media flow (called when call ends)
     pub async fn terminate_media_flow(&self, dialog_id: &DialogId) -> Result<()> {
         info!("🛑 Terminating media flow for dialog: {}", dialog_id);

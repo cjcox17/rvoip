@@ -166,6 +166,134 @@ pub fn inspect_sip_frame_with_policy(
     }
 }
 
+/// Find the boundary of a stream message whose header block is malformed
+/// outside its `Content-Length`.
+///
+/// [`inspect_sip_frame_with_policy`] refuses a header block with a bad line
+/// (`InvalidHeaderSyntax`, `InvalidHeaderName`). On a stream that refusal
+/// alone would force the connection closed, although the end of the message
+/// is still unambiguous whenever exactly one well-formed `Content-Length`
+/// is present. This second, deliberately narrow pass returns that boundary
+/// so the transport can consume the one bad message, answer `400`, and keep
+/// the connection.
+///
+/// Returns `None` (the caller must treat the input as unframeable) unless
+/// `error` is one of the two syntax classes above and the header block has
+/// exactly one well-formed `Content-Length`/`l` header within the normal
+/// size limits. A malformed line that could be an attempt at a length header
+/// also yields `None`, so two parsers can never disagree about the boundary.
+pub fn recover_stream_frame_after_syntax_error(
+    input: &[u8],
+    error: SipFramingError,
+) -> Option<SipFrameStatus> {
+    if !matches!(
+        error,
+        SipFramingError::InvalidHeaderSyntax | SipFramingError::InvalidHeaderName
+    ) {
+        return None;
+    }
+    let header_end = find_double_crlf(input)?;
+    let header_bytes = header_end.checked_add(4)?;
+    if header_bytes > MAX_SIP_HEADER_BYTES {
+        return None;
+    }
+
+    let mut content_length: Option<usize> = None;
+    let mut open_length: Option<ContentLengthParser> = None;
+    let mut header_count = 0usize;
+    for (line_index, line) in input[..header_end].split(|byte| *byte == b'\n').enumerate() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.len() > MAX_SIP_LINE_BYTES || line.contains(&b'\r') {
+            return None;
+        }
+        if line_index == 0 {
+            if line.is_empty() {
+                return None;
+            }
+            continue;
+        }
+        if is_continuation(line) {
+            if let Some(parser) = open_length.as_mut() {
+                parser.feed(line).ok()?;
+            }
+            continue;
+        }
+        if let Some(parser) = open_length.take() {
+            if content_length.is_some() {
+                return None;
+            }
+            content_length = Some(parser.finish().ok()?);
+        }
+        header_count += 1;
+        if header_count > MAX_SIP_HEADER_COUNT {
+            return None;
+        }
+        let colon = line.iter().position(|byte| *byte == b':');
+        let name = colon.map(|colon| {
+            let name_end = line[..colon]
+                .iter()
+                .rposition(|byte| !matches!(byte, b' ' | b'\t'))
+                .map_or(0, |index| index + 1);
+            &line[..name_end]
+        });
+        match (colon, name) {
+            (Some(colon), Some(name)) if is_header_name(name) => {
+                if is_content_length_name(name) {
+                    if content_length.is_some() {
+                        return None;
+                    }
+                    let mut parser = ContentLengthParser::default();
+                    parser.feed(&line[colon + 1..]).ok()?;
+                    open_length = Some(parser);
+                }
+            }
+            _ => {
+                // A malformed line. Refuse recovery if it could be read as
+                // a length header by a more forgiving parser.
+                let name_part = colon.map_or(line, |colon| &line[..colon]);
+                let squashed: Vec<u8> = name_part
+                    .iter()
+                    .filter(|byte| byte.is_ascii_alphanumeric())
+                    .map(u8::to_ascii_lowercase)
+                    .collect();
+                if squashed == b"l"
+                    || squashed
+                        .windows(b"contentlength".len())
+                        .any(|window| window == b"contentlength")
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    if let Some(parser) = open_length.take() {
+        if content_length.is_some() {
+            return None;
+        }
+        content_length = Some(parser.finish().ok()?);
+    }
+
+    let body_bytes = content_length?;
+    if body_bytes > MAX_SIP_BODY_BYTES {
+        return None;
+    }
+    let total_bytes = header_bytes.checked_add(body_bytes)?;
+    if total_bytes > MAX_SIP_MESSAGE_BYTES {
+        return None;
+    }
+    if input.len() < total_bytes {
+        Some(SipFrameStatus::Incomplete {
+            required_total: Some(total_bytes),
+        })
+    } else {
+        Some(SipFrameStatus::Complete(SipFrame {
+            header_bytes,
+            body_bytes,
+            total_bytes,
+        }))
+    }
+}
+
 fn find_double_crlf(input: &[u8]) -> Option<usize> {
     input.windows(4).position(|window| window == b"\r\n\r\n")
 }
@@ -362,6 +490,63 @@ mod tests {
         message.extend_from_slice(b"\r\n\r\n");
         message.extend_from_slice(body);
         message
+    }
+
+    #[test]
+    fn recovers_the_boundary_of_a_message_with_a_bad_header_line() {
+        let mut message = b"OPTIONS sip:service.example SIP/2.0\r\nno colon here\r\nContent-Length: 4\r\n\r\nbody".to_vec();
+        let error = inspect_sip_frame_with_policy(&message, SipFramingPolicy::Stream).unwrap_err();
+        assert_eq!(error, SipFramingError::InvalidHeaderSyntax);
+        assert_eq!(
+            recover_stream_frame_after_syntax_error(&message, error),
+            Some(SipFrameStatus::Complete(SipFrame {
+                header_bytes: message.len() - 4,
+                body_bytes: 4,
+                total_bytes: message.len(),
+            }))
+        );
+        message.truncate(message.len() - 1);
+        assert!(matches!(
+            recover_stream_frame_after_syntax_error(&message, error),
+            Some(SipFrameStatus::Incomplete {
+                required_total: Some(_)
+            })
+        ));
+    }
+
+    #[test]
+    fn never_recovers_a_boundary_that_could_be_ambiguous() {
+        for headers in [
+            // no length at all
+            b"no colon here".as_slice(),
+            // a second, malformed attempt at a length header
+            b"Content-Length: 4\r\nContent Length: 9".as_slice(),
+            b"Content-Length: 4\r\nl\x00: 9".as_slice(),
+            b"Content-Length: 4\r\nContent-Length\x00: 9".as_slice(),
+            // duplicate well-formed lengths
+            b"bad line\r\nContent-Length: 4\r\nl: 4".as_slice(),
+        ] {
+            let message = request(headers, b"body");
+            let error = match inspect_sip_frame_with_policy(&message, SipFramingPolicy::Stream) {
+                Err(error) => error,
+                Ok(status) => panic!("fixture must be rejected, got {status:?}"),
+            };
+            assert_eq!(
+                recover_stream_frame_after_syntax_error(
+                    &message,
+                    SipFramingError::InvalidHeaderSyntax
+                ),
+                None,
+                "class {}",
+                error.class()
+            );
+        }
+        // Length errors are never recovered, whatever the header block says.
+        let message = request(b"Content-Length: 4", b"body");
+        assert_eq!(
+            recover_stream_frame_after_syntax_error(&message, SipFramingError::LineTooLong),
+            None
+        );
     }
 
     #[test]

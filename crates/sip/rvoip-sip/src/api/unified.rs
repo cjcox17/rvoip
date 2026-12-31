@@ -1766,6 +1766,29 @@ where
     }
 }
 
+/// States in which a local hangup is carried out with BYE: the dialog is
+/// confirmed. A held call and a call with a hold/resume re-INVITE in flight
+/// are as established as an active one.
+fn hangup_sends_bye_from(state: CallState) -> bool {
+    matches!(
+        state,
+        CallState::Active | CallState::OnHold | CallState::HoldPending | CallState::Resuming
+    )
+}
+
+/// States in which teardown is already under way or finished. A repeated
+/// hangup there joins the running operation instead of being refused.
+fn hangup_teardown_in_progress(state: CallState) -> bool {
+    state.is_final()
+        || matches!(
+            state,
+            CallState::Terminating
+                | CallState::Cancelling
+                | CallState::CancelPending
+                | CallState::AnsweringHangupPending
+        )
+}
+
 /// Committed session-lifecycle result for one exact outbound BYE wire
 /// completion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2019,6 +2042,18 @@ pub struct Config {
     /// final response path.
     pub fast_auto_accept_incoming_calls: bool,
 
+    /// Whether the UAC follows a 3xx answer to an initial INVITE on its own
+    /// (RFC 3261 §8.1.3.4).
+    ///
+    /// Default: `false`. A 3xx is then surfaced as
+    /// [`crate::api::events::Event::CallRedirected`] (status and Contact
+    /// targets) followed by a terminal `CallFailed` with the 3xx status, and
+    /// no request is sent to any target: the application applies its own
+    /// routing and permission rules and places a new call if the target is
+    /// allowed. Set to `true` only for a plain user agent that may call
+    /// whatever its server points it at.
+    pub follow_redirects: bool,
+
     /// Whether an inbound in-dialog INFO is delivered, with its response
     /// capability, on the ordinary [`UnifiedCoordinator::events`] stream
     /// (and never to a control owner claimed with
@@ -2045,6 +2080,15 @@ pub struct Config {
     /// Optional timeout for locally cancelled outbound calls only. None
     /// inherits setup_teardown_timeout_secs. Some(0) disables this deadline.
     pub cancellation_timeout_secs: Option<u64>,
+
+    /// Seconds a UAS waits for the ACK to its 2xx before it gives the call
+    /// up and sends BYE (RFC 3261 section 13.3.1.4: 64*T1).
+    ///
+    /// Default: `32`. The wait is never longer than
+    /// [`Config::setup_teardown_timeout_secs`]; `0` here falls back to that
+    /// value, and `setup_teardown_timeout_secs == 0` still disables the
+    /// watchdog altogether.
+    pub ack_timeout_secs: u64,
 
     /// Maximum seconds an inbound answered call may remain active without
     /// receiving any RTP packets after answer before rvoip-sip sends local BYE
@@ -2094,6 +2138,22 @@ pub struct Config {
     /// values. A timer-capable caller that proposes a shorter interval gets
     /// `422 Session Interval Too Small` with this value.
     pub session_timer_min_se: u32,
+
+    /// Run a session timer on an inbound call only when the caller's INVITE
+    /// lists `timer` in `Supported`/`Require` or carries `Session-Expires`;
+    /// a caller without either gets no timer. Default `false`: the endpoint
+    /// runs the timer alone against such a caller, as RFC 4028 §9 allows.
+    /// (An outbound call only ever has a timer when the 2xx carries
+    /// `Session-Expires`.)
+    pub session_timer_requires_peer: bool,
+
+    /// Event packages (RFC 6665) this endpoint does not answer although the
+    /// stack registers them by default (`presence`, `dialog`,
+    /// `message-summary`, `refer`): a SUBSCRIBE for one is refused with
+    /// `489 Bad Event`, and it is left out of `Allow-Events`. For an
+    /// application that would accept such a subscription and never send its
+    /// notifications. Default: empty.
+    pub disabled_event_packages: Vec<String>,
 
     /// Test-only escape hatch: accept `session_timer_secs` and
     /// `session_timer_min_se` below the RFC 4028 §5 floor of 90 seconds so
@@ -2654,6 +2714,12 @@ pub struct Config {
     /// Opt in to explicit per-call selection. Unclassified legs require DTLS.
     #[cfg(feature = "dtls-srtp")]
     pub inbound_leg_media: Option<crate::InboundLegMedia>,
+    /// Per-leg peer policy for inbound calls, decided from the initial
+    /// INVITE before the application hears of the call
+    /// ([`InboundLegPeerPolicy`](crate::adapters::media_adapter::InboundLegPeerPolicy)).
+    /// `None` (the default): inbound legs get a policy only when the
+    /// application sets one itself.
+    pub inbound_leg_peer_policy: Option<crate::adapters::media_adapter::InboundLegPeerPolicy>,
 
     /// Inbound jitter buffer: playout smoothing and packet-loss concealment
     /// for received audio.
@@ -3302,14 +3368,21 @@ impl std::fmt::Debug for Config {
                 "fast_auto_accept_incoming_calls",
                 &self.fast_auto_accept_incoming_calls,
             )
+            .field("follow_redirects", &self.follow_redirects)
             .field("public_info_responses", &self.public_info_responses)
             .field("cancellation_timeout_secs", &self.cancellation_timeout_secs)
             .field(
                 "setup_teardown_timeout_secs",
                 &self.setup_teardown_timeout_secs,
             )
+            .field("ack_timeout_secs", &self.ack_timeout_secs)
             .field("session_timer_secs", &self.session_timer_secs)
             .field("session_timer_min_se", &self.session_timer_min_se)
+            .field(
+                "session_timer_requires_peer",
+                &self.session_timer_requires_peer,
+            )
+            .field("disabled_event_packages", &self.disabled_event_packages)
             .field("credentials_configured", &self.credentials.is_some())
             .field("auth_configured", &self.auth.is_some())
             .field("pai_configured", &self.pai_uri.is_some())
@@ -3459,6 +3532,8 @@ impl Config {
     /// Default watchdog timeout for setup/teardown states that are waiting on
     /// dialog-core terminal events.
     pub const DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS: u64 = 120;
+    /// Default wait for the ACK to a UAS 2xx: 64*T1 with T1 = 500 ms.
+    pub const DEFAULT_ACK_TIMEOUT_SECS: u64 = 32;
 
     /// Default interval between [`Config::options_keepalive_targets`] pings.
     pub const DEFAULT_OPTIONS_KEEPALIVE_INTERVAL_SECS: u64 = 60;
@@ -3516,14 +3591,18 @@ impl Config {
             auto_180_ringing: true,
             auto_100_trying: true,
             fast_auto_accept_incoming_calls: false,
+            follow_redirects: false,
             public_info_responses: false,
             setup_teardown_timeout_secs: Self::DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS,
             cancellation_timeout_secs: None,
+            ack_timeout_secs: Self::DEFAULT_ACK_TIMEOUT_SECS,
             active_call_no_media_timeout_secs: 0,
             active_call_media_idle_timeout_secs: 0,
             active_call_rtcp_counts_as_media: false,
             session_timer_secs: None,
             session_timer_min_se: 90,
+            session_timer_requires_peer: false,
+            disabled_event_packages: Vec::new(),
             #[cfg(feature = "test-hooks")]
             session_timer_allow_short_intervals_for_testing: false,
             credentials: None,
@@ -3571,6 +3650,7 @@ impl Config {
             dtls_provider: crate::DtlsProvider::default(),
             #[cfg(feature = "dtls-srtp")]
             inbound_leg_media: None,
+            inbound_leg_peer_policy: None,
             srtp_required: false,
             amr_dtx: false,
             amr_auto_cmr: false,
@@ -3659,14 +3739,18 @@ impl Config {
             auto_180_ringing: true,
             auto_100_trying: true,
             fast_auto_accept_incoming_calls: false,
+            follow_redirects: false,
             public_info_responses: false,
             setup_teardown_timeout_secs: Self::DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS,
             cancellation_timeout_secs: None,
+            ack_timeout_secs: Self::DEFAULT_ACK_TIMEOUT_SECS,
             active_call_no_media_timeout_secs: 0,
             active_call_media_idle_timeout_secs: 0,
             active_call_rtcp_counts_as_media: false,
             session_timer_secs: None,
             session_timer_min_se: 90,
+            session_timer_requires_peer: false,
+            disabled_event_packages: Vec::new(),
             #[cfg(feature = "test-hooks")]
             session_timer_allow_short_intervals_for_testing: false,
             credentials: None,
@@ -3714,6 +3798,7 @@ impl Config {
             dtls_provider: crate::DtlsProvider::default(),
             #[cfg(feature = "dtls-srtp")]
             inbound_leg_media: None,
+            inbound_leg_peer_policy: None,
             srtp_required: false,
             amr_dtx: false,
             amr_auto_cmr: false,
@@ -4715,6 +4800,13 @@ impl Config {
         self
     }
 
+    /// Enable or disable automatic following of 3xx redirects. See
+    /// [`Config::follow_redirects`].
+    pub fn with_follow_redirects(mut self, enabled: bool) -> Self {
+        self.follow_redirects = enabled;
+        self
+    }
+
     /// Let the application answer an inbound INFO it reads on the ordinary
     /// event stream when no control owner exists
     /// ([`Config::public_info_responses`]).
@@ -4731,6 +4823,13 @@ impl Config {
     /// use the normal path. Use `0` to disable the watchdog.
     pub fn with_setup_teardown_timeout_secs(mut self, seconds: u64) -> Self {
         self.setup_teardown_timeout_secs = seconds;
+        self
+    }
+
+    /// Set how long a UAS waits for the ACK to its 2xx before sending BYE.
+    /// See [`Config::ack_timeout_secs`].
+    pub fn with_ack_timeout_secs(mut self, seconds: u64) -> Self {
+        self.ack_timeout_secs = seconds;
         self
     }
 
@@ -10101,6 +10200,7 @@ impl UnifiedCoordinator {
         {
             media_adapter_inner.inbound_leg_media = config.inbound_leg_media.clone();
         }
+        media_adapter_inner.inbound_leg_peer_policy = config.inbound_leg_peer_policy.clone();
         media_adapter_inner.set_sdes_base64_mode(sdes_base64_mode);
         // Sprint 3 C1 — propagate Comfort Noise opt-in.
         media_adapter_inner.set_comfort_noise(config.comfort_noise_enabled);
@@ -10187,6 +10287,7 @@ impl UnifiedCoordinator {
             .set_app_event_publisher(app_event_publisher.clone())
             .await;
         let fast_auto_accept_incoming_calls = config.fast_auto_accept_incoming_calls;
+        let follow_redirects = config.follow_redirects;
         let fast_auto_accept_queue_capacity = config.incoming_call_channel_capacity;
         let server_call_admission_limit = config.server_call_admission_limit;
         let server_call_admission_soft_limit = config.server_call_admission_soft_limit;
@@ -10277,6 +10378,7 @@ impl UnifiedCoordinator {
                 fast_auto_accept_incoming_calls,
                 fast_auto_accept_queue_capacity,
             )
+            .with_follow_redirects(follow_redirects)
             .with_server_call_admission(
                 server_call_admission_limit,
                 server_call_admission_soft_limit,
@@ -11142,6 +11244,29 @@ impl UnifiedCoordinator {
         // public caller is only a waiter: dropping it cannot cancel dispatch,
         // wire confirmation, or finalization, and another caller joins the
         // same completion instead of crossing a shared generation fence.
+        // A hangup the state table cannot act on is an error, never a
+        // silent success. Check before the one retained hangup operation of
+        // this session is started, so a refused hangup cannot use it up and
+        // a later legitimate hangup still sends BYE/CANCEL.
+        if let Ok(snapshot) = self
+            .helpers
+            .state_machine
+            .store
+            .get_session_snapshot_exact(handle)
+        {
+            if !hangup_teardown_in_progress(snapshot.call_state)
+                && !self.helpers.state_machine.has_transition_for(
+                    snapshot.role,
+                    snapshot.call_state,
+                    &EventType::HangupCall,
+                )
+            {
+                return Err(SessionError::InvalidTransition(format!(
+                    "hangup is not defined for role {:?} in state {:?}",
+                    snapshot.role, snapshot.call_state
+                )));
+            }
+        }
         let Some(control) = self
             .helpers
             .state_machine
@@ -11219,7 +11344,8 @@ impl UnifiedCoordinator {
             .outgoing_bye_generation_exact(handle)
             .unwrap_or(0);
         let dispatch = self.helpers.hangup_exact(handle).await;
-        let retained_new_bye = matches!(initial_state, Some(CallState::Active))
+        let established = initial_state.is_some_and(hangup_sends_bye_from);
+        let retained_new_bye = established
             && self
                 .dialog_adapter
                 .has_outgoing_bye_after_exact(handle, bye_generation_before_dispatch);
@@ -11243,7 +11369,7 @@ impl UnifiedCoordinator {
         // the dialog (the ordinary simultaneous-BYE race). The confirmation
         // helper always performs exact local reclamation on any other
         // timeout/non-2xx while preserving that wire failure for the caller.
-        if matches!(initial_state, Some(CallState::Active)) {
+        if established {
             return complete_established_bye_dispatch(
                 dispatch,
                 retained_new_bye,
@@ -11366,6 +11492,19 @@ impl UnifiedCoordinator {
         self.schedule_setup_teardown_timeout_if_current(
             session_id,
             SetupTeardownWatchdogKind::OutboundSetup,
+        )
+        .await;
+    }
+
+    /// Arm the wait for the ACK to a 2xx this UAS just sent, for accept
+    /// paths that do not go through [`Self::accept_call`].
+    pub(crate) async fn schedule_accepted_call_timeout_exact(
+        &self,
+        handle: &SessionRegistryHandle,
+    ) {
+        self.schedule_setup_teardown_timeout_exact_if_current(
+            handle,
+            SetupTeardownWatchdogKind::AcceptedCall,
         )
         .await;
     }
@@ -11533,7 +11672,19 @@ impl UnifiedCoordinator {
                 return Duration::from_secs(seconds);
             }
         }
-        self.setup_teardown_timeout_duration()
+        let setup = self.setup_teardown_timeout_duration();
+        if matches!(
+            kind,
+            SetupTeardownWatchdogKind::AcceptedCall
+                | SetupTeardownWatchdogKind::AcceptedCallWithSdp
+        ) && !setup.is_zero()
+            && self.config.ack_timeout_secs > 0
+        {
+            // RFC 3261 section 13.3.1.4: the 2xx is retransmitted for 64*T1;
+            // with no ACK by then the session is terminated.
+            return setup.min(Duration::from_secs(self.config.ack_timeout_secs));
+        }
+        setup
     }
 
     async fn schedule_setup_teardown_timeout_if_current(
@@ -11678,6 +11829,28 @@ impl UnifiedCoordinator {
         let media_adapter = Arc::clone(&self.media_adapter);
         let pending_exact_responses = Arc::clone(&self.pending_exact_responses);
         let publisher = self.app_event_publisher.clone();
+        if matches!(
+            deadline.kind,
+            SetupTeardownWatchdogKind::AcceptedCall
+                | SetupTeardownWatchdogKind::AcceptedCallWithSdp
+        ) {
+            // RFC 3261 section 13.3.1.4: our 2xx made the dialog confirmed
+            // even though no ACK arrived, so the peer may believe the call
+            // is up. Tell it with BYE before the local leg is released. Best
+            // effort and bounded: local release below never depends on it.
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                dialog_adapter.send_ack_timeout_bye_exact(&deadline.handle),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, "BYE for an unacknowledged 2xx was not sent")
+                }
+                Err(_) => tracing::debug!("BYE for an unacknowledged 2xx timed out"),
+            }
+        }
         if let Err(err) = state_machine
             .process_event_exact(&deadline.handle, EventType::DialogTimeout)
             .await
@@ -12220,6 +12393,26 @@ impl UnifiedCoordinator {
     /// [`crate::MediaDiagnostics`]. `None` when the call has no media session.
     pub async fn media_diagnostics(&self, session: &SessionId) -> Option<crate::MediaDiagnostics> {
         self.media_adapter.media_diagnostics(session).await
+    }
+
+    /// The audio directions of `session`'s last committed offer/answer:
+    /// `(local, remote)`, each as its own side's SDP states it (a remote
+    /// `RecvOnly` or `Inactive` means the peer sends no media). `None` when
+    /// the session is gone.
+    pub fn media_directions(
+        &self,
+        session: &SessionId,
+    ) -> Option<(crate::types::MediaDirection, crate::types::MediaDirection)> {
+        self.helpers
+            .state_machine
+            .store
+            .with_session(session, |session| {
+                (
+                    session.local_media_direction,
+                    session.remote_media_direction,
+                )
+            })
+            .ok()
     }
 
     pub(crate) async fn media_diagnostics_exact(
@@ -13683,6 +13876,7 @@ impl UnifiedCoordinator {
             .with_min_se(config.session_timer_min_se)
             .with_dialog_config(|mut dialog| {
                 dialog.advertised_local_address = config.sip_advertised_addr;
+                dialog.session_timer_requires_peer = config.session_timer_requires_peer;
                 dialog.local_contact_uri = config.contact_uri.clone();
                 dialog.allow_tls_contact_on_sips = config.sip_allow_tls_contact_on_sips;
                 dialog.tls_local_address = dialog_tls_local_address;
@@ -13711,6 +13905,12 @@ impl UnifiedCoordinator {
         dialog_api.start().await.map_err(|e| {
             SessionError::InternalError(format!("Failed to start dialog API: {}", e))
         })?;
+
+        if let Some(subscriptions) = dialog_api.subscription_manager() {
+            for package in &config.disabled_event_packages {
+                subscriptions.unregister_event_package(package);
+            }
+        }
 
         Ok(dialog_api)
     }

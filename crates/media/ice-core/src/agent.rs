@@ -491,6 +491,24 @@ impl IceAgent {
             return;
         }
 
+        // RFC 8489 §6.3.1: once authenticated, a request with a
+        // comprehension-required attribute this agent does not know is
+        // refused, naming the attributes.
+        if !message.unknown_required.is_empty() {
+            self.transmits.push_back(respond(
+                MessageClass::ErrorResponse,
+                vec![
+                    Attribute::ErrorCode {
+                        code: 420,
+                        reason: "Unknown Attribute".into(),
+                    },
+                    Attribute::UnknownAttributes(message.unknown_required.clone()),
+                ],
+                Some(self.config.credentials.pwd.as_bytes()),
+            ));
+            return;
+        }
+
         // Role conflict repair (RFC 8445 §7.3.1.1).
         if !self.config.lite {
             if self.role == IceRole::Controlling {

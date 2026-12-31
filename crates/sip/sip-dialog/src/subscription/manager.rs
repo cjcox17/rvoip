@@ -392,6 +392,15 @@ impl SubscriptionManager {
         self.inner.event_packages.insert(name, package);
     }
 
+    /// Stop answering an event package: a SUBSCRIBE for it is refused with
+    /// `489 Bad Event` and it leaves `Allow-Events`, as for a package that
+    /// was never registered. For an application that does not implement a
+    /// default package (a `200 OK` to a subscription that will never be
+    /// notified is worse than a refusal). Returns whether it was registered.
+    pub fn unregister_event_package(&self, name: &str) -> bool {
+        self.inner.event_packages.remove(name).is_some()
+    }
+
     /// Handle incoming SUBSCRIBE request
     pub async fn handle_subscribe(
         &self,
@@ -462,7 +471,7 @@ impl SubscriptionManager {
 
         // Create subscription dialog
         let dialog_id = DialogId::new();
-        let local_tag = format!("{:08x}", rand::random::<u32>());
+        let local_tag = format!("{:016x}", rand::random::<u64>());
 
         // Extract dialog information from request
         let call_id = request
@@ -894,6 +903,50 @@ mod tests {
         dialog.subscription_state = Some(SubscriptionState::Pending);
         dialogs.insert(dialog_id.clone(), dialog);
         (manager, dialogs, event_rx, dialog_id)
+    }
+
+    fn subscribe_for(event: &str) -> Request {
+        rvoip_sip_core::builder::SimpleRequestBuilder::subscribe(
+            "sip:notifier@example.com",
+            event,
+            300,
+        )
+        .unwrap()
+        .from("", "sip:subscriber@example.com", Some("sub-tag"))
+        .to("", "sip:notifier@example.com", None)
+        .call_id("disabled-package-test")
+        .cseq(1)
+        .via("127.0.0.1:5060", "UDP", Some("z9hG4bK-disabled-package"))
+        .max_forwards(70)
+        .contact("sip:subscriber@127.0.0.1:5060", None)
+        .build()
+    }
+
+    /// M3: an application that does not implement a default package turns
+    /// it off; a SUBSCRIBE for it is then refused, not accepted and never
+    /// notified.
+    #[tokio::test]
+    async fn an_unregistered_default_package_is_answered_489_and_leaves_allow_events() {
+        let (manager, _dialogs, _events, _dialog_id) = manager_with_subscription();
+        let source: SocketAddr = "127.0.0.1:5060".parse().unwrap();
+
+        assert!(manager.unregister_event_package("dialog"));
+        assert!(!manager.unregister_event_package("dialog"), "already gone");
+
+        let (response, dialog) = manager
+            .handle_subscribe(subscribe_for("dialog"), source, source)
+            .await
+            .unwrap();
+        assert_eq!(response.status_code(), 489);
+        assert!(dialog.is_none(), "no subscription is created");
+        let text = response.to_string();
+        let allow_events = text
+            .lines()
+            .find(|line| line.to_ascii_lowercase().starts_with("allow-events"))
+            .expect("489 carries Allow-Events");
+        assert!(!allow_events.contains("dialog"), "{allow_events}");
+        assert!(allow_events.contains("presence"), "{allow_events}");
+        manager.close_expiry_tasks().await.unwrap();
     }
 
     async fn wait_for_no_expiry_tasks(manager: &SubscriptionManager) {

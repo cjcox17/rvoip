@@ -6557,6 +6557,26 @@ pub fn negotiate_uas_session_timer(
     }
 }
 
+/// The local session-timer settings to negotiate an inbound initial INVITE
+/// with. With `requires_peer`
+/// ([`DialogConfig::session_timer_requires_peer`](crate::api::config::DialogConfig::session_timer_requires_peer)),
+/// a caller whose INVITE neither lists `timer` in `Supported`/`Require` nor
+/// carries `Session-Expires` gets none: no timer runs against it.
+pub fn uas_session_timer_settings_for(
+    request: &Request,
+    local: Option<(u32, u32)>,
+    requires_peer: bool,
+) -> Option<(u32, u32)> {
+    let in_play = || {
+        detect_peer_timer_support(request)
+            || request
+                .headers
+                .iter()
+                .any(|h| matches!(h, TypedHeader::SessionExpires(_)))
+    };
+    local.filter(|_| !requires_peer || in_play())
+}
+
 /// UAS-side RFC 4028 §9 decision for an in-dialog session refresh
 /// (re-INVITE or UPDATE) received on a dialog whose current timer is
 /// `current` (`(interval, this side refreshes)`).
@@ -7468,7 +7488,7 @@ impl DialogManager {
     }
 
     /// Handle provisional responses from transactions
-    async fn handle_transaction_provisional_response(
+    pub(crate) async fn handle_transaction_provisional_response(
         &self,
         dialog_id: &DialogId,
         transaction_id: &TransactionKey,
@@ -7484,8 +7504,33 @@ impl DialogManager {
             // For provisional responses with to-tag, create early dialog
             if let Some(to_header) = response.to() {
                 if let Some(to_tag) = to_header.tag() {
-                    if dialog.remote_tag.is_none() {
+                    // RFC 3261 §12.1.2 / §13.2.2.4: a provisional with another
+                    // To tag comes from another fork of the INVITE and is its
+                    // own early dialog. This stack keeps one early dialog per
+                    // INVITE, so it follows the newest fork as a whole (tag,
+                    // route set, target, RSeq space) instead of mixing that
+                    // fork's answer into the first fork's dialog.
+                    let other_fork = dialog.state != crate::dialog::DialogState::Confirmed
+                        && dialog
+                            .remote_tag
+                            .as_deref()
+                            .is_some_and(|known| known != to_tag);
+                    if other_fork {
+                        dialog.last_rseq_acked = None;
+                        dialog.route_set.clear();
+                    }
+                    if dialog.remote_tag.is_none() || other_fork {
                         dialog.set_remote_tag(to_tag.to_string());
+                        // RFC 3261 §12.1.2: the response that creates the
+                        // early dialog also fixes its route set. Without it
+                        // PRACK and early UPDATE skip every record-routing
+                        // proxy and go straight to the 18x Contact. The 2xx
+                        // overlays this again on confirmation.
+                        let learned =
+                            crate::dialog::dialog_impl::route_set_from_response_for_uac(&response);
+                        if !learned.is_empty() {
+                            dialog.route_set = learned;
+                        }
                         // RFC 3261 §12.1.2: the early dialog's remote target
                         // is the 18x Contact, so PRACK (RFC 3262) and early
                         // UPDATE reach the UA that answered. A 2xx Contact
@@ -8203,6 +8248,18 @@ impl DialogManager {
         })
     }
 
+    /// [`DialogConfig::session_timer_requires_peer`](crate::api::config::DialogConfig::session_timer_requires_peer).
+    pub fn config_session_timer_requires_peer(&self) -> bool {
+        self.config
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|c| c.dialog_config().session_timer_requires_peer)
+            })
+            .unwrap_or_default()
+    }
+
     /// Send a PRACK request acknowledging a reliable provisional (RFC 3262 §7.2).
     ///
     /// Builds a PRACK within the given dialog whose `RAck` header references the
@@ -8397,6 +8454,42 @@ mod rfc4028_uas_session_timer_tests {
         assert!(!detect_peer_timer_support(&invite(vec![
             TypedHeader::Supported(Supported::new(vec!["100rel".to_string()]))
         ])));
+    }
+
+    #[test]
+    fn a_caller_without_the_extension_gets_no_timer_when_peer_support_is_required() {
+        use super::uas_session_timer_settings_for;
+        let none = UasSessionTimerDecision::Accept {
+            session_secs: None,
+            uas_refreshes: false,
+        };
+        let decide = |request: &Request, requires_peer| {
+            negotiate_uas_session_timer(
+                request,
+                uas_session_timer_settings_for(request, LOCAL, requires_peer),
+            )
+        };
+        // Neither `timer` nor Session-Expires: no timer.
+        assert_eq!(decide(&invite(vec![]), true), none);
+        // Without the requirement the UAS still runs it alone (§9).
+        assert_eq!(decide(&invite(vec![]), false), accept(1800, true));
+        // `timer` in Supported or Require, or a Session-Expires (a proxy's
+        // included), puts the extension in play.
+        assert_eq!(
+            decide(&invite(vec![supported_timer()]), true),
+            accept(1800, true)
+        );
+        assert_eq!(
+            decide(
+                &invite(vec![TypedHeader::Require(Require::with_tag("timer"))]),
+                true
+            ),
+            accept(1800, true)
+        );
+        assert_eq!(
+            decide(&invite(vec![se(600, Some(Refresher::Uac))]), true),
+            accept(600, true)
+        );
     }
 
     #[test]

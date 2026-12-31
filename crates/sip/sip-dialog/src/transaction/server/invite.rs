@@ -822,9 +822,16 @@ impl TransactionLogic<ServerTransactionData, ServerInviteTimerHandles> for Serve
                 // Cancel Timer 100 if still running (TU sent a response)
                 self.cancel_timer_100(timer_handles);
 
-                // Start Timer G (response retransmission)
-                self.start_timer_g(data, timer_handles, command_tx.clone())
-                    .await;
+                // RFC 3261 section 17.2.1: Timer G (response
+                // retransmission) runs on unreliable transports only. Timer H
+                // still bounds the wait for the ACK.
+                if timer_utils::uses_unreliable_transport(
+                    &data.response_route,
+                    data.transport.default_transport_type(),
+                ) {
+                    self.start_timer_g(data, timer_handles, command_tx.clone())
+                        .await;
+                }
 
                 // Start Timer H (ACK timeout)
                 self.start_timer_h(data, timer_handles, command_tx).await;
@@ -1412,6 +1419,12 @@ mod tests {
     }
 
     async fn setup_test_environment() -> TestSetup {
+        setup_test_environment_with_transport(None).await
+    }
+
+    async fn setup_test_environment_with_transport(
+        transport_type: Option<rvoip_sip_transport::transport::TransportType>,
+    ) -> TestSetup {
         let local_addr = "127.0.0.1:5090";
         let remote_addr = SocketAddr::from_str("127.0.0.1:5070").unwrap();
         let mock_transport = Arc::new(UnitTestMockTransport::new(local_addr));
@@ -1441,14 +1454,27 @@ mod tests {
             ..Default::default()
         };
 
-        let transaction = ServerInviteTransaction::new(
-            tx_key,
-            request,
-            remote_addr,
-            mock_transport.clone() as Arc<dyn Transport>,
-            tu_events_tx,
-            Some(settings),
-        )
+        let transaction = match transport_type {
+            Some(transport_type) => {
+                ServerInviteTransaction::new_with_response_route_and_command_channel_capacity(
+                    tx_key,
+                    request,
+                    TransportRoute::new(remote_addr).with_transport_type(transport_type),
+                    mock_transport.clone() as Arc<dyn Transport>,
+                    tu_events_tx,
+                    Some(settings),
+                    100,
+                )
+            }
+            None => ServerInviteTransaction::new(
+                tx_key,
+                request,
+                remote_addr,
+                mock_transport.clone() as Arc<dyn Transport>,
+                tu_events_tx,
+                Some(settings),
+            ),
+        }
         .unwrap();
 
         TestSetup {
@@ -1465,6 +1491,33 @@ mod tests {
             Some(status_code.reason_phrase()),
         )
         .build()
+    }
+
+    /// RFC 3261 section 17.2.1: Timer G (final response retransmission) is
+    /// for unreliable transports only.
+    #[tokio::test]
+    async fn reliable_transport_does_not_retransmit_the_final_response() {
+        let setup = setup_test_environment_with_transport(Some(
+            rvoip_sip_transport::transport::TransportType::Tls,
+        ))
+        .await;
+        let response = build_simple_response(
+            StatusCode::BusyHere,
+            setup.transaction.data.request.as_ref(),
+        );
+        setup
+            .transaction
+            .send_response(response)
+            .await
+            .expect("send_response failed");
+        // T1 is 50 ms and T2 100 ms here: on UDP this window holds several
+        // retransmissions.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let sent = setup.mock_transport.sent_messages.lock().await.len();
+        assert_eq!(
+            sent, 1,
+            "the final response was retransmitted on a reliable transport"
+        );
     }
 
     #[tokio::test]

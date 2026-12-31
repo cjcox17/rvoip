@@ -239,8 +239,14 @@ fn build_config(identity: DtlsIdentity, srtp_profiles: Vec<SrtpProtectionProfile
     }
 }
 
+/// How long a finished DTLS association keeps answering the peer's repeated
+/// last flight (H7). The final flight can be lost; the peer then resends its
+/// own and expects ours again (RFC 6347 §4.2.4). Twice the 30 s the DTLS
+/// retransmission timer can grow to.
+pub const DTLS_FINAL_FLIGHT_RESEND_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
 async fn finish_handshake(
-    conn: DTLSConn,
+    conn: &DTLSConn,
     local_fingerprint: [u8; 32],
     peer_pin: Option<[u8; 32]>,
 ) -> Result<DtlsSrtpHandshakeResult> {
@@ -317,10 +323,23 @@ async fn handshake(
                 let local = identity.fingerprint_sha256;
                 let pin = identity.peer_pin;
                 let config = build_config(identity, srtp_profiles);
+                // The association reads from one generation of the RTP
+                // socket's DTLS demux only, so keeping it steals nothing
+                // from a later handshake. A bare socket is the caller's.
+                let keep = conn
+                    .as_any()
+                    .is::<crate::transport::dtls_bridge::DtlsUdpConnAdapter>();
                 let session = DTLSConn::new(conn, config, client, None)
                     .await
                     .map_err(to_dtls_error)?;
-                finish_handshake(session, local, pin).await
+                let result = finish_handshake(&session, local, pin).await;
+                if keep && result.is_ok() {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(DTLS_FINAL_FLIGHT_RESEND_WINDOW).await;
+                        drop(session);
+                    });
+                }
+                result
             }
             #[cfg(feature = "dtls-hybrid")]
             DtlsProvider::DimplHybrid | DtlsProvider::HybridPreferred => {

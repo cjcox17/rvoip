@@ -379,6 +379,9 @@ pub struct SessionState {
     pub dialog_established: bool,
     pub media_session_ready: bool,
     pub sdp_negotiated: bool,
+    /// The 200 to a re-INVITE without SDP carried our offer; the answer is
+    /// due in that re-INVITE's ACK (RFC 3261 section 14.2).
+    pub reinvite_ack_answer_pending: bool,
 
     // Track if call established was triggered
     pub call_established_triggered: bool,
@@ -995,6 +998,7 @@ impl SessionState {
             dialog_established: false,
             media_session_ready: false,
             sdp_negotiated: false,
+            reinvite_ack_answer_pending: false,
             call_established_triggered: false,
             local_sdp: None,
             remote_sdp: None,

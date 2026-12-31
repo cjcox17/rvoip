@@ -1975,6 +1975,10 @@ pub struct SessionCrossCrateEventHandler {
     /// Immediately accept inbound calls after the state machine records them.
     fast_auto_accept_incoming_calls: bool,
 
+    /// Follow a 3xx on the UAC automatically. Off: the redirect is handed
+    /// to the application and the attempt fails with the 3xx status.
+    follow_redirects: bool,
+
     /// Config-owned cap for server-side inbound call admission.
     server_call_admission_limit: Option<usize>,
 
@@ -3118,6 +3122,7 @@ impl SessionCrossCrateEventHandler {
             registry,
             incoming_call_tx: None,
             fast_auto_accept_incoming_calls: false,
+            follow_redirects: false,
             server_call_admission_limit: None,
             server_call_admission_soft_limit: None,
             server_call_admission_pacing_delay_ms: None,
@@ -3159,6 +3164,7 @@ impl SessionCrossCrateEventHandler {
             registry,
             incoming_call_tx: Some(incoming_call_tx),
             fast_auto_accept_incoming_calls: false,
+            follow_redirects: false,
             server_call_admission_limit: None,
             server_call_admission_soft_limit: None,
             server_call_admission_pacing_delay_ms: None,
@@ -3226,6 +3232,11 @@ impl SessionCrossCrateEventHandler {
     ) -> Self {
         self.fast_auto_accept_incoming_calls = enabled;
         self.dialog_event_dispatch_queue_capacity = queue_capacity.max(1);
+        self
+    }
+
+    pub(crate) fn with_follow_redirects(mut self, enabled: bool) -> Self {
+        self.follow_redirects = enabled;
         self
     }
 
@@ -4103,6 +4114,16 @@ impl SessionCrossCrateEventHandler {
             setup_guard.finish_success();
             return Ok(());
         }
+        // The application's rule for this leg's peer, in force before the
+        // session exists: nothing can negotiate or answer its SDP first.
+        if let Some(policy) = self
+            .media_adapter
+            .inbound_leg_peer_policy
+            .as_ref()
+            .and_then(|decide| decide(raw_request.as_deref().unwrap_or_default()))
+        {
+            crate::adapters::media_adapter::set_leg_peer_policy(&session_id, policy);
+        }
         let initial_state = InboundInviteInitialState {
             local_uri: to.clone(),
             remote_uri: from.clone(),
@@ -4122,6 +4143,9 @@ impl SessionCrossCrateEventHandler {
                 }
             })
             .await;
+        if create_result.is_err() {
+            crate::adapters::media_adapter::clear_leg_peer_policy(&session_id);
+        }
         drop(admission_guard);
         let created_session = match create_result {
             Ok(session) => session,
@@ -5612,9 +5636,14 @@ impl SessionCrossCrateEventHandler {
         handle: &SessionRegistryHandle,
         status_code: u16,
         targets: &[String],
-        _q_values: &[f32],
+        q_values: &[f32],
     ) -> Result<()> {
         let session_id = handle.session_id().clone();
+        // M11: the Contact list is untrusted peer input. Keep only SIP
+        // targets, honour q-value order, drop duplicates and bound the list
+        // before anything acts on it.
+        let targets = ordered_redirect_targets(targets, q_values);
+        let targets = targets.as_slice();
 
         if self
             .state_machine
@@ -5648,6 +5677,29 @@ impl SessionCrossCrateEventHandler {
             )
             .await;
             return Ok(());
+        }
+
+        if !self.follow_redirects {
+            // S2: never dial a peer-chosen target on our own. Hand the
+            // redirect to the application, then end this attempt through
+            // the ordinary failure path so cleanup and the terminal
+            // CallFailed(3xx) are the same as for any other final answer.
+            publish_api_event(
+                &self.app_event_publisher,
+                crate::api::events::Event::CallRedirected {
+                    call_id: session_id.clone(),
+                    status_code,
+                    targets: targets.to_vec(),
+                },
+            );
+            return self
+                .handle_call_failed_parts(
+                    handle,
+                    status_code,
+                    CallFailureReason::Protocol("Redirected".to_string()),
+                    None,
+                )
+                .await;
         }
 
         if let Err(e) = process_event_exact_on_fresh_task(
@@ -6599,6 +6651,53 @@ impl SessionCrossCrateEventHandler {
         }
 
         rvoip_sip_dialog::diagnostics::record_ack_event_delivered();
+        // RFC 3261 §14.2: the ACK of a re-INVITE that carried no SDP holds
+        // the answer to the offer we sent in its 200.
+        if let Ok(snapshot) = self.state_machine.store.get_session_snapshot_exact(handle) {
+            if snapshot.sdp_negotiated
+                && snapshot.reinvite_ack_answer_pending
+                && sdp_answer.is_none()
+            {
+                // The peer owed an answer and sent none. Nothing changes:
+                // the call keeps the session it had. The marker is reset by
+                // the next negotiation.
+                warn!(
+                    session_id = %session_id,
+                    "ACK of an offerless re-INVITE carried no SDP answer"
+                );
+                return Ok(());
+            }
+            if snapshot.sdp_negotiated && snapshot.reinvite_ack_answer_pending {
+                let previous_remote_direction = Some(snapshot.remote_media_direction);
+                match self
+                    .state_machine
+                    .process_event_with_remote_sdp_exact(handle, EventType::DialogACK, sdp_answer)
+                    .await
+                {
+                    Ok(_) => {
+                        self.apply_inbound_reinvite_media_direction(
+                            handle,
+                            previous_remote_direction,
+                        )
+                        .await;
+                    }
+                    Err(error) => {
+                        // The call stays up on the session it already had.
+                        warn!(
+                            session_id = %session_id,
+                            error_class = %error,
+                            "ACK answer of an offerless re-INVITE was not applied"
+                        );
+                        self.publish_renegotiation_failure(
+                            handle,
+                            "ACK",
+                            "missing, invalid, or unacceptable ACK SDP answer",
+                        );
+                    }
+                }
+                return Ok(());
+            }
+        }
         let delayed_offer_answer = !self
             .state_machine
             .store
@@ -6884,6 +6983,44 @@ impl SessionCrossCrateEventHandler {
 /// `session_to_app` channel. Terminal events (`CallEnded` / `CallFailed` /
 /// `CallCancelled`) go through `publish_and_release_session` instead,
 /// which also frees the session-store entry after publish.
+/// M11: turn the raw Contact list of a 3xx into the targets anything may
+/// act on. Only `sip:`/`sips:` URIs are kept (a `tel:`, `http:` or garbage
+/// Contact is not a SIP next hop), ordered by q-value (highest first, header
+/// order within one q), de-duplicated and capped.
+fn ordered_redirect_targets(targets: &[String], q_values: &[f32]) -> Vec<String> {
+    let mut ranked: Vec<(f32, &String)> = targets
+        .iter()
+        .enumerate()
+        .filter(|(_, target)| {
+            let lower = target.to_ascii_lowercase();
+            (lower.starts_with("sip:") || lower.starts_with("sips:"))
+                && target.parse::<rvoip_sip_core::Uri>().is_ok()
+        })
+        .map(|(index, target)| {
+            let q = q_values.get(index).copied().unwrap_or(1.0);
+            (
+                if q.is_finite() {
+                    q.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
+                target,
+            )
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut ordered: Vec<String> = Vec::new();
+    for (_, target) in ranked {
+        if !ordered.contains(target) {
+            ordered.push(target.clone());
+        }
+        if ordered.len() == crate::api::events::MAX_REDIRECT_TARGETS {
+            break;
+        }
+    }
+    ordered
+}
+
 fn publish_api_event(publisher: &SessionEventPublisher, api_event: crate::api::events::Event) {
     publisher.publish(api_event);
 }

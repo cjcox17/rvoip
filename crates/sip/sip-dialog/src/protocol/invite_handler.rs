@@ -186,6 +186,17 @@ impl DialogManager {
         );
         debug!("Processing initial INVITE request");
 
+        // RFC 3261 §8.2.2.3: an extension we do not implement cannot be
+        // required of us. Checked before anything is created.
+        let unsupported = response_builders::unsupported_required_extensions(&request);
+        if !unsupported.is_empty() {
+            warn!("initial INVITE requires an unsupported extension — rejecting with 420");
+            let response = response_builders::create_bad_extension_response(&request, unsupported);
+            self.send_unowned_final_response_classified(&transaction_id, response)
+                .await?;
+            return Ok(None);
+        }
+
         // RFC 3262 §4: enforce our 100rel policy before creating a dialog.
         // A mismatch short-circuits with 420 Bad Extension + `Unsupported:
         // 100rel`. Performed here (not in `handle_invite_method`) because
@@ -218,8 +229,14 @@ impl DialogManager {
         // creating the dialog. A UAC that advertised `timer` but proposed an
         // interval below our Min-SE gets 422 Session Interval Too Small with
         // our Min-SE so it can retry (§6/§7.3).
-        let session_timer =
-            negotiate_uas_session_timer(&request, self.config_session_timer_settings());
+        let session_timer = negotiate_uas_session_timer(
+            &request,
+            crate::manager::transaction_integration::uas_session_timer_settings_for(
+                &request,
+                self.config_session_timer_settings(),
+                self.config_session_timer_requires_peer(),
+            ),
+        );
         if let UasSessionTimerDecision::Reject422 { min_se } = session_timer {
             warn!(
                 "Peer's Session-Expires is below our Min-SE {} — rejecting with 422",
@@ -367,10 +384,31 @@ impl DialogManager {
         // Associate transaction with dialog
         self.associate_transaction_with_dialog(&transaction_id, &dialog_id);
 
+        // RFC 3261 §8.2.2.3 applies to in-dialog requests as well.
+        let unsupported = response_builders::unsupported_required_extensions(&request);
+        if !unsupported.is_empty() {
+            warn!("re-INVITE requires an unsupported extension — rejecting with 420");
+            let response = response_builders::create_bad_extension_response(&request, unsupported);
+            self.send_unowned_final_response_classified(&transaction_id, response)
+                .await?;
+            self.retire_unowned_response_indexes(&dialog_id, &transaction_id);
+            return Ok(None);
+        }
+
         // Update dialog sequence number
         let current_session_timer = {
             let mut dialog = self.get_dialog_mut(&dialog_id)?;
-            dialog.update_remote_sequence(&request)?;
+            if dialog.update_remote_sequence(&request).is_err() {
+                // RFC 3261 §12.2.2: an out-of-order CSeq is answered 500,
+                // not left for the transaction to time out.
+                drop(dialog);
+                warn!("re-INVITE CSeq is out of order — rejecting with 500");
+                let response = response_builders::create_out_of_order_response(&request);
+                self.send_unowned_final_response_classified(&transaction_id, response)
+                    .await?;
+                self.retire_unowned_response_indexes(&dialog_id, &transaction_id);
+                return Ok(None);
+            }
             if let Some(allows) = allow_lists_update(&request.headers) {
                 dialog.peer_allows_update = Some(allows);
             }

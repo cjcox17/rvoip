@@ -1,11 +1,14 @@
 use crate::error::{Error, Result};
 use crate::transport::{next_transport_flow_id, validate_typed_outbound_message, TransportFlowId};
 use bytes::{Buf, BufMut, BytesMut};
-use rvoip_sip_core::framing::{inspect_sip_frame_with_policy, SipFrameStatus, SipFramingPolicy};
+use rvoip_sip_core::framing::{
+    inspect_sip_frame_with_policy, recover_stream_frame_after_syntax_error, SipFrameStatus,
+    SipFramingPolicy,
+};
 use rvoip_sip_core::{parse_message, Message};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
@@ -14,6 +17,16 @@ use tracing::{debug, trace, warn};
 
 // Buffer sizes
 const INITIAL_BUFFER_SIZE: usize = 8192;
+
+/// One complete frame taken off the receive buffer.
+#[derive(Debug)]
+enum ParsedTcpFrame {
+    /// A parsed SIP message and its exact wire bytes.
+    Message(Message, bytes::Bytes),
+    /// A message whose framing was intact but which the SIP parser
+    /// rejected. Its bytes are already consumed.
+    Rejected(bytes::Bytes),
+}
 
 /// A frame pulled off a stream-oriented SIP connection. RFC 5626 §3.5.1
 /// introduces two non-SIP frames the wire may carry — a single CRLF
@@ -76,6 +89,8 @@ pub struct TcpConnection {
     peer_addr: SocketAddr,
     /// Whether the connection is closed
     closed: AtomicBool,
+    /// Framed-but-unparseable messages received in a row (answered 400).
+    consecutive_rejected: AtomicU32,
     /// Wakes a blocked read immediately when pool/transport lifecycle closes
     /// this exact socket.
     close_signal: watch::Sender<bool>,
@@ -103,6 +118,7 @@ impl TcpConnection {
             local_addr,
             peer_addr,
             closed: AtomicBool::new(false),
+            consecutive_rejected: AtomicU32::new(0),
             close_signal: watch::channel(false).0,
             recv_buffer: Mutex::new(BytesMut::with_capacity(INITIAL_BUFFER_SIZE)),
         })
@@ -243,8 +259,33 @@ impl TcpConnection {
                 recv_buffer.advance(2);
                 return Ok(Some(ReceivedFrame::KeepAlivePong));
             }
-            if let Some((frame, raw_bytes)) = self.try_parse_message(&mut recv_buffer)? {
-                return Ok(Some(ReceivedFrame::Message(frame, raw_bytes)));
+            match self.try_parse_message(&mut recv_buffer)? {
+                Some(ParsedTcpFrame::Message(frame, raw_bytes)) => {
+                    self.consecutive_rejected.store(0, Ordering::Relaxed);
+                    return Ok(Some(ReceivedFrame::Message(frame, raw_bytes)));
+                }
+                Some(ParsedTcpFrame::Rejected(raw_bytes)) => {
+                    // The frame was intact, so the stream is still in sync:
+                    // answer 400 and keep reading. Only a peer that sends
+                    // nothing but malformed messages loses the connection.
+                    let rejected = self.consecutive_rejected.fetch_add(1, Ordering::Relaxed) + 1;
+                    if rejected > crate::transport::stream_reject::MAX_CONSECUTIVE_REJECTED_MESSAGES
+                    {
+                        self.closed.store(true, Ordering::Relaxed);
+                        return Err(Error::ParseError(
+                            "peer sent only malformed SIP messages".to_string(),
+                        ));
+                    }
+                    if let Some(response) =
+                        crate::transport::stream_reject::bad_request_for_unparsed(&raw_bytes)
+                    {
+                        if let Err(error) = self.send_raw_bytes(&response).await {
+                            debug!("Failed to send 400 to {}: {}", self.peer_addr, error);
+                        }
+                    }
+                    continue;
+                }
+                None => {}
             }
 
             // No complete frame, read more data
@@ -297,7 +338,7 @@ impl TcpConnection {
     /// bytes that the parser consumed. The Bytes copy lets downstream
     /// code preserve the upstream byte form (STIR/SHAKEN, SBC
     /// pass-through) without re-serializing.
-    fn try_parse_message(&self, buffer: &mut BytesMut) -> Result<Option<(Message, bytes::Bytes)>> {
+    fn try_parse_message(&self, buffer: &mut BytesMut) -> Result<Option<ParsedTcpFrame>> {
         if buffer.is_empty() {
             return Ok(None);
         }
@@ -306,28 +347,47 @@ impl TcpConnection {
             Ok(SipFrameStatus::Incomplete { .. }) => return Ok(None),
             Ok(SipFrameStatus::Complete(frame)) => frame,
             Err(error) => {
-                self.closed.store(true, Ordering::Relaxed);
-                warn!(
-                    error_class = error.class(),
-                    "Rejecting malformed SIP TCP frame"
-                );
-                return Err(Error::ParseError(error.to_string()));
+                match recover_stream_frame_after_syntax_error(buffer, error) {
+                    // A bad header line, but exactly one sound
+                    // Content-Length: the message end is known.
+                    Some(SipFrameStatus::Complete(frame)) => {
+                        warn!(
+                            error_class = error.class(),
+                            "Rejecting malformed SIP TCP message"
+                        );
+                        let raw_bytes = bytes::Bytes::copy_from_slice(&buffer[..frame.total_bytes]);
+                        buffer.advance(frame.total_bytes);
+                        return Ok(Some(ParsedTcpFrame::Rejected(raw_bytes)));
+                    }
+                    Some(SipFrameStatus::Incomplete { .. }) => return Ok(None),
+                    None => {
+                        self.closed.store(true, Ordering::Relaxed);
+                        warn!(
+                            error_class = error.class(),
+                            "Rejecting malformed SIP TCP frame"
+                        );
+                        return Err(Error::ParseError(error.to_string()));
+                    }
+                }
             }
         };
         let message_slice = &buffer[..frame.total_bytes];
         let raw_bytes = bytes::Bytes::copy_from_slice(message_slice);
-        let message = parse_message(message_slice).map_err(|error| {
-            self.closed.store(true, Ordering::Relaxed);
-            warn!(
-                error_class = "sip-syntax",
-                "Rejecting malformed SIP TCP message"
-            );
-            Error::ParseError(error.to_string())
-        })?;
+        let message = match parse_message(message_slice) {
+            Ok(message) => message,
+            Err(_) => {
+                warn!(
+                    error_class = "sip-syntax",
+                    "Rejecting malformed SIP TCP message"
+                );
+                buffer.advance(frame.total_bytes);
+                return Ok(Some(ParsedTcpFrame::Rejected(raw_bytes)));
+            }
+        };
 
         trace!("Parsed complete SIP message ({} bytes)", frame.total_bytes);
         buffer.advance(frame.total_bytes);
-        Ok(Some((message, raw_bytes)))
+        Ok(Some(ParsedTcpFrame::Message(message, raw_bytes)))
     }
 
     /// Closes the TCP connection
@@ -615,10 +675,11 @@ mod tests {
             let message = minimal_request(header, b"body");
             let mut buffer = BytesMut::from(message.as_slice());
 
-            let (parsed, raw) = connection
-                .try_parse_message(&mut buffer)
-                .unwrap()
-                .expect("Content-Length frame");
+            let Some(ParsedTcpFrame::Message(parsed, raw)) =
+                connection.try_parse_message(&mut buffer).unwrap()
+            else {
+                panic!("Content-Length frame");
+            };
             assert!(buffer.is_empty());
             assert_eq!(raw.as_ref(), message);
             let Message::Request(request) = parsed else {

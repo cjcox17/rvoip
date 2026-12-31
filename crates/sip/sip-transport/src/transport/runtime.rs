@@ -123,6 +123,8 @@ pub(crate) struct ConnectionLifecycleConfig {
     pub(crate) max_established_per_direction: usize,
     pub(crate) idle_timeout: Duration,
     pub(crate) authentication_lifetime: Duration,
+    /// How long a retired connection must carry nothing before it is closed.
+    pub(crate) drain_quiet: Duration,
     pub(crate) failure_backoff: Duration,
     pub(crate) write_timeout: Duration,
     pub(crate) writer_queue_capacity: usize,
@@ -139,6 +141,9 @@ impl ConnectionLifecycleConfig {
             max_established_per_direction: handshake.max_concurrent,
             idle_timeout,
             authentication_lifetime,
+            // About 64*T1 at the default 10 s handshake timeout: long enough
+            // for a non-INVITE transaction to finish on the old connection.
+            drain_quiet: handshake.timeout.checked_mul(3).unwrap_or(Duration::MAX),
             failure_backoff: handshake.timeout.min(Duration::from_millis(250)),
             write_timeout: handshake.timeout,
             writer_queue_capacity: handshake.max_concurrent.clamp(16, 1_024),
@@ -147,6 +152,13 @@ impl ConnectionLifecycleConfig {
 
     pub(crate) fn next_deadline(&self, last_activity: Instant, established_at: Instant) -> Instant {
         (last_activity + self.idle_timeout).min(established_at + self.authentication_lifetime)
+    }
+
+    /// Close time of a connection that was retired at `retired_at`: once it
+    /// has carried nothing for `drain_quiet`, and never later than one idle
+    /// timeout after it was retired.
+    pub(crate) fn drain_deadline(&self, last_activity: Instant, retired_at: Instant) -> Instant {
+        (last_activity.max(retired_at) + self.drain_quiet).min(retired_at + self.idle_timeout)
     }
 }
 
@@ -628,6 +640,32 @@ mod tests {
         assert_eq!(
             lifecycle.next_deadline(recently_active, established),
             established + lifecycle.authentication_lifetime
+        );
+    }
+
+    #[test]
+    fn h4_retired_connection_closes_only_after_a_quiet_period() {
+        let lifecycle = ConnectionLifecycleConfig::from_handshake(HandshakeAdmissionConfig::new(
+            Duration::from_secs(10),
+            1,
+        ));
+        let retired = Instant::now();
+        // Nothing since retirement: one quiet period.
+        assert_eq!(
+            lifecycle.drain_deadline(retired - Duration::from_secs(5), retired),
+            retired + lifecycle.drain_quiet
+        );
+        // Traffic after retirement pushes the close out.
+        let active = retired + Duration::from_secs(20);
+        assert_eq!(
+            lifecycle.drain_deadline(active, retired),
+            active + lifecycle.drain_quiet
+        );
+        // But never past one idle timeout after retirement.
+        let late = retired + lifecycle.idle_timeout;
+        assert_eq!(
+            lifecycle.drain_deadline(late, retired),
+            retired + lifecycle.idle_timeout
         );
     }
 

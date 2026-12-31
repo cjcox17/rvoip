@@ -1123,7 +1123,6 @@ mod tests {
     async fn transcode_bridge_moves_audio_between_different_codecs() {
         use bytes::Bytes;
         use rvoip_rtp_core::packet::rtp::RtpPacket;
-        use std::net::UdpSocket as StdUdpSocket;
 
         let controller = MediaSessionController::new();
         let a = DialogId::new("xcode-a");
@@ -1230,7 +1229,7 @@ mod tests {
             received_pt8 >= 5,
             "expected several transcoded PCMA packets, got {received_pt8}"
         );
-        drop(send_a);
+        let () = send_a;
 
         // Drive B → A: PCMA (PT 8) in, PCMU (PT 0) out.
         let send_b = {
@@ -1279,7 +1278,7 @@ mod tests {
             received_pt0 >= 5,
             "expected several transcoded PCMU packets, got {received_pt0}"
         );
-        drop(send_b);
+        let () = send_b;
 
         drop(handle);
         assert!(!controller.is_bridged(&a) && !controller.is_bridged(&b));

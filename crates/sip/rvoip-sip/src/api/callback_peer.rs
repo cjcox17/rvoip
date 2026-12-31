@@ -2125,7 +2125,11 @@ impl<H: CallHandler> CallbackPeer<H> {
                                 accept_guard.finish_failure();
                                 return;
                             };
-                            match coordinator.helpers.accept_call_exact(exact_handle).await {
+                            let accepted = coordinator.helpers.accept_call_exact(exact_handle).await;
+                            coordinator
+                                .schedule_accepted_call_timeout_exact(exact_handle)
+                                .await;
+                            match accepted {
                                 Ok(()) => {
                                     accept_guard.finish_success();
                                     let should_notify = {
@@ -2619,7 +2623,10 @@ impl<H: CallHandler> CallbackPeer<H> {
                     handler.on_auth_retrying(call_id, status_code, realm).await;
                 }
 
-                Event::SessionRefreshed { .. }
+                // CallbackPeer has no redirect hook; the terminal
+                // `CallFailed(3xx)` that follows reaches `on_call_failed`.
+                Event::CallRedirected { .. }
+                | Event::SessionRefreshed { .. }
                 | Event::SessionRefreshFailed { .. }
                 | Event::CallMuted { .. }
                 | Event::CallUnmuted { .. }

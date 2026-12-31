@@ -204,6 +204,31 @@ impl RtpStream {
         }
     }
 
+    /// Account for a packet of this stream that was received but is not
+    /// delivered as media (an RFC 4733 telephone-event packet): its sequence
+    /// number was used, so it must not show up as loss. Jitter is left
+    /// alone: every packet of one event carries the same timestamp.
+    pub(crate) fn note_received_sequence(&mut self, seq: RtpSequenceNumber) {
+        self.last_packet_time = Instant::now();
+        self.packets_received += 1;
+        match self.loss_tracker.process(seq) {
+            PacketLossResult::FirstPacket { seq } => self.init_sequence(seq),
+            PacketLossResult::Sequential { seq } | PacketLossResult::Gap { seq, .. } => {
+                self.latest_seq = seq;
+            }
+            PacketLossResult::Duplicate { .. }
+            | PacketLossResult::Reordered { .. }
+            | PacketLossResult::Unknown => {}
+        }
+        let loss_stats = self.loss_tracker.get_stats();
+        self.highest_seq = self.loss_tracker.highest_extended_sequence();
+        self.seq_cycles = (self.highest_seq >> 16) as u16;
+        self.packets_lost = loss_stats.packets_lost;
+        self.duplicates = loss_stats.duplicates;
+        self.reordered = loss_stats.reordered;
+        self.initialized = true;
+    }
+
     /// Initialize sequence tracking
     fn init_sequence(&mut self, seq: RtpSequenceNumber) {
         self.base_seq = seq;
@@ -308,6 +333,11 @@ impl RtpStream {
             self.initialized = true;
             debug!("Initialized RTP stream with seq={}", seq);
         }
+    }
+
+    /// When this stream last received a packet.
+    pub(crate) fn last_packet_time(&self) -> Instant {
+        self.last_packet_time
     }
 
     /// Update the last SR information

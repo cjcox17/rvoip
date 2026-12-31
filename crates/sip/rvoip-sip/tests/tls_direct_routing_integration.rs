@@ -15,6 +15,10 @@
 //! Every await is bounded so a regression fails the test instead of hanging
 //! the CI job.
 
+// The vendored rustls deprecates its process-default-provider entry points;
+// this test uses the process default on purpose, as the transport does.
+#![allow(deprecated)]
+
 use std::collections::HashSet;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};

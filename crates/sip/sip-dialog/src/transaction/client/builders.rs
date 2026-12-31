@@ -366,7 +366,12 @@ impl InviteBuilder {
             .call_id(&call_id)
             .cseq(self.cseq)
             .via(&local_addr.to_string(), &via_transport, Some(&branch))
-            .max_forwards(self.max_forwards.into());
+            .max_forwards(self.max_forwards.into())
+            // RFC 3261 section 13.2.1: an INVITE should say which methods
+            // the caller accepts in the dialog.
+            .header(TypedHeader::Allow(
+                crate::transaction::utils::response_builders::allow_header(),
+            ));
 
         // INVITE establishes or refreshes a dialog, so Contact is mandatory.
         // If the caller did not supply one, advertise the local UA binding

@@ -722,6 +722,55 @@ mod tests {
         server.close().await.unwrap();
     }
 
+    /// S6: a framed but unparseable request on a TCP connection is answered
+    /// 400 and the connection keeps carrying later messages.
+    #[tokio::test]
+    async fn s6_tcp_bad_message_gets_400_and_the_connection_survives() {
+        use crate::transport::stream_reject::fixtures::{BAD_REQUEST, VALID_REQUEST};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (server, mut events) =
+            TcpTransport::bind("127.0.0.1:0".parse().unwrap(), Some(16), None)
+                .await
+                .unwrap();
+        let mut stream = tokio::net::TcpStream::connect(server.local_addr().unwrap())
+            .await
+            .unwrap();
+        stream.write_all(BAD_REQUEST).await.unwrap();
+        stream.write_all(VALID_REQUEST).await.unwrap();
+
+        let mut reply = vec![0u8; 2048];
+        let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut reply))
+            .await
+            .expect("server answers or closes")
+            .unwrap();
+        assert!(
+            read > 0,
+            "the connection was closed instead of answering 400"
+        );
+        assert!(
+            reply[..read].starts_with(b"SIP/2.0 400 "),
+            "expected a 400 for the bad message"
+        );
+
+        let delivered = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match events.recv().await {
+                    Some(TransportEvent::MessageReceived { message, .. }) => break message,
+                    Some(_) => continue,
+                    None => panic!("transport event stream closed"),
+                }
+            }
+        })
+        .await
+        .expect("the valid message after the bad one is delivered");
+        assert_eq!(
+            delivered.call_id().map(|id| id.to_string()).as_deref(),
+            Some("s6-valid")
+        );
+        server.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_tcp_transport_bind() {
         let config = PoolConfig {

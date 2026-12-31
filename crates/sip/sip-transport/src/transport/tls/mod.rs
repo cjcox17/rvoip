@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::{Buf, Bytes, BytesMut};
-use rvoip_sip_core::framing::{inspect_sip_frame_with_policy, SipFrameStatus, SipFramingPolicy};
+use rvoip_sip_core::framing::{
+    inspect_sip_frame_with_policy, recover_stream_frame_after_syntax_error, SipFrameStatus,
+    SipFramingPolicy,
+};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -81,15 +84,27 @@ struct TlsConnectionKey {
     direction: ConnectionDirection,
     authority: String,
     trust_context: u64,
+    /// `Some(generation)` once the connection passed its idle or age limit.
+    /// A retired connection still answers exact-flow sends and keeps
+    /// reading, but no lookup by destination picks it for new work.
+    retired: Option<u64>,
 }
 
 impl TlsConnectionKey {
+    fn retired(&self, generation: u64) -> Self {
+        Self {
+            retired: Some(generation),
+            ..self.clone()
+        }
+    }
+
     fn outbound(remote_addr: SocketAddr, server_name: &ServerName<'_>, trust_context: u64) -> Self {
         Self {
             remote_addr,
             direction: ConnectionDirection::Outbound,
             authority: normalized_server_name(server_name),
             trust_context,
+            retired: None,
         }
     }
 
@@ -99,6 +114,7 @@ impl TlsConnectionKey {
             direction: ConnectionDirection::Inbound,
             authority: format!("listener:{local_addr}"),
             trust_context,
+            retired: None,
         }
     }
 }
@@ -970,8 +986,14 @@ impl TlsTransport {
         let mut tmp = vec![0u8; 8192];
         let tx_for_pong = tx.clone();
         let established_at = tokio::time::Instant::now();
+        let mut consecutive_rejected = 0u32;
+        let mut retired_at: Option<tokio::time::Instant> = None;
         'connection: loop {
-            let deadline = lifecycle.next_deadline(*activity_rx.borrow(), established_at);
+            let last_activity = *activity_rx.borrow();
+            let deadline = match retired_at {
+                None => lifecycle.next_deadline(last_activity, established_at),
+                Some(retired_at) => lifecycle.drain_deadline(last_activity, retired_at),
+            };
             let read = tokio::select! {
                 read = reader.read(&mut tmp) => Some(read),
                 changed = activity_rx.changed() => {
@@ -982,8 +1004,27 @@ impl TlsTransport {
                 }
                 _ = writer_done_rx.changed() => break 'connection,
                 _ = tokio::time::sleep_until(deadline) => {
-                    debug!(destination = %remote_addr, "TLS connection lifecycle deadline reached");
-                    break 'connection;
+                    if retired_at.is_some() {
+                        debug!(destination = %remote_addr, "retired TLS connection is quiet; closing");
+                        break 'connection;
+                    }
+                    // Idle or age limit: stop offering this connection for
+                    // new work, but let what is already on it finish. An
+                    // abrupt close here lost in-flight requests and
+                    // responses, which TLS never retransmits.
+                    debug!(destination = %remote_addr, "TLS connection lifecycle deadline reached; retiring");
+                    let mut connections_guard = connections.lock().await;
+                    if connections_guard
+                        .get(&key)
+                        .is_some_and(|record| record.generation == generation)
+                    {
+                        if let Some(record) = connections_guard.remove(&key) {
+                            connections_guard.insert(key.retired(generation), record);
+                        }
+                    }
+                    drop(connections_guard);
+                    retired_at = Some(tokio::time::Instant::now());
+                    None
                 }
             };
             let Some(read) = read else {
@@ -1030,7 +1071,29 @@ impl TlsTransport {
                             None => {}
                         }
                         match try_parse_one(&mut buffer) {
-                            Ok(Some((message, raw_bytes))) => {
+                            Ok(Some(TlsInboundFrame::Rejected(raw_bytes))) => {
+                                consecutive_rejected += 1;
+                                if consecutive_rejected
+                                    > crate::transport::stream_reject::MAX_CONSECUTIVE_REJECTED_MESSAGES
+                                {
+                                    warn!(
+                                        source = %remote_addr,
+                                        "TLS peer sent only malformed SIP messages; closing flow"
+                                    );
+                                    break 'connection;
+                                }
+                                if let Some(response) =
+                                    crate::transport::stream_reject::bad_request_for_unparsed(
+                                        &raw_bytes,
+                                    )
+                                {
+                                    // Best effort: a full writer queue drops
+                                    // the 400, never the connection.
+                                    let _ = tx_for_pong.try_send(response);
+                                }
+                            }
+                            Ok(Some(TlsInboundFrame::Message(message, raw_bytes))) => {
+                                consecutive_rejected = 0;
                                 if event_tx
                                     .try_send(TransportEvent::MessageReceived {
                                         message,
@@ -1080,6 +1143,7 @@ impl TlsTransport {
         {
             let mut connections_guard = connections.lock().await;
             remove_tls_connection_if_generation(&mut connections_guard, &key, generation);
+            connections_guard.remove(&key.retired(generation));
         }
         let _ = send_control_event(
             &control_event_tx,
@@ -1380,12 +1444,17 @@ fn select_tls_sender(
     prefer_inbound: bool,
 ) -> Result<Option<mpsc::Sender<Bytes>>> {
     if prefer_inbound {
-        if let Some(record) = connections.iter().find_map(|(key, record)| {
-            (key.remote_addr == outbound_key.remote_addr
-                && key.direction == ConnectionDirection::Inbound
-                && !record.sender.is_closed())
-            .then_some(record)
-        }) {
+        let inbound = |retired: bool| {
+            connections.iter().find_map(|(key, record)| {
+                (key.remote_addr == outbound_key.remote_addr
+                    && key.direction == ConnectionDirection::Inbound
+                    && key.retired.is_some() == retired
+                    && !record.sender.is_closed())
+                .then_some(record)
+            })
+        };
+        // A retired inbound connection is used only when no live one exists.
+        if let Some(record) = inbound(false).or_else(|| inbound(true)) {
             return Ok(Some(record.sender.clone()));
         }
 
@@ -1395,6 +1464,7 @@ fn select_tls_sender(
         let mut outbound = connections.iter().filter(|(key, record)| {
             key.remote_addr == outbound_key.remote_addr
                 && key.direction == ConnectionDirection::Outbound
+                && key.retired.is_none()
                 && !record.sender.is_closed()
         });
         let first = outbound.next().map(|(_, record)| record.sender.clone());
@@ -1637,7 +1707,9 @@ impl Transport for TlsTransport {
                 .map(|record| record.flow_id);
         }
         let mut matches = connections.iter().filter(|(key, record)| {
-            key.remote_addr == route.destination && !record.sender.is_closed()
+            key.remote_addr == route.destination
+                && key.retired.is_none()
+                && !record.sender.is_closed()
         });
         let first = matches.next().map(|(_, record)| record.flow_id)?;
         matches.next().is_none().then_some(first)
@@ -1668,7 +1740,9 @@ impl Transport for TlsTransport {
                 .map(|record| record.flow_id);
         }
         let mut matches = connections.iter().filter(|(key, record)| {
-            key.remote_addr == route.destination && !record.sender.is_closed()
+            key.remote_addr == route.destination
+                && key.retired.is_none()
+                && !record.sender.is_closed()
         });
         let first = matches.next().map(|(_, record)| record.flow_id)?;
         matches.next().is_none().then_some(first)
@@ -1839,6 +1913,114 @@ mod auth_boundary_tests {
                 ..
             }
         ));
+
+        client.close().await.unwrap();
+        server.close().await.unwrap();
+    }
+
+    fn h4_request(call_id: &str) -> rvoip_sip_core::Request {
+        SimpleRequestBuilder::new(Method::Options, "sips:service@localhost")
+            .unwrap()
+            .from("alice", "sips:alice@localhost", Some("tag"))
+            .to("service", "sips:service@localhost", None)
+            .call_id(call_id)
+            .cseq(1)
+            .build()
+    }
+
+    async fn h4_next_message(
+        events: &mut mpsc::Receiver<TransportEvent>,
+    ) -> Option<(Message, SocketAddr, TransportFlowId)> {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), events.recv()).await {
+                Ok(Some(TransportEvent::MessageReceived {
+                    message,
+                    source,
+                    flow_id: Some(flow_id),
+                    ..
+                })) => return Some((message, source, flow_id)),
+                Ok(Some(_)) => continue,
+                _ => return None,
+            }
+        }
+    }
+
+    /// H4: a connection that reaches its age limit while a transaction is
+    /// still open on it must finish that transaction, and must not be picked
+    /// for the next one.
+    #[tokio::test]
+    async fn h4_aged_tls_connection_finishes_open_work_and_takes_no_new_work() {
+        let (_directory, cert_path, key_path) = write_test_certificate();
+        let client_config = TlsClientConfig {
+            extra_ca_path: Some(cert_path.clone()),
+            ..TlsClientConfig::default()
+        };
+        let (server, mut server_events) = TlsTransport::bind_with_client_config(
+            "127.0.0.1:0".parse().unwrap(),
+            &cert_path,
+            &key_path,
+            None,
+            client_config.clone(),
+        )
+        .await
+        .unwrap();
+        let destination = server.local_addr().unwrap();
+        let (mut client, mut client_events) =
+            TlsTransport::client_only("127.0.0.1:0".parse().unwrap(), None, client_config)
+                .await
+                .unwrap();
+        // The age limit is 3,600 s in production; 400 ms here.
+        client.lifecycle.authentication_lifetime = Duration::from_millis(400);
+        let route = TransportRoute::new(destination)
+            .with_transport_type(TransportType::Tls)
+            .with_authority(TransportAuthority::dns("localhost").unwrap());
+
+        let first = h4_request("h4-first");
+        client
+            .send_message_on_route(Message::Request(first.clone()), route.clone())
+            .await
+            .unwrap();
+        let (_, source, first_flow) = h4_next_message(&mut server_events)
+            .await
+            .expect("first request reaches the server");
+
+        // The transaction is still open when the connection ages out.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+
+        let response =
+            SimpleResponseBuilder::response_from_request(&first, StatusCode::Ok, Some("OK"))
+                .build();
+        let answered = server
+            .send_message_via(
+                Message::Response(response),
+                TransportRoute::new(source)
+                    .with_transport_type(TransportType::Tls)
+                    .with_flow_id(first_flow),
+            )
+            .await;
+        let delivered = match answered {
+            Ok(()) => matches!(
+                h4_next_message(&mut client_events).await,
+                Some((Message::Response(_), _, _))
+            ),
+            Err(_) => false,
+        };
+        assert!(
+            delivered,
+            "the response to a request sent before the age limit was lost with the connection"
+        );
+
+        client
+            .send_message_on_route(Message::Request(h4_request("h4-second")), route)
+            .await
+            .unwrap();
+        let (_, _, second_flow) = h4_next_message(&mut server_events)
+            .await
+            .expect("second request reaches the server");
+        assert_ne!(
+            first_flow, second_flow,
+            "a connection past its age limit must not carry a new transaction"
+        );
 
         client.close().await.unwrap();
         server.close().await.unwrap();
@@ -2309,6 +2491,10 @@ enum KeepAliveFrame {
 /// functions panic. Installing `ring` here keeps provider selection at the TLS
 /// transport boundary. If another subsystem already selected a provider, the
 /// failed installation is harmless and the established process default wins.
+// The vendored rustls deprecates the process-default-provider entry points
+// in favour of `builder_with_provider()`. This transport deliberately uses
+// the process default (`ensure_rustls_crypto_provider`), so the calls stay.
+#[allow(deprecated)]
 fn ensure_rustls_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
@@ -2330,6 +2516,10 @@ fn try_consume_keepalive_frame(buffer: &mut BytesMut) -> Option<KeepAliveFrame> 
 }
 
 /// Build the inbound rustls server configuration shared by SIP TLS and WSS.
+// The vendored rustls deprecates the process-default-provider entry points
+// in favour of `builder_with_provider()`. This transport deliberately uses
+// the process default (`ensure_rustls_crypto_provider`), so the calls stay.
+#[allow(deprecated)]
 pub(crate) fn build_server_config(
     cert_path: &Path,
     key_path: &Path,
@@ -2418,6 +2608,10 @@ pub(crate) fn verified_peer_metadata(
 /// any cert that fails standard validation. Optional extras: an extra
 /// CA bundle (added to the same root store) and an insecure-skip mode
 /// (dev only — accepts any cert without identity verification).
+// The vendored rustls deprecates the process-default-provider entry points
+// in favour of `builder_with_provider()`. This transport deliberately uses
+// the process default (`ensure_rustls_crypto_provider`), so the calls stay.
+#[allow(deprecated)]
 pub(crate) fn build_client_config(cfg: &TlsClientConfig) -> Result<ClientConfig> {
     ensure_rustls_crypto_provider();
     if cfg.client_cert_path.is_some() ^ cfg.client_key_path.is_some() {
@@ -2664,7 +2858,7 @@ pub(crate) fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
 /// over-limit framing. Mirrors
 /// `transport::tcp::connection::TcpConnection::try_parse_message` so TLS
 /// framing matches TCP's behaviour exactly.
-fn try_parse_one(buffer: &mut BytesMut) -> Result<Option<(rvoip_sip_core::Message, bytes::Bytes)>> {
+fn try_parse_one(buffer: &mut BytesMut) -> Result<Option<TlsInboundFrame>> {
     if buffer.is_empty() {
         return Ok(None);
     }
@@ -2673,11 +2867,28 @@ fn try_parse_one(buffer: &mut BytesMut) -> Result<Option<(rvoip_sip_core::Messag
         Ok(SipFrameStatus::Incomplete { .. }) => return Ok(None),
         Ok(SipFrameStatus::Complete(frame)) => frame,
         Err(error) => {
-            warn!(
-                error_class = error.class(),
-                "Rejecting malformed SIP TLS frame"
-            );
-            return Err(Error::ParseError(error.to_string()));
+            match recover_stream_frame_after_syntax_error(buffer, error) {
+                // A bad header line, but exactly one sound Content-Length:
+                // the message end is known. Consume this one message and
+                // report it as rejected; the stream stays in sync.
+                Some(SipFrameStatus::Complete(frame)) => {
+                    warn!(
+                        error_class = error.class(),
+                        "Rejecting malformed SIP TLS message"
+                    );
+                    let raw_bytes = bytes::Bytes::copy_from_slice(&buffer[..frame.total_bytes]);
+                    buffer.advance(frame.total_bytes);
+                    return Ok(Some(TlsInboundFrame::Rejected(raw_bytes)));
+                }
+                Some(SipFrameStatus::Incomplete { .. }) => return Ok(None),
+                None => {
+                    warn!(
+                        error_class = error.class(),
+                        "Rejecting malformed SIP TLS frame"
+                    );
+                    return Err(Error::ParseError(error.to_string()));
+                }
+            }
         }
     };
 
@@ -2688,18 +2899,30 @@ fn try_parse_one(buffer: &mut BytesMut) -> Result<Option<(rvoip_sip_core::Messag
     match rvoip_sip_core::parse_message(&raw_bytes) {
         Ok(message) => {
             buffer.advance(frame.total_bytes);
-            Ok(Some((message, raw_bytes)))
+            Ok(Some(TlsInboundFrame::Message(message, raw_bytes)))
         }
         Err(_) => {
+            // The frame is intact, so the end of this message is known and
+            // the stream is still in sync: consume exactly this message and
+            // let the caller answer 400 instead of closing the connection.
             warn!(
                 error_class = "sip-syntax",
                 "Rejecting malformed SIP TLS message"
             );
-            Err(Error::ParseError(
-                "SIP parser rejected framed TLS message".to_string(),
-            ))
+            buffer.advance(frame.total_bytes);
+            Ok(Some(TlsInboundFrame::Rejected(raw_bytes)))
         }
     }
+}
+
+/// One complete frame taken off a TLS stream.
+#[derive(Debug)]
+enum TlsInboundFrame {
+    /// A parsed SIP message and its exact wire bytes.
+    Message(rvoip_sip_core::Message, bytes::Bytes),
+    /// A message whose framing was intact but which the SIP parser
+    /// rejected. Its bytes are already consumed.
+    Rejected(bytes::Bytes),
 }
 
 #[cfg(test)]
@@ -2720,9 +2943,10 @@ mod inbound_framing_tests {
         for header in [b"l: 4".as_slice(), b"Content-Length \t : 4".as_slice()] {
             let message = minimal_request(header, b"body");
             let mut buffer = BytesMut::from(message.as_slice());
-            let (parsed, raw) = try_parse_one(&mut buffer)
-                .unwrap()
-                .expect("Content-Length frame");
+            let Some(TlsInboundFrame::Message(parsed, raw)) = try_parse_one(&mut buffer).unwrap()
+            else {
+                panic!("Content-Length frame");
+            };
             assert!(buffer.is_empty());
             assert_eq!(raw.as_ref(), message);
             let rvoip_sip_core::Message::Request(request) = parsed else {
@@ -2772,6 +2996,40 @@ mod inbound_framing_tests {
             );
             assert_eq!(buffer.as_ref(), original);
         }
+    }
+
+    /// S6: a message whose end is known (framing intact) but which the SIP
+    /// parser rejects must not be a connection-fatal error, and the next
+    /// message on the stream must still parse.
+    #[test]
+    fn s6_tls_framed_but_unparseable_message_does_not_poison_the_stream() {
+        use crate::transport::stream_reject::fixtures::{BAD_REQUEST, VALID_REQUEST};
+        let mut bytes = BAD_REQUEST.to_vec();
+        bytes.extend_from_slice(VALID_REQUEST);
+        let mut buffer = BytesMut::from(bytes.as_slice());
+
+        let first = try_parse_one(&mut buffer);
+        assert!(
+            first.is_ok(),
+            "a framed but unparseable message must not close the connection: {first:?}"
+        );
+        let Ok(Some(TlsInboundFrame::Rejected(rejected))) = first else {
+            panic!("the bad message is reported as rejected");
+        };
+        assert_eq!(rejected.as_ref(), BAD_REQUEST);
+        let reply = crate::transport::stream_reject::bad_request_for_unparsed(&rejected)
+            .expect("400 for the rejected request");
+        assert!(reply.starts_with(b"SIP/2.0 400 "));
+        assert_eq!(
+            buffer.as_ref(),
+            VALID_REQUEST,
+            "exactly the bad message is consumed"
+        );
+        assert!(matches!(
+            try_parse_one(&mut buffer),
+            Ok(Some(TlsInboundFrame::Message(..)))
+        ));
+        assert!(buffer.is_empty());
     }
 
     #[test]

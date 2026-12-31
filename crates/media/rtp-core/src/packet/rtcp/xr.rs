@@ -134,7 +134,6 @@ pub fn parse_xr(buf: &mut impl Buf) -> Result<RtcpExtendedReport> {
 
         // Get block type
         let block_type_byte = buf.get_u8();
-        let block_type = RtcpXrBlockType::try_from(block_type_byte)?;
 
         // Skip reserved byte
         buf.advance(1);
@@ -148,6 +147,12 @@ pub fn parse_xr(buf: &mut impl Buf) -> Result<RtcpExtendedReport> {
                 available: buf.remaining(),
             });
         }
+
+        // RFC 3611 §3: a block of an unknown type is skipped by its length.
+        let Ok(block_type) = RtcpXrBlockType::try_from(block_type_byte) else {
+            buf.advance(block_length);
+            continue;
+        };
 
         // Parse specific block based on type
         let block = match block_type {
@@ -901,6 +906,24 @@ impl VoipMetricsBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LOW: an XR block of a type this stack does not know is skipped by
+    /// its length (RFC 3611 §3); the blocks after it are still read.
+    #[test]
+    fn low_an_unknown_xr_block_is_skipped_by_its_length() {
+        let mut bytes = vec![0x11, 0x22, 0x33, 0x44];
+        // Block type 99, one word of content.
+        bytes.extend([99, 0, 0, 1, 0xde, 0xad, 0xbe, 0xef]);
+        // Receiver reference time block: type 4, two words.
+        bytes.extend([4, 0, 0, 2, 0x12, 0x34, 0x56, 0x78, 0xab, 0xcd, 0xef, 0x01]);
+        let xr = parse_xr(&mut &bytes[..]).expect("an unknown block is not an error");
+        assert_eq!(xr.ssrc, 0x1122_3344);
+        assert_eq!(xr.blocks.len(), 1);
+        assert_eq!(
+            xr.blocks[0].block_type(),
+            RtcpXrBlockType::ReceiverReferenceTimes
+        );
+    }
 
     #[test]
     fn test_receiver_reference_time_block() {

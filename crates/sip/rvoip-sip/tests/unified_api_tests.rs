@@ -2,6 +2,10 @@
 //!
 //! These tests demonstrate the unified coordinator API usage
 
+// The vendored rustls deprecates its process-default-provider entry points;
+// this test uses the process default on purpose, as the transport does.
+#![allow(deprecated)]
+
 use rvoip_sip::api::unified::{Config, SipContactMode, SipTlsMode, UnifiedCoordinator};
 use rvoip_sip::state_table::types::SessionId;
 use rvoip_sip::types::CallState;

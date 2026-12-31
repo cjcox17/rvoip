@@ -352,6 +352,20 @@ impl DialogManager {
             }
         }
 
+        // RFC 3261 section 13.3.1.4: a 2xx to INVITE should list the methods
+        // the dialog accepts.
+        if original_request.method() == Method::Invite
+            && (200..300).contains(&status_code)
+            && !response
+                .headers
+                .iter()
+                .any(|header| matches!(header, TypedHeader::Allow(_)))
+        {
+            response.headers.push(TypedHeader::Allow(
+                crate::transaction::utils::response_builders::allow_header(),
+            ));
+        }
+
         // Reject malformed custom reasons, bodies, and headers before the
         // response reaches transaction-core. Transaction-core validates again
         // at its wire boundary; this earlier pass keeps zero-wire input

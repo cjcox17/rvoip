@@ -50,6 +50,61 @@ const MEDIA_CREATE_OWNED_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 const MEDIA_AUDIO_OWNED_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 const MEDIA_RESOURCE_RELEASE_TIMEOUT: Duration = Duration::from_secs(12);
 
+/// What the application knows about one leg's peer, by session. Nothing is
+/// set by default, and a leg without an entry behaves as it always did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LegPeerPolicy {
+    /// The leg faces the public internet (a carrier trunk, or an endpoint
+    /// that is not behind NAT). On such a leg an SDP connection address
+    /// that is private, loopback, link-local or otherwise not globally
+    /// routable is refused (`SDPNegotiationFailed`, answered 488). Never set
+    /// it for a leg whose endpoints may sit behind NAT: they legitimately
+    /// signal private addresses.
+    pub public_leg: bool,
+    /// IP addresses the signalling edge observed this peer at (the source
+    /// of its REGISTER or INVITE). Plain RTP latches only to the signalled
+    /// address or one of these.
+    pub observed_peer_ips: Vec<IpAddr>,
+    /// Plain RTP on this leg may latch to the first sender, whatever
+    /// address was signalled: for a peer known to send media from an
+    /// address other than its SDP `c=` (some carriers), when the operator
+    /// accepts that. Off by default.
+    pub latch_any_source: bool,
+}
+
+/// Decides an inbound leg's [`LegPeerPolicy`] from its initial INVITE, as
+/// received (empty when the bytes were not kept). It is called once, on the
+/// path that admits the INVITE, before the session exists: the policy is in
+/// force before the application hears of the call and before any SDP is
+/// negotiated or answered, so it cannot lose a race with an answer. `None`
+/// leaves the leg without a policy.
+pub type InboundLegPeerPolicy =
+    std::sync::Arc<dyn Fn(&[u8]) -> Option<LegPeerPolicy> + Send + Sync>;
+
+static LEG_PEER_POLICIES: std::sync::LazyLock<DashMap<SessionId, LegPeerPolicy>> =
+    std::sync::LazyLock::new(DashMap::new);
+
+/// Set the peer policy of a leg. Call it before the leg's SDP is
+/// negotiated: for an inbound call before accepting it, for an outbound
+/// call as soon as the session exists. The entry is dropped when the
+/// session is removed from the session store (every way a session ends),
+/// not with its media: a leg that is renegotiated keeps its policy.
+pub fn set_leg_peer_policy(session_id: &SessionId, policy: LegPeerPolicy) {
+    LEG_PEER_POLICIES.insert(session_id.clone(), policy);
+}
+
+/// The peer policy set for a leg, if any.
+pub fn leg_peer_policy(session_id: &SessionId) -> Option<LegPeerPolicy> {
+    LEG_PEER_POLICIES
+        .get(session_id)
+        .map(|entry| entry.value().clone())
+}
+
+/// Forget a leg's peer policy.
+pub fn clear_leg_peer_policy(session_id: &SessionId) {
+    LEG_PEER_POLICIES.remove(session_id);
+}
+
 static SRTP_DIAGNOSTICS: AtomicU8 = AtomicU8::new(DIAG_OFF);
 static MEDIA_SDP_DIAGNOSTICS: AtomicU8 = AtomicU8::new(DIAG_OFF);
 
@@ -244,6 +299,22 @@ fn answer_direction_for_offer(
         rvoip_sip_core::MediaDirection::RecvOnly => crate::types::MediaDirection::SendOnly,
         rvoip_sip_core::MediaDirection::Inactive => crate::types::MediaDirection::Inactive,
     }
+}
+
+/// Packet time this endpoint sends Opus with, in milliseconds (`a=ptime`).
+const OPUS_PTIME_MS: u32 = 20;
+
+/// RFC 3264 §8.4: an SDP without ICE whose connection address is
+/// unspecified (`0.0.0.0`, `::`) puts the stream on hold whatever its
+/// direction attribute says: the peer names no address to receive at.
+fn held_direction(
+    direction: Option<rvoip_sip_core::MediaDirection>,
+) -> Option<rvoip_sip_core::MediaDirection> {
+    use rvoip_sip_core::MediaDirection as Direction;
+    Some(match direction.unwrap_or(Direction::SendRecv) {
+        Direction::SendRecv | Direction::SendOnly => Direction::SendOnly,
+        Direction::RecvOnly | Direction::Inactive => Direction::Inactive,
+    })
 }
 
 fn local_direction_from_remote_answer(
@@ -1566,6 +1637,8 @@ pub struct MediaAdapter {
     dtls_provider: crate::DtlsProvider,
     #[cfg(feature = "dtls-srtp")]
     pub(crate) inbound_leg_media: Option<crate::InboundLegMedia>,
+    /// [`crate::api::unified::Config::inbound_leg_peer_policy`].
+    pub(crate) inbound_leg_peer_policy: Option<InboundLegPeerPolicy>,
 
     /// Per-negotiation certificate identity retained until the exact SIP
     /// answer/ACK commit boundary starts the handshake.
@@ -1757,6 +1830,7 @@ impl MediaAdapter {
             dtls_provider: crate::DtlsProvider::default(),
             #[cfg(feature = "dtls-srtp")]
             inbound_leg_media: None,
+            inbound_leg_peer_policy: None,
             #[cfg(feature = "dtls-srtp")]
             pending_dtls_identities: Arc::new(DashMap::new()),
             #[cfg(feature = "dtls-srtp")]
@@ -3026,6 +3100,11 @@ impl MediaAdapter {
         let (remote_ip, remote_port) = self.parse_sdp_connection(remote_sdp)?;
         let parsed_answer = SdpSession::from_str(remote_sdp)
             .map_err(|_| bounded_sdp_failure("remote-answer", "syntax"))?;
+        let remote_hold_placeholder =
+            self.check_remote_connection(&session_id, &parsed_answer, remote_ip, remote_port)?;
+        let negotiated_remote_addr = self
+            .negotiated_remote_addr(&session_id, remote_ip, remote_port, remote_hold_placeholder)
+            .await;
         #[cfg(feature = "dtls-srtp")]
         if self.inbound_leg_media.is_some() {
             self.leg_accepts_plain(
@@ -3054,7 +3133,11 @@ impl MediaAdapter {
         }
         let (payload_type, negotiated_codec, clock_rate, channels) =
             validate_uac_audio_answer(&parsed_offer, &parsed_answer, self.g729_annex_b)?;
-        let answer_direction = audio_direction(&parsed_answer);
+        let answer_direction = if remote_hold_placeholder {
+            held_direction(audio_direction(&parsed_answer))
+        } else {
+            audio_direction(&parsed_answer)
+        };
         let srtp_diagnostics = srtp_diagnostics_enabled();
         if sdp_diagnostics_enabled() {
             emit_sdp_diag(SdpDiagnostic::RemoteAnswer);
@@ -3246,7 +3329,7 @@ impl MediaAdapter {
         };
         let config = NegotiatedConfig {
             local_addr: SocketAddr::new(self.local_ip, local_port),
-            remote_addr: SocketAddr::new(remote_ip, remote_port),
+            remote_addr: negotiated_remote_addr,
             codec: negotiated_codec,
             payload_type,
             clock_rate,
@@ -3568,6 +3651,11 @@ impl MediaAdapter {
         let parsed_offer = SdpSession::from_str(remote_sdp)
             .map_err(|_| bounded_sdp_failure("remote-offer", "syntax"))?;
         let (remote_ip, remote_port) = self.parse_sdp_connection(remote_sdp)?;
+        let remote_hold_placeholder =
+            self.check_remote_connection(&session_id, &parsed_offer, remote_ip, remote_port)?;
+        let negotiated_remote_addr = self
+            .negotiated_remote_addr(&session_id, remote_ip, remote_port, remote_hold_placeholder)
+            .await;
         // ICE (RFC 8839): honor the peer's offer when policy allows. A
         // detected mismatch means a middlebox rewrote the SDP after the
         // peer built it; ICE stands down for this call rather than fighting
@@ -3786,7 +3874,7 @@ impl MediaAdapter {
             )?;
             let config = NegotiatedConfig {
                 local_addr: SocketAddr::new(advertised_ip, 0),
-                remote_addr: SocketAddr::new(remote_ip, remote_port),
+                remote_addr: negotiated_remote_addr,
                 codec: "PCMU".to_string(),
                 payload_type: 0,
                 clock_rate: 8_000,
@@ -3840,7 +3928,11 @@ impl MediaAdapter {
             negotiated_payload_type,
             negotiated_annex_b,
         )?;
-        let offered_direction = audio_direction(&parsed_offer);
+        let offered_direction = if remote_hold_placeholder {
+            held_direction(audio_direction(&parsed_offer))
+        } else {
+            audio_direction(&parsed_offer)
+        };
         let answer_direction = answer_direction_for_offer(&offered_direction);
 
         // Validate the exact lower owner without mutating it. The generated
@@ -3891,7 +3983,12 @@ impl MediaAdapter {
             .map(|sa| sa.port())
             .unwrap_or(local_port);
         let answer_transport = if dtls_in_play {
-            "UDP/TLS/RTP/SAVP"
+            // RFC 3264 §6.1: the answer carries the offered profile.
+            if offered_transport.eq_ignore_ascii_case("UDP/TLS/RTP/SAVPF") {
+                "UDP/TLS/RTP/SAVPF"
+            } else {
+                "UDP/TLS/RTP/SAVP"
+            }
         } else if answer_attr.is_some() {
             "RTP/SAVP"
         } else {
@@ -4052,6 +4149,11 @@ impl MediaAdapter {
         if let Some(attr) = answer_attr {
             media_builder = media_builder.crypto_attribute(attr);
         }
+        // H6: Opus is sent in 20 ms packets, and input of any legal frame
+        // length is re-framed to that; say so (RFC 7587 §6.1).
+        if negotiated_codec.eq_ignore_ascii_case("opus") {
+            media_builder = media_builder.attribute("ptime", Some(OPUS_PTIME_MS.to_string()));
+        }
         let session = media_builder
             .attribute(direction_attribute(answer_direction), None::<String>)
             .done()
@@ -4062,7 +4164,7 @@ impl MediaAdapter {
 
         let config = NegotiatedConfig {
             local_addr: SocketAddr::new(self.local_ip, local_port),
-            remote_addr: SocketAddr::new(remote_ip, remote_port),
+            remote_addr: negotiated_remote_addr,
             codec: negotiated_codec,
             payload_type: negotiated_payload_type,
             clock_rate,
@@ -4266,17 +4368,19 @@ impl MediaAdapter {
         let Some(diagnostics) = self.controller.media_diagnostics(dialog_id).await else {
             return;
         };
-        let Some(failure) = diagnostics.dtls.and_then(|dtls| dtls.failure) else {
-            return;
-        };
         use crate::api::events::MediaSecurityFailure;
-        let reason = match failure {
-            rvoip_media_core::relay::DtlsFailure::Timeout => MediaSecurityFailure::Timeout,
-            rvoip_media_core::relay::DtlsFailure::Handshake => MediaSecurityFailure::Handshake,
-            rvoip_media_core::relay::DtlsFailure::FingerprintMismatch => {
+        // H8: a handshake that failed before the transport recorded why
+        // (no usable role or profile) still left the call without keys, so
+        // it is reported too.
+        let reason = match diagnostics.dtls.and_then(|dtls| dtls.failure) {
+            Some(rvoip_media_core::relay::DtlsFailure::Timeout) => MediaSecurityFailure::Timeout,
+            Some(rvoip_media_core::relay::DtlsFailure::Handshake) => {
+                MediaSecurityFailure::Handshake
+            }
+            Some(rvoip_media_core::relay::DtlsFailure::FingerprintMismatch) => {
                 MediaSecurityFailure::FingerprintMismatch
             }
-            rvoip_media_core::relay::DtlsFailure::Setup => MediaSecurityFailure::Setup,
+            Some(rvoip_media_core::relay::DtlsFailure::Setup) | None => MediaSecurityFailure::Setup,
         };
         tracing::warn!(
             session = %handle.session_id().0,
@@ -4330,6 +4434,14 @@ impl MediaAdapter {
         let identity =
             identity.with_provider(plan.provider, plan.expected_remote_fingerprint_sha256);
         let timeout = Duration::from_secs(10);
+        // S7: with ICE in play DTLS is taken only from the nominated address.
+        if let Err(error) = self
+            .controller
+            .set_dtls_ice_only(dialog_id, self.ice.is_active(handle.session_id()))
+            .await
+        {
+            tracing::debug!("DTLS source restriction not applied: {error}");
+        }
         let result = if rehandshake {
             self.controller
                 .run_dtls_rehandshake_and_install(
@@ -4517,6 +4629,32 @@ impl MediaAdapter {
                 ));
             }
 
+            // S3: the addresses the edge observed this peer at may win the
+            // plain-RTP latch next to the signalled one.
+            if let Some(policy) = leg_peer_policy(&session_id) {
+                if let Err(error) = self
+                    .controller
+                    .set_trusted_source_ips(&dialog_id, policy.observed_peer_ips)
+                    .await
+                {
+                    tracing::debug!(
+                        session = %session_id.0,
+                        "observed peer addresses not applied: {error}"
+                    );
+                }
+                if policy.latch_any_source {
+                    if let Err(error) = self
+                        .controller
+                        .set_initial_latch_any_source(&dialog_id, true)
+                        .await
+                    {
+                        tracing::debug!(
+                            session = %session_id.0,
+                            "any-source latch not applied: {error}"
+                        );
+                    }
+                }
+            }
             self.controller
                 .establish_media_flow(&dialog_id, remote_addr)
                 .await
@@ -6045,6 +6183,12 @@ impl MediaAdapter {
         for attr in crypto_attrs {
             media_builder = media_builder.crypto_attribute(attr);
         }
+        if format_pts
+            .iter()
+            .any(|pt| rtpmap_for_pt(*pt).is_some_and(|rtpmap| rtpmap.starts_with("opus/")))
+        {
+            media_builder = media_builder.attribute("ptime", Some(OPUS_PTIME_MS.to_string()));
+        }
         let session = media_builder
             .attribute(direction_attribute(direction), None::<String>)
             .done()
@@ -6123,11 +6267,9 @@ impl MediaAdapter {
                         );
                     }
                 }
-                tracing::info!(
-                    "📢 Published DtmfReceived digit='{}' for session {}",
-                    notification.digit,
-                    sid.0
-                );
+                // The digit itself is never logged: digits are PINs and
+                // card numbers.
+                tracing::debug!("Published DtmfReceived for session {}", sid.0);
             }
             tracing::debug!(
                 "DTMF bridge task exited for session {} (dialog {})",
@@ -6458,9 +6600,8 @@ impl MediaAdapter {
             ));
         }
 
-        tracing::info!(
-            "☎️  Queued DTMF '{}' for session {} (dialog {}, duration={}ms)",
-            digit,
+        tracing::debug!(
+            "Queued a DTMF digit for session {} (dialog {}, duration={}ms)",
             handle.session_id().0,
             exact.dialog_id,
             duration_ms
@@ -6981,6 +7122,76 @@ impl MediaAdapter {
     ///
     /// Per RFC 8866 §5.7 the m-section's own `c=` line (if present)
     /// overrides the session-level `c=`. We honour that.
+    /// Decide whether the peer's audio connection address can be used.
+    /// Returns `true` when it is the hold placeholder (see
+    /// [`held_direction`]): the stream is then on hold and media must not be
+    /// pointed at it.
+    ///
+    /// - `m=audio 0` is a disabled stream (RFC 3264 §5.1, §6) and is never
+    ///   negotiated as live.
+    /// - With ICE the `c=` line is only a default (often the RFC 8840
+    ///   placeholder); connectivity checks decide, so nothing below applies.
+    /// - An address of a family this leg cannot send to is refused.
+    /// - On a leg flagged public ([`LegPeerPolicy::public_leg`]) an address
+    ///   that is not globally routable is refused.
+    fn check_remote_connection(
+        &self,
+        session_id: &SessionId,
+        remote: &SdpSession,
+        ip: IpAddr,
+        port: u16,
+    ) -> Result<bool> {
+        if port == 0 {
+            return Err(SessionError::SDPNegotiationFailed(
+                "the peer's audio stream is disabled (port 0)".to_string(),
+            ));
+        }
+        if crate::adapters::ice_adapter::extract_remote_ice(remote).is_some() {
+            return Ok(false);
+        }
+        if ip.is_unspecified() {
+            return Ok(true);
+        }
+        if ip.is_ipv4() != self.local_ip.is_ipv4() {
+            return Err(SessionError::SDPNegotiationFailed(
+                "the peer's connection address family is not usable on this leg".to_string(),
+            ));
+        }
+        if leg_peer_policy(session_id).is_some_and(|policy| policy.public_leg)
+            && !rvoip_rtp_core::transport::is_globally_routable_ip(ip)
+        {
+            return Err(SessionError::SDPNegotiationFailed(
+                "the peer's connection address is not routable on a public leg".to_string(),
+            ));
+        }
+        Ok(false)
+    }
+
+    /// The address media goes to for a peer whose SDP named `ip:port`. A
+    /// hold placeholder keeps the address the leg already sends to, if any.
+    async fn negotiated_remote_addr(
+        &self,
+        session_id: &SessionId,
+        ip: IpAddr,
+        port: u16,
+        placeholder: bool,
+    ) -> SocketAddr {
+        if placeholder {
+            if let Some(media) = self.current_media(session_id) {
+                if let Some(previous) = self
+                    .controller
+                    .get_session_info(&media.dialog_id)
+                    .await
+                    .and_then(|info| info.config.remote_addr)
+                    .filter(|previous| !previous.ip().is_unspecified())
+                {
+                    return previous;
+                }
+            }
+        }
+        SocketAddr::new(ip, port)
+    }
+
     fn parse_sdp_connection(&self, sdp: &str) -> Result<(IpAddr, u16)> {
         let session = SdpSession::from_str(sdp)
             .map_err(|_| bounded_sdp_failure("connection-extract", "syntax"))?;
@@ -7159,6 +7370,7 @@ impl Clone for MediaAdapter {
             dtls_provider: self.dtls_provider,
             #[cfg(feature = "dtls-srtp")]
             inbound_leg_media: self.inbound_leg_media.clone(),
+            inbound_leg_peer_policy: self.inbound_leg_peer_policy.clone(),
             #[cfg(feature = "dtls-srtp")]
             pending_dtls_identities: self.pending_dtls_identities.clone(),
             #[cfg(feature = "dtls-srtp")]
@@ -8556,6 +8768,224 @@ mod sdp_format_tests {
         adapter.set_dtls_srtp_policy(true);
         adapter.set_ice_policy(crate::adapters::ice_adapter::SipIcePolicy::Full);
         adapter.set_accept_plain_rtp_offers(true);
+    }
+
+    async fn s8_leg(
+        name: &str,
+        base_port: u16,
+    ) -> (
+        MediaAdapter,
+        Arc<rvoip_media_core::relay::controller::MediaSessionController>,
+        SessionId,
+    ) {
+        let controller =
+            Arc::new(rvoip_media_core::relay::controller::MediaSessionController::new());
+        let store = Arc::new(SessionStore::new());
+        let session_id = SessionId(name.to_string());
+        store
+            .create_session(
+                session_id.clone(),
+                crate::state_table::types::Role::UAS,
+                false,
+            )
+            .await
+            .expect("create session");
+        let mut adapter = MediaAdapter::new(
+            controller.clone(),
+            store,
+            "127.0.0.1".parse().unwrap(),
+            base_port,
+            base_port + 100,
+        );
+        adapter.set_offered_codecs(vec![0, 101]);
+        adapter
+            .start_session(&session_id)
+            .await
+            .expect("start session");
+        (adapter, controller, session_id)
+    }
+
+    fn s8_offer(ip: &str, port: u16, direction: &str) -> String {
+        SdpBuilder::new("Session")
+            .origin("-", "1", "0", "IN", "IP4", "198.51.100.7")
+            .connection("IN", "IP4", ip)
+            .time("0", "0")
+            .media_audio(port, "RTP/AVP")
+            .formats(&["0"])
+            .rtpmap("0", "PCMU/8000")
+            .attribute(direction, None::<String>)
+            .done()
+            .build()
+            .expect("offer builds")
+            .to_string()
+    }
+
+    /// S8: on a leg flagged public, an SDP connection address nobody on the
+    /// internet can hold is refused; a leg without the flag is unchanged.
+    #[tokio::test]
+    async fn s8_public_leg_refuses_private_and_loopback_connection_addresses() {
+        let (adapter, _controller, session_id) = s8_leg("s8-public-leg", 36_000).await;
+        set_leg_peer_policy(
+            &session_id,
+            LegPeerPolicy {
+                public_leg: true,
+                ..LegPeerPolicy::default()
+            },
+        );
+        for address in [
+            "10.1.2.3",
+            "192.168.1.20",
+            "172.16.0.9",
+            "127.0.0.1",
+            "169.254.7.7",
+        ] {
+            let refused = adapter
+                .negotiate_sdp_as_uas(&session_id, &s8_offer(address, 40_000, "sendrecv"))
+                .await;
+            assert!(
+                matches!(refused, Err(SessionError::SDPNegotiationFailed(_))),
+                "a public leg accepted c={address}: {refused:?}"
+            );
+        }
+        adapter
+            .negotiate_sdp_as_uas(&session_id, &s8_offer("198.51.100.7", 40_000, "sendrecv"))
+            .await
+            .expect("a public address is accepted on a public leg");
+        clear_leg_peer_policy(&session_id);
+
+        let (adapter, _controller, session_id) = s8_leg("s8-private-leg", 36_200).await;
+        adapter
+            .negotiate_sdp_as_uas(&session_id, &s8_offer("10.1.2.3", 40_000, "sendrecv"))
+            .await
+            .expect("a leg not flagged public still accepts a private address");
+    }
+
+    /// S8: `c=IN IP4 0.0.0.0` without ICE is the RFC 2543 hold. It is
+    /// answered as a hold and media is never pointed at 0.0.0.0.
+    #[tokio::test]
+    async fn s8_unspecified_connection_address_is_a_hold_not_a_destination() {
+        let (adapter, controller, session_id) = s8_leg("s8-hold", 36_400).await;
+        set_leg_peer_policy(
+            &session_id,
+            LegPeerPolicy {
+                public_leg: true,
+                ..LegPeerPolicy::default()
+            },
+        );
+        adapter
+            .negotiate_sdp_as_uas(&session_id, &s8_offer("198.51.100.7", 40_000, "sendrecv"))
+            .await
+            .expect("initial offer");
+        let (answer, config) = adapter
+            .negotiate_sdp_as_uas(&session_id, &s8_offer("0.0.0.0", 40_000, "sendrecv"))
+            .await
+            .expect("a 0.0.0.0 hold is accepted, public leg or not");
+        assert!(answer.contains("a=recvonly"), "{answer}");
+        assert_eq!(
+            config.remote_direction,
+            crate::types::MediaDirection::SendOnly
+        );
+        let dialog_id = adapter.current_media(&session_id).unwrap().dialog_id;
+        let live = controller
+            .get_session_info(&dialog_id)
+            .await
+            .unwrap()
+            .config
+            .remote_addr;
+        assert_eq!(
+            live,
+            Some("198.51.100.7:40000".parse().unwrap()),
+            "media was pointed at the hold placeholder"
+        );
+        clear_leg_peer_policy(&session_id);
+    }
+
+    /// M9: `m=audio 0` is a disabled stream (RFC 3264 §5.1/§6). It must not
+    /// be answered with a live port.
+    #[tokio::test]
+    async fn m9_a_port_zero_audio_stream_is_not_answered_as_live() {
+        let (adapter, _controller, session_id) = s8_leg("m9-port-zero", 36_600).await;
+        let refused = adapter
+            .negotiate_sdp_as_uas(&session_id, &s8_offer("127.0.0.1", 0, "sendrecv"))
+            .await;
+        assert!(
+            matches!(refused, Err(SessionError::SDPNegotiationFailed(_))),
+            "a disabled audio stream was answered as live: {refused:?}"
+        );
+    }
+
+    /// LOW (media setup): an IPv6 or host-name connection address this
+    /// IPv4 leg cannot send to is refused as a negotiation failure.
+    #[tokio::test]
+    async fn low_ipv6_and_host_name_connection_addresses_are_refused_cleanly() {
+        let (adapter, _controller, session_id) = s8_leg("low-ip6", 36_800).await;
+        let ip6 = s8_offer("127.0.0.1", 40_000, "sendrecv")
+            .replace("c=IN IP4 127.0.0.1", "c=IN IP6 2001:db8::1");
+        assert!(ip6.contains("c=IN IP6 2001:db8::1"), "{ip6}");
+        let host = s8_offer("127.0.0.1", 40_000, "sendrecv")
+            .replace("c=IN IP4 127.0.0.1", "c=IN IP4 media.example.invalid");
+        for (what, offer) in [("IPv6", ip6), ("host name", host)] {
+            let refused = adapter.negotiate_sdp_as_uas(&session_id, &offer).await;
+            assert!(
+                matches!(refused, Err(SessionError::SDPNegotiationFailed(_))),
+                "{what} connection address: {refused:?}"
+            );
+        }
+    }
+
+    /// H6: Opus is framed at 20 ms; offers and answers say so.
+    #[cfg(feature = "opus")]
+    #[tokio::test]
+    async fn h6_opus_offers_and_answers_carry_ptime_20() {
+        let (mut adapter, _controller, session_id) = s8_leg("h6-ptime", 37_000).await;
+        adapter.set_offered_codecs(vec![111, 101]);
+        let offer = adapter
+            .generate_local_sdp(&session_id)
+            .await
+            .expect("local offer");
+        assert!(offer.contains("a=ptime:20"), "offer without ptime: {offer}");
+
+        let (mut adapter, _controller, session_id) = s8_leg("h6-ptime-answer", 37_200).await;
+        adapter.set_offered_codecs(vec![111, 101]);
+        let remote = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+m=audio 40000 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n";
+        let (answer, _) = adapter
+            .negotiate_sdp_as_uas(&session_id, remote)
+            .await
+            .expect("opus offer");
+        assert!(
+            answer.contains("a=ptime:20"),
+            "answer without ptime: {answer}"
+        );
+    }
+
+    /// LOW (media setup): a `UDP/TLS/RTP/SAVPF` offer is answered with the
+    /// same profile (RFC 3264 §6.1), not `UDP/TLS/RTP/SAVP`.
+    #[cfg(feature = "dtls-srtp")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn low_a_savpf_offer_is_answered_with_savpf() {
+        use crate::state_table::types::Role;
+        let identity = rvoip_rtp_core::dtls_srtp::generate_identity().expect("identity");
+        let offer = browser_offer(
+            "127.0.0.1:40000".parse().unwrap(),
+            None,
+            &identity.fingerprint_sha256,
+            1,
+            "sendrecv",
+        )
+        .replace("UDP/TLS/RTP/SAVP 0", "UDP/TLS/RTP/SAVPF 0");
+        let mut call =
+            non_mux_call_with("low-savpf", Role::UAS, 37_400, Some(&offer), false, |a| {
+                a.set_srtp_policy(true, true, Vec::new());
+                a.set_dtls_srtp_policy(true);
+            })
+            .await;
+        let answer = call.accept_offer(&offer).await;
+        assert!(
+            answer.contains(" UDP/TLS/RTP/SAVPF "),
+            "the offered profile was not echoed: {answer}"
+        );
+        call.hang_up().await;
     }
 
     #[tokio::test]

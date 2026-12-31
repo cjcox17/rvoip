@@ -1,4 +1,8 @@
 //! Explicit TLS Contact compatibility at the decrypted transport boundary.
+// The vendored rustls deprecates its process-default-provider entry points;
+// this test uses the process default on purpose, as the transport does.
+#![allow(deprecated)]
+
 use rvoip_sip::api::events::Event;
 use rvoip_sip::api::unified::{Config, SipTlsMode, UnifiedCoordinator};
 use std::{sync::Arc, time::Duration};

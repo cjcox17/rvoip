@@ -1,5 +1,9 @@
 //! End-to-end tenant binding at the SIP listener -> SipAdapter boundary.
 
+// The vendored rustls deprecates its process-default-provider entry points;
+// this test uses the process default on purpose, as the transport does.
+#![allow(deprecated)]
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket as StdUdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};

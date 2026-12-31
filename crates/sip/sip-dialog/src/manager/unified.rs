@@ -2676,6 +2676,21 @@ impl UnifiedDialogManager {
         if let Some(to_tag) = response_to_tag {
             set_response_to_tag(&mut built_response, &to_tag);
         }
+        // RFC 3261 section 13.3.1.4: a 2xx to INVITE should list the methods
+        // the dialog accepts.
+        if original_request.method() == Method::Invite
+            && (200..300).contains(&status_code.as_u16())
+            && !built_response
+                .headers
+                .iter()
+                .any(|header| matches!(header, rvoip_sip_core::types::TypedHeader::Allow(_)))
+        {
+            built_response
+                .headers
+                .push(rvoip_sip_core::types::TypedHeader::Allow(
+                    crate::transaction::utils::response_builders::allow_header(),
+                ));
+        }
 
         debug!(
             "Successfully built response for transaction using proper RFC 3261 compliant headers"

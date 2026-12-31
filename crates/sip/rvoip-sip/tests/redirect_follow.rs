@@ -1,4 +1,6 @@
-//! Integration test for RFC 3261 §8.1.3.4 — 3xx redirect follow on the UAC.
+//! Integration test for RFC 3261 §8.1.3.4 — 3xx redirect follow on the UAC,
+//! which is opt-in (`Config::follow_redirects`, default off; see
+//! `redirect_not_followed_by_default.rs`).
 //!
 //! Two in-process raw-UDP mock UASes bind loopback ports. The first
 //! (`redirector`) answers the initial INVITE with `302 Moved Temporarily` +
@@ -111,7 +113,7 @@ fn redirect_keeps_structural_proxy_but_drops_origin_authorization() {
                 }
             });
 
-            let mut config = Config::local("alice", client_port);
+            let mut config = Config::local("alice", client_port).with_follow_redirects(true);
             config.media_port_start = 40400;
             config.media_port_end = 40500;
             let peer = StreamPeer::with_config(config).await.expect("peer");
@@ -222,7 +224,9 @@ async fn redirect_then_new_origin_digest_auth_uses_normal_stack_and_fresh_creden
     });
 
     let peer = StreamPeer::with_config(
-        Config::local("redirect-auth-client", client_port).with_signaling_only_media(9),
+        Config::local("redirect-auth-client", client_port)
+            .with_follow_redirects(true)
+            .with_signaling_only_media(9),
     )
     .await
     .expect("redirect/auth client");
@@ -348,7 +352,7 @@ async fn uac_follows_302_and_reissues_invite_to_new_contact() {
     });
 
     // --- Session-core-v3 client calls the redirector ---
-    let mut config = Config::local("alice", CLIENT_PORT);
+    let mut config = Config::local("alice", CLIENT_PORT).with_follow_redirects(true);
     config.media_port_start = 40200;
     config.media_port_end = 40300;
 

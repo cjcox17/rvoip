@@ -2982,6 +2982,38 @@ pub(crate) async fn execute_action(
                 );
                 return Ok(ActionOutcome::default());
             }
+            if matches!(triggering_event, EventType::DialogACK)
+                && session.sdp_negotiated
+                && session.reinvite_ack_answer_pending
+            {
+                // RFC 3261 §14.2: this ACK answers the offer we sent in the
+                // 200 to a re-INVITE without SDP.
+                session.reinvite_ack_answer_pending = false;
+                let remote_sdp = session.remote_sdp.clone().ok_or_else(|| {
+                    crate::errors::SessionError::SDPNegotiationFailed(
+                        "the ACK of an offerless re-INVITE carried no SDP answer".to_string(),
+                    )
+                })?;
+                let config = media_adapter
+                    .negotiate_sdp_as_uac_lane_owned(session, &remote_sdp)
+                    .await?;
+                let session_config = crate::session_store::state::NegotiatedConfig {
+                    local_addr: config.local_addr,
+                    remote_addr: config.remote_addr,
+                    codec: config.codec,
+                    sample_rate: config.clock_rate,
+                    channels: config.channels,
+                    fmtp: config.negotiated_fmtp.clone(),
+                };
+                session.set_negotiated_config(session_config, config.payload_type);
+                session.local_media_direction = config.local_direction;
+                session.remote_media_direction = config.remote_direction;
+                info!(
+                    "Applied the ACK answer of an offerless re-INVITE for session {}",
+                    session.session_id
+                );
+                return Ok(ActionOutcome::default());
+            }
             if matches!(triggering_event, EventType::DialogACK) && session.sdp_negotiated {
                 info!(
                     "Action::NegotiateSDPAsUAC for session {}: ordinary ACK has no new offer/answer",
@@ -3050,6 +3082,12 @@ pub(crate) async fn execute_action(
             // Skip negotiation when caller supplied the answer SDP ahead of
             // time via `accept_call_with_sdp`. Same reasoning as
             // `GenerateLocalSDP` above.
+            // A re-INVITE without SDP is answered with our current SDP as
+            // the offer; the peer's answer then arrives in the ACK.
+            session.reinvite_ack_answer_pending =
+                matches!(triggering_event, EventType::ReinviteReceived { sdp: None })
+                    && session.sdp_negotiated
+                    && session.local_sdp.is_some();
             if session.sdp_negotiated && session.local_sdp.is_some() {
                 info!(
                     "Action::NegotiateSDPAsUAS for session {}: using pre-set SDP",

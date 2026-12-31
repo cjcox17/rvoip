@@ -493,8 +493,9 @@ transitions:
     actions:
       - type: "SendBYE"
 
-  # Missing ACK after 200 OK fails the call attempt; BYE is not legal
-  # because the dialog was never confirmed by the UAC.
+  # Missing ACK after 200 OK fails the call attempt. The accepted-call
+  # watchdog sends the RFC 3261 section 13.3.1.4 BYE at dialog level before
+  # it raises this event, so the row itself only releases the local leg.
   - role: "UAS"
     state: "Answering"
     event:
@@ -608,6 +609,39 @@ transitions:
     actions:
       - type: "SendBYE"
     description: "Hangup active call; terminal confirmation or the coordinator fallback owns cleanup"
+
+  # A held call, or one whose hold/resume re-INVITE is still in flight, is
+  # an established dialog: hangup sends BYE exactly as from Active
+  # (RFC 3261 section 15). A pending re-INVITE is abandoned; the BYE ends
+  # the dialog whatever its answer turns out to be.
+  - role: "Both"
+    state: "OnHold"
+    event:
+      type: "HangupCall"
+    next_state: "Terminating"
+    actions:
+      - type: "SendBYE"
+    description: "Hangup held call; terminal confirmation or the coordinator fallback owns cleanup"
+
+  - role: "Both"
+    state: "HoldPending"
+    event:
+      type: "HangupCall"
+    next_state: "Terminating"
+    actions:
+      - type: "ClearPendingReinvite"
+      - type: "SendBYE"
+    description: "Hangup supersedes a pending hold re-INVITE"
+
+  - role: "Both"
+    state: "Resuming"
+    event:
+      type: "HangupCall"
+    next_state: "Terminating"
+    actions:
+      - type: "ClearPendingReinvite"
+      - type: "SendBYE"
+    description: "Hangup supersedes a pending resume re-INVITE"
 
   # Remote BYE arrives while we're in any active-call state. dialog-
   # core has already sent 200 OK on the wire; the state machine just
@@ -995,6 +1029,19 @@ transitions:
       - type: "SendReferAccepted"
     description: "Handle REFER - always accept (SimplePeer gets event via SessionCrossCrateEventHandler)"
 
+  # A REFER can arrive while this side holds the call (hold, then transfer,
+  # from the far end's point of view an ordinary transfer). Same answer as on
+  # an active call; the call stays held.
+  - role: "Both"
+    state: "OnHold"
+    event:
+      type: "TransferRequested"
+    next_state: "OnHold"
+    actions:
+      - type: "SendRefer100Trying"
+      - type: "SendReferAccepted"
+    description: "Handle REFER while on hold - same acceptance as Active"
+
   # --------------------------------------------------------------------
   # UAS-side re-INVITE / UPDATE (RFC 3261 §14, RFC 3311, RFC 4028 §9)
   # --------------------------------------------------------------------
@@ -1062,6 +1109,26 @@ transitions:
         reason: "OK"
       - type: "ArmSessionRefreshTimer"
     description: "UAS answers incoming re-INVITE (hold/resume/renegotiation)"
+
+  # RFC 3261 §14.2 — the ACK of a re-INVITE that carried no SDP holds the
+  # answer to the offer sent in its 200. NegotiateSDPAsUAC applies it only
+  # when such an answer is pending; any other ACK here is a no-op. No
+  # next_state: the call state and its timers are untouched.
+  - role: "Both"
+    state: "Active"
+    event:
+      type: "DialogACK"
+    actions:
+      - type: "NegotiateSDPAsUAC"
+    description: "Apply the SDP answer carried in the ACK of an offerless re-INVITE"
+
+  - role: "Both"
+    state: "OnHold"
+    event:
+      type: "DialogACK"
+    actions:
+      - type: "NegotiateSDPAsUAC"
+    description: "Apply the SDP answer carried in the ACK of an offerless re-INVITE while on hold"
 
   - role: "Both"
     state: "OnHold"
@@ -2198,6 +2265,52 @@ transitions:
       - type: "ProcessNOTIFY"
     description: "Process inbound NOTIFY on a retained UAS lifetime"
 
+  # RFC 3261 §14.2 / RFC 3311 §5.2: a session change that arrives in a state
+  # with no row of its own (still ringing, answering, tearing down) is
+  # answered 491 so the peer's transaction ends and it can retry. Without
+  # these rows the request got no final response at all. The state does not
+  # change. Per-role rows because wildcard lookup has no Role::Both fallback.
+
+  - role: "UAC"
+    state: "Any"
+    event:
+      type: "ReinviteReceived"
+    actions:
+      - type: "SendSIPResponse"
+        code: 491
+        reason: "Request Pending"
+    description: "UAC answers a re-INVITE it cannot apply in this state"
+
+  - role: "UAC"
+    state: "Any"
+    event:
+      type: "UpdateReceived"
+    actions:
+      - type: "SendSIPResponse"
+        code: 491
+        reason: "Request Pending"
+    description: "UAC answers a UPDATE it cannot apply in this state"
+
+  - role: "UAS"
+    state: "Any"
+    event:
+      type: "ReinviteReceived"
+    actions:
+      - type: "SendSIPResponse"
+        code: 491
+        reason: "Request Pending"
+    description: "UAS answers a re-INVITE it cannot apply in this state"
+
+  - role: "UAS"
+    state: "Any"
+    event:
+      type: "UpdateReceived"
+    actions:
+      - type: "SendSIPResponse"
+        code: 491
+        reason: "Request Pending"
+    description: "UAS answers a UPDATE it cannot apply in this state"
+
   # ─────────────────────────────────────────────────────────────────────
   # SIP_API_DESIGN_2 §7.1 — builder-staged outbound dispatch.
   #
@@ -2280,6 +2393,29 @@ transitions:
     actions:
       - type: "SendCANCELWithOptions"
     description: "Builder-staged CANCEL dispatch"
+
+  # The builder path (`cancel().with_reason(..)`) is how an application
+  # says why it cancels a ringing leg (RFC 3326: "Call completed
+  # elsewhere" to the phones that lost a ring-group race). A ringing leg
+  # is exactly where CANCEL is legal (RFC 3261 9.1), so it takes the same
+  # transition as `CancelCall` there.
+  - role: "UAC"
+    state: "Ringing"
+    event:
+      type: "SendOutboundCancel"
+    next_state: "Cancelling"
+    actions:
+      - type: "SendCANCELWithOptions"
+    description: "Builder-staged CANCEL while ringing; wait for final INVITE response and terminal release"
+
+  - role: "UAC"
+    state: "EarlyMedia"
+    event:
+      type: "SendOutboundCancel"
+    next_state: "Cancelling"
+    actions:
+      - type: "SendCANCELWithOptions"
+    description: "Builder-staged CANCEL during early media; wait for final INVITE response and terminal release"
 
   - role: "UAC"
     state: "Active"

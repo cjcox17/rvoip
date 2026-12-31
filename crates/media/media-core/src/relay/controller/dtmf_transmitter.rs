@@ -266,7 +266,12 @@ async fn run_schedule(
     let final_interval_ms = duration_ms.saturating_sub(represented_ms).max(1);
     tokio::time::sleep(Duration::from_millis(u64::from(final_interval_ms))).await;
     duration_samples = final_duration_samples;
-    for _ in 0..END_OF_EVENT_RETRANSMITS {
+    for repeat in 0..END_OF_EVENT_RETRANSMITS {
+        // RFC 4733 §2.5.1.4: the repeats follow at the packet interval, so
+        // one burst of loss does not take all of them.
+        if repeat > 0 {
+            tokio::time::sleep(TICK).await;
+        }
         send_packet(
             &rtp_session,
             event_code,
@@ -280,8 +285,8 @@ async fn run_schedule(
     }
 
     debug!(
-        "RFC 4733 DTMF '{}' transmitted: {} continuations + 3 end retransmits, ts={}, dur={}",
-        digit, continuation_count, start_timestamp, duration_samples
+        "RFC 4733 DTMF digit transmitted: {} continuations + 3 end packets, ts={}, dur={}",
+        continuation_count, start_timestamp, duration_samples
     );
     Ok(())
 }
@@ -303,12 +308,22 @@ async fn send_packet(
     };
     let wire = tele.encode();
     let session = rtp_session.lock().await;
+    // The payload type the leg's SDP mapped to telephone-event (101 unless
+    // the peer offered another).
+    let transport = session.transport();
+    let payload_type = transport
+        .as_any()
+        .downcast_ref::<rvoip_rtp_core::transport::UdpRtpTransport>()
+        .map_or(
+            rvoip_rtp_core::transport::DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE,
+            rvoip_rtp_core::transport::UdpRtpTransport::telephone_event_payload_type,
+        );
     session
         .send_packet_with_pt(
             timestamp,
             Bytes::copy_from_slice(&wire),
             marker,
-            /*PT*/ 101,
+            payload_type,
         )
         .await
         .map_err(|e| {
@@ -463,6 +478,60 @@ mod tests {
                 "duration must grow by one tick (160 samples) per continuation"
             );
         }
+    }
+
+    /// M14: the end packet's two repeats go out one packet interval apart
+    /// (RFC 4733 §2.5.1.4), so one burst of loss cannot take all three.
+    #[tokio::test]
+    async fn m14_end_of_event_repeats_are_spaced() {
+        let (session, _receiver_transport, mut rx) = pair().await;
+        let tx = DtmfTransmitter::new(session.clone());
+        let _handle = tx.send_digit('3', 60);
+
+        let mut end_packets = Vec::new();
+        while let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+        {
+            match event {
+                RtpEvent::DtmfEvent {
+                    end_of_event: true, ..
+                }
+                | RtpEvent::DtmfRetransmit { .. } => end_packets.push(std::time::Instant::now()),
+                _ => {}
+            }
+        }
+        assert_eq!(end_packets.len(), 3, "one end packet and two repeats");
+        let spread = end_packets[2].duration_since(end_packets[0]);
+        assert!(
+            spread >= Duration::from_millis(30),
+            "the three end packets left within {spread:?}"
+        );
+    }
+
+    /// M5: telephone-events are sent with the payload type negotiated for
+    /// the leg, not always 101.
+    #[tokio::test]
+    async fn m5_events_use_the_negotiated_payload_type() {
+        let (session, receiver, mut rx) = pair().await;
+        receiver.set_telephone_event_payload_type(96);
+        {
+            let session = session.lock().await;
+            let transport = session.transport();
+            transport
+                .as_any()
+                .downcast_ref::<UdpRtpTransport>()
+                .unwrap()
+                .set_telephone_event_payload_type(96);
+        }
+        let tx = DtmfTransmitter::new(session.clone());
+        let _handle = tx.send_digit('9', 60);
+        let first = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("no packet on the negotiated payload type")
+            .expect("recv");
+        assert!(
+            matches!(first, RtpEvent::DtmfEvent { event: 9, .. }),
+            "{first:?}"
+        );
     }
 
     #[tokio::test]
