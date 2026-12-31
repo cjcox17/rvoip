@@ -237,7 +237,7 @@ enum StatefulCodec {
     #[cfg(feature = "g729")]
     G729(G729Codec),
     #[cfg(feature = "opus")]
-    Opus(OpusCodec),
+    Opus(OpusCodec, OpusReframer),
     #[cfg(any(feature = "amr-nb", feature = "amr-wb"))]
     Amr(Box<AmrAdapter>),
 }
@@ -247,6 +247,64 @@ pub(super) struct EncodedAudioPacket {
     pub(super) payload: Vec<u8>,
     pub(super) timestamp: u32,
     pub(super) marker: bool,
+}
+
+/// H6: cuts the audio handed to the Opus encoder into 20 ms frames, the
+/// packet time the SDP states (`a=ptime:20`). The source may be a leg with
+/// any packet time (10, 30, 40, 60 ms); what does not fill a frame waits for
+/// the next call.
+#[cfg(feature = "opus")]
+#[derive(Default)]
+struct OpusReframer {
+    /// Interleaved samples not yet sent, less than one frame after a push.
+    pending: Vec<i16>,
+    /// RTP timestamp of the first pending sample.
+    pending_timestamp: u32,
+}
+
+#[cfg(feature = "opus")]
+impl OpusReframer {
+    fn push(&mut self, frame: &AudioFrame) -> Vec<AudioFrame> {
+        let channels = usize::from(frame.channels.max(1));
+        let per_frame = frame.sample_rate / 50;
+        let frame_len = per_frame as usize * channels;
+        if frame_len == 0 {
+            return Vec::new();
+        }
+        if self.pending.is_empty() {
+            if frame.samples.len() == frame_len {
+                return vec![frame.clone()];
+            }
+            self.pending_timestamp = frame.timestamp;
+        } else {
+            // Continue the pending audio unless the source clock jumped (a
+            // pause, a new source): then what is pending belongs to the
+            // past and is not joined to the new audio.
+            let expected = self
+                .pending_timestamp
+                .wrapping_add((self.pending.len() / channels) as u32);
+            let drift = frame.timestamp.wrapping_sub(expected);
+            if drift.min(expected.wrapping_sub(frame.timestamp)) > per_frame {
+                self.pending.clear();
+                self.pending_timestamp = frame.timestamp;
+            }
+        }
+        self.pending.extend_from_slice(&frame.samples);
+        let mut frames = Vec::with_capacity(self.pending.len() / frame_len);
+        let mut taken = 0;
+        while self.pending.len() - taken >= frame_len {
+            frames.push(AudioFrame::new(
+                self.pending[taken..taken + frame_len].to_vec(),
+                frame.sample_rate,
+                frame.channels,
+                self.pending_timestamp,
+            ));
+            taken += frame_len;
+            self.pending_timestamp = self.pending_timestamp.wrapping_add(per_frame);
+        }
+        self.pending.drain(..taken);
+        frames
+    }
 }
 
 impl StatefulCodec {
@@ -289,11 +347,10 @@ impl StatefulCodec {
                     details: format!("invalid Opus sample rate: {}", codec.clock_rate),
                 })
             })?;
-            return Ok(Self::Opus(OpusCodec::new(
-                sample_rate,
-                codec.channels,
-                OpusConfig::default(),
-            )?));
+            return Ok(Self::Opus(
+                OpusCodec::new(sample_rate, codec.channels, OpusConfig::default())?,
+                OpusReframer::default(),
+            ));
         }
 
         #[cfg(any(feature = "amr-nb", feature = "amr-wb"))]
@@ -319,7 +376,7 @@ impl StatefulCodec {
             #[cfg(feature = "g729")]
             Self::G729(codec) => encode_g729(codec, frame),
             #[cfg(feature = "opus")]
-            Self::Opus(codec) => codec.encode(frame),
+            Self::Opus(codec, _) => codec.encode(frame),
             #[cfg(any(feature = "amr-nb", feature = "amr-wb"))]
             Self::Amr(codec) => codec.encode(frame),
         }
@@ -346,13 +403,17 @@ impl StatefulCodec {
                 }]
             }),
             #[cfg(feature = "opus")]
-            Self::Opus(codec) => codec.encode(frame).map(|payload| {
-                vec![EncodedAudioPacket {
-                    payload,
-                    timestamp: frame.timestamp,
-                    marker: false,
-                }]
-            }),
+            Self::Opus(codec, reframer) => reframer
+                .push(frame)
+                .into_iter()
+                .map(|frame| {
+                    codec.encode(&frame).map(|payload| EncodedAudioPacket {
+                        payload,
+                        timestamp: frame.timestamp,
+                        marker: false,
+                    })
+                })
+                .collect(),
             #[cfg(any(feature = "amr-nb", feature = "amr-wb"))]
             Self::Amr(codec) => codec.encode(frame).map(|payload| {
                 vec![EncodedAudioPacket {
@@ -447,7 +508,7 @@ impl StatefulCodec {
             #[cfg(feature = "g729")]
             Self::G729(codec) => decode_g729(codec, payload),
             #[cfg(feature = "opus")]
-            Self::Opus(codec) => codec.decode(payload),
+            Self::Opus(codec, _) => codec.decode(payload),
             #[cfg(any(feature = "amr-nb", feature = "amr-wb"))]
             Self::Amr(codec) => codec.decode(payload),
         }
@@ -1218,6 +1279,50 @@ mod tests {
             resolve_codec(&config("OpUs")),
             Err(Error::Codec(CodecError::UnsupportedCodec { .. }))
         ));
+    }
+
+    /// H6: the Opus leg sends 20 ms packets whatever the frame length of
+    /// the audio it is given (a G.711 leg with 30 ms packets, a G.729 leg
+    /// with 10 ms frames).
+    #[cfg(feature = "opus")]
+    #[tokio::test]
+    async fn h6_opus_reframes_any_input_length_to_20_ms() {
+        let format = resolve_codec(&config("opus")).unwrap();
+        let channels = usize::from(format.channels);
+        let runtime = DialogCodecRuntime::new(format).unwrap();
+        // 30 ms frames: 1440 samples per channel at 48 kHz.
+        let mut packets = Vec::new();
+        for index in 0..4u32 {
+            packets.extend(
+                runtime
+                    .encode_packets(&AudioFrame::new(
+                        vec![0; 1_440 * channels],
+                        48_000,
+                        channels as u8,
+                        index * 1_440,
+                    ))
+                    .await
+                    .expect("a 30 ms frame is accepted"),
+            );
+        }
+        // 120 ms in, six 20 ms packets out, on a continuous clock.
+        let timestamps: Vec<u32> = packets.iter().map(|packet| packet.timestamp).collect();
+        assert_eq!(timestamps, [0, 960, 1_920, 2_880, 3_840, 4_800]);
+        for packet in &packets {
+            let decoded = runtime.decode(&packet.payload, packet.timestamp).await.unwrap();
+            assert_eq!(decoded.samples.len(), 960 * channels);
+        }
+
+        // 10 ms frames are joined; a jump in the clock starts afresh.
+        let ten = |timestamp| AudioFrame::new(vec![0; 480 * channels], 48_000, channels as u8, timestamp);
+        assert!(runtime.encode_packets(&ten(100_000)).await.unwrap().is_empty());
+        let joined = runtime.encode_packets(&ten(100_480)).await.unwrap();
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].timestamp, 100_000);
+        assert!(runtime.encode_packets(&ten(100_960)).await.unwrap().is_empty());
+        assert!(runtime.encode_packets(&ten(500_000)).await.unwrap().is_empty());
+        let after_jump = runtime.encode_packets(&ten(500_480)).await.unwrap();
+        assert_eq!(after_jump[0].timestamp, 500_000);
     }
 
     #[cfg(feature = "opus")]

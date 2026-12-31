@@ -3384,8 +3384,10 @@ impl MediaSessionController {
                                     // window must step over them, or it waits for
                                     // their sequence numbers and then conceals each
                                     // as lost audio at the next audio timestamp.
-                                    if non_audio
-                                        && skip_non_audio_sequence(
+                                    // The same holds for any other packet that is
+                                    // not this leg's audio, such as an RFC 6263
+                                    // keepalive on an unnegotiated payload type.
+                                    if skip_non_audio_sequence(
                                             &mut rtp_playout,
                                             packet.header.ssrc,
                                             packet.header.sequence_number,
