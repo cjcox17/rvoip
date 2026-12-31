@@ -308,6 +308,9 @@ pub struct TransportReceiveDiagnostics {
     pub malformed_rtp: u64,
 }
 
+/// Payload type RFC 4733 telephone-events use unless the SDP mapped another.
+pub const DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE: u8 = 101;
+
 #[derive(Debug, Default)]
 struct ReceiveCounters {
     datagrams: AtomicU64,
@@ -494,6 +497,16 @@ pub struct UdpRtpTransport {
     /// ([`Self::set_dtls_ice_only`]).
     #[cfg(feature = "dtls-webrtc")]
     dtls_ice_only: Arc<AtomicBool>,
+
+    /// Payload type of RFC 4733 telephone-event packets on this leg
+    /// ([`Self::set_telephone_event_payload_type`]).
+    telephone_event_pt: Arc<std::sync::atomic::AtomicU8>,
+
+    /// When the transport was made, and how long after that the last RTP
+    /// packet from the peer was accepted, in milliseconds
+    /// ([`Self::rtp_silent_for`]). `u64::MAX` until the first one.
+    created_at: Instant,
+    last_rtp_received_ms: Arc<AtomicU64>,
 
     /// The peer's SDP default address, as last given to
     /// [`Self::set_remote_rtp_addr`], whether or not it is the destination.
@@ -774,6 +787,11 @@ impl UdpRtpTransport {
             ice_selected_rtp_addr: Arc::new(ArcSwapOption::from(None)),
             #[cfg(feature = "dtls-webrtc")]
             dtls_ice_only: Arc::new(AtomicBool::new(false)),
+            telephone_event_pt: Arc::new(std::sync::atomic::AtomicU8::new(
+                DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE,
+            )),
+            created_at: Instant::now(),
+            last_rtp_received_ms: Arc::new(AtomicU64::new(u64::MAX)),
             sdp_rtp_addr: ArcSwapOption::from(None),
             destination_writer: parking_lot::Mutex::new(()),
             dtls_before_handshake: AtomicU64::new(u64::MAX),
@@ -860,6 +878,9 @@ impl UdpRtpTransport {
         let dtls_client_hello = self.dtls_client_hello.clone();
         #[cfg(feature = "dtls-webrtc")]
         let dtls_peer_only = self.dtls_peer_only.clone();
+        let telephone_event_pt = self.telephone_event_pt.clone();
+        let last_rtp_received_ms = self.last_rtp_received_ms.clone();
+        let created_at = self.created_at;
         #[cfg(feature = "dtls-webrtc")]
         let dtls_ice_only = self.dtls_ice_only.clone();
         #[cfg(feature = "dtls-webrtc")]
@@ -1247,6 +1268,12 @@ impl UdpRtpTransport {
                                             }
                                         }
 
+                                        // H9: this leg's peer is sending.
+                                        last_rtp_received_ms.store(
+                                            created_at.elapsed().as_millis() as u64,
+                                            Ordering::Relaxed,
+                                        );
+
                                         // Log packet reception at transport level (debug only)
                                         debug!(
                                         "Transport received packet with SSRC={:08x}, seq={}, ts={}",
@@ -1268,7 +1295,8 @@ impl UdpRtpTransport {
                                         // a PCMU/PCMA/Opus decoder. Oversized payloads are
                                         // tolerated per RFC 4733's forward-compat clause
                                         // (read only first 4 bytes).
-                                        if packet.header.payload_type == 101
+                                        if packet.header.payload_type
+                                            == telephone_event_pt.load(Ordering::Relaxed)
                                             && packet.payload.len() >= 4
                                         {
                                             let p = &packet.payload[..4];
@@ -1665,6 +1693,37 @@ impl UdpRtpTransport {
     #[cfg(feature = "dtls-webrtc")]
     pub fn set_dtls_ice_only(&self, ice_only: bool) {
         self.dtls_ice_only.store(ice_only, Ordering::Release);
+    }
+
+    /// Set the payload type the peer sends RFC 4733 telephone-events with
+    /// (the one its SDP mapped to `telephone-event`). Default
+    /// [`DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE`].
+    pub fn set_telephone_event_payload_type(&self, payload_type: u8) {
+        self.telephone_event_pt
+            .store(payload_type, Ordering::Relaxed);
+    }
+
+    /// The payload type treated as RFC 4733 telephone-event on this leg.
+    pub fn telephone_event_payload_type(&self) -> u8 {
+        self.telephone_event_pt.load(Ordering::Relaxed)
+    }
+
+    /// H9: how long the peer has sent no RTP: the time since the last RTP
+    /// packet accepted from it (audio or telephone-event; RTCP, STUN and
+    /// DTLS do not count), or since the transport was made when none ever
+    /// arrived. A peer on hold may legitimately send nothing, so the caller
+    /// decides whether silence means the call is dead.
+    pub fn rtp_silent_for(&self) -> Duration {
+        let since_start = self.created_at.elapsed();
+        match self.last_rtp_received_ms.load(Ordering::Relaxed) {
+            u64::MAX => since_start,
+            last => since_start.saturating_sub(Duration::from_millis(last)),
+        }
+    }
+
+    /// Whether any RTP packet from the peer was accepted yet.
+    pub fn rtp_ever_received(&self) -> bool {
+        self.last_rtp_received_ms.load(Ordering::Relaxed) != u64::MAX
     }
 
     /// The address ICE nominated, while it governs the destination.
@@ -2980,6 +3039,46 @@ mod tests {
         stranger.send_to(&client_hello(2), ours).await.unwrap();
         settle().await;
         assert_eq!(transport.receive_diagnostics().dtls_forwarded, 2);
+    }
+
+    /// H9 and M5: the time since the peer's last RTP is measured, and a
+    /// telephone-event is recognised on the payload type that was set.
+    #[tokio::test]
+    async fn h9_m5_rtp_silence_is_measured_and_dtmf_follows_the_set_payload_type() {
+        let config = RtpTransportConfig {
+            local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+            local_rtcp_addr: None,
+            symmetric_rtp: false,
+            rtcp_mux: true,
+            session_id: Some("h9-m5".to_string()),
+            use_port_allocator: false,
+            buffer_config: Default::default(),
+        };
+        let transport = UdpRtpTransport::new(config).await.unwrap();
+        let ours = transport.local_rtp_addr().unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut events = transport.subscribe();
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!transport.rtp_ever_received());
+        assert!(transport.rtp_silent_for() >= Duration::from_millis(120));
+
+        transport.set_telephone_event_payload_type(96);
+        let digit = RtpPacket::new(
+            RtpHeader::new(96, 1, 160, 0x5151_5151),
+            Bytes::from_static(&[7, 0x0A, 0x00, 0xA0]),
+        );
+        peer.send_to(&digit.serialize().unwrap(), ours).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(event, RtpEvent::DtmfEvent { event: 7, .. }),
+            "{event:?}"
+        );
+        assert!(transport.rtp_ever_received());
+        assert!(transport.rtp_silent_for() < Duration::from_millis(100));
     }
 
     #[tokio::test]
