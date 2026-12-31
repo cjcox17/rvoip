@@ -160,6 +160,15 @@ impl ConnectionLifecycleConfig {
     pub(crate) fn drain_deadline(&self, last_activity: Instant, retired_at: Instant) -> Instant {
         (last_activity.max(retired_at) + self.drain_quiet).min(retired_at + self.idle_timeout)
     }
+
+    /// Like [`Self::drain_deadline`], but the quiet period counts from the
+    /// last traffic even when that was before the connection was retired. A
+    /// connection retired for being idle has been quiet for longer than
+    /// `drain_quiet` already and closes at once; one retired for its age
+    /// while busy stays until its traffic stops.
+    pub(crate) fn quiet_deadline(&self, last_activity: Instant, retired_at: Instant) -> Instant {
+        (last_activity + self.drain_quiet).min(retired_at + self.idle_timeout)
+    }
 }
 
 static NEXT_TRUST_CONTEXT: AtomicU64 = AtomicU64::new(1);

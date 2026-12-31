@@ -425,12 +425,16 @@ impl WebSocketListener {
                 let established_at = tokio::time::Instant::now();
                 let handler = handler(connection.clone(), reader);
                 tokio::pin!(handler);
+                let mut retired_at: Option<tokio::time::Instant> = None;
                 loop {
                     if *writer_closed.borrow() {
                         break;
                     }
-                    let deadline =
-                        lifecycle.next_deadline(*activity.borrow(), established_at);
+                    let last_activity = *activity.borrow();
+                    let deadline = match retired_at {
+                        None => lifecycle.next_deadline(last_activity, established_at),
+                        Some(retired_at) => lifecycle.quiet_deadline(last_activity, retired_at),
+                    };
                     tokio::select! {
                         _ = &mut handler => break,
                         _ = writer_closed.changed() => break,
@@ -439,7 +443,15 @@ impl WebSocketListener {
                                 break;
                             }
                         }
-                        _ = tokio::time::sleep_until(deadline) => break,
+                        _ = tokio::time::sleep_until(deadline) => {
+                            if retired_at.is_some() {
+                                break;
+                            }
+                            // Idle or age limit: a connection that is still
+                            // carrying traffic is closed once that stops,
+                            // not in the middle of it.
+                            retired_at = Some(tokio::time::Instant::now());
+                        }
                     }
                 }
                 let _ = connection.close().await;

@@ -96,6 +96,9 @@ pub struct TcpConnection {
     close_signal: watch::Sender<bool>,
     /// Buffer for receiving data
     recv_buffer: Mutex<BytesMut>,
+    /// When bytes were last written to or read from the socket. The pool's
+    /// idle check reads it, so a flow the peer is still using is not idle.
+    last_activity: std::sync::Mutex<std::time::Instant>,
 }
 
 impl TcpConnection {
@@ -121,7 +124,23 @@ impl TcpConnection {
             consecutive_rejected: AtomicU32::new(0),
             close_signal: watch::channel(false).0,
             recv_buffer: Mutex::new(BytesMut::with_capacity(INITIAL_BUFFER_SIZE)),
+            last_activity: std::sync::Mutex::new(std::time::Instant::now()),
         })
+    }
+
+    /// When this socket last carried traffic in either direction.
+    pub(crate) fn last_activity(&self) -> std::time::Instant {
+        *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn mark_activity(&self) {
+        *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = std::time::Instant::now();
     }
 
     /// Returns the peer address of the connection
@@ -163,6 +182,7 @@ impl TcpConnection {
             .await
             .map_err(|e| Error::SendFailed(self.peer_addr, e))?;
 
+        self.mark_activity();
         trace!("Sent {} bytes to {}", message_bytes.len(), self.peer_addr);
         Ok(())
     }
@@ -192,6 +212,7 @@ impl TcpConnection {
             .await
             .map_err(|e| Error::SendFailed(self.peer_addr, e))?;
 
+        self.mark_activity();
         trace!("Sent {} raw bytes to {}", data.len(), self.peer_addr);
         Ok(())
     }
@@ -311,6 +332,7 @@ impl TcpConnection {
                 }
                 Ok(n) => {
                     trace!("Read {} bytes from {}", n, self.peer_addr);
+                    self.mark_activity();
 
                     recv_buffer.put_slice(&temp_buffer[0..n]);
                 }
