@@ -116,6 +116,12 @@ pub struct MediaDiagnostics {
     pub rtp_silent_for: std::time::Duration,
     /// Whether any RTP packet from the peer was accepted.
     pub rtp_ever_received: bool,
+    /// M5: the RFC 4733 telephone-event mapping this leg negotiated: the
+    /// payload type its events are sent and recognised on, and the clock
+    /// their durations count in. `None` when the leg's SDP agreed no
+    /// telephone-event: RFC 4733 digits cannot be sent to or received from
+    /// this leg, and the application uses SIP INFO instead.
+    pub telephone_event: Option<rvoip_rtp_core::transport::TelephoneEventFormat>,
     /// Receive-loop outcome counters.
     pub receive: rvoip_rtp_core::transport::TransportReceiveDiagnostics,
     /// Symmetric-RTP learning counters.
@@ -184,6 +190,7 @@ impl MediaSessionController {
             rtcp_packets_received: stats.rtcp_packets_received,
             rtp_silent_for: udp.map(|udp| udp.rtp_silent_for()).unwrap_or_default(),
             rtp_ever_received: udp.is_some_and(|udp| udp.rtp_ever_received()),
+            telephone_event: udp.and_then(|udp| udp.telephone_event()),
             receive,
             symmetric_rtp,
             bridged_to: bridge.as_ref().map(|(peer, _)| peer.clone()),

@@ -490,7 +490,8 @@ pub(crate) fn rtpmap_for_pt(pt: u8) -> Option<&'static str> {
         9 => Some("G722/8000"),
         13 => Some("CN/8000"),
         18 => Some("G729/8000"),
-        101 => Some("telephone-event/8000"),
+        TELEPHONE_EVENT_PT => Some("telephone-event/8000"),
+        TELEPHONE_EVENT_48K_PT => Some("telephone-event/48000"),
         // RFC 4867 transport configurations are mutually incompatible bit
         // patterns, so each is offered as its own payload type rather than
         // negotiated down. Wideband first: it is the HD-voice codec.
@@ -501,6 +502,126 @@ pub(crate) fn rtpmap_for_pt(pt: u8) -> Option<&'static str> {
         111 => Some("opus/48000/2"),
         _ => None,
     }
+}
+
+/// The payload type this endpoint offers `telephone-event/8000` on. In an
+/// answer the offerer's number is used instead, whatever it is (M5).
+pub(crate) const TELEPHONE_EVENT_PT: u8 = 101;
+/// The payload type this endpoint offers `telephone-event/48000` on, next
+/// to Opus: RFC 4733 §2.1 has events use the audio codec's RTP clock, and
+/// Opus runs at 48 kHz (RFC 7587). Browsers use the same number.
+pub(crate) const TELEPHONE_EVENT_48K_PT: u8 = 110;
+/// The events this endpoint sends and reads: DTMF 0-9, `*`, `#`, A-D.
+const TELEPHONE_EVENT_FMTP: &str = "0-15";
+
+/// Payload types of this endpoint's own offers that are not a codec:
+/// comfort noise and the two telephone-event mappings.
+const fn is_local_auxiliary_pt(payload_type: u8) -> bool {
+    matches!(
+        payload_type,
+        13 | TELEPHONE_EVENT_PT | TELEPHONE_EVENT_48K_PT
+    )
+}
+
+/// M5: the clock rate `payload_type` has in `session`'s audio section when
+/// its rtpmap is RFC 4733 `telephone-event`, whatever the number.
+///
+/// telephone-event is a dynamic payload: only the rtpmap says which number
+/// carries it, and its clock rate follows the audio codec it sits next to
+/// (8000 next to G.711, 48000 next to Opus, 16000 next to AMR-WB).
+fn telephone_event_rate(session: &SdpSession, payload_type: u8) -> Option<u32> {
+    let mapping = audio_rtpmap(session, payload_type)?;
+    let mono = mapping
+        .encoding_params
+        .as_deref()
+        .is_none_or(|channels| channels == "1");
+    (mapping
+        .encoding_name
+        .eq_ignore_ascii_case("telephone-event")
+        && mono
+        && matches!(mapping.clock_rate, 8_000 | 16_000 | 32_000 | 48_000))
+    .then_some(mapping.clock_rate)
+}
+
+/// Whether `payload_type` in `session` is not a codec: comfort noise or a
+/// telephone-event mapping.
+fn is_auxiliary_payload(session: &SdpSession, payload_type: u8) -> bool {
+    payload_type == 13 || telephone_event_rate(session, payload_type).is_some()
+}
+
+/// M5: the telephone-event mapping to use with an audio codec at
+/// `audio_clock_rate`, from the `formats` both sides kept, as `described`
+/// maps them.
+///
+/// The mapping at the audio clock rate is the right one (RFC 4733 §2.1). A
+/// peer that mapped events only at another rate (Opus with only
+/// `telephone-event/8000` is common on SIP phones) still gets them, read
+/// and written in the clock its rtpmap states. `None`: no telephone-event
+/// on this leg, and digits need another channel such as SIP INFO.
+fn select_telephone_event(
+    described: &SdpSession,
+    formats: &[String],
+    audio_clock_rate: u32,
+) -> Option<rvoip_rtp_core::transport::TelephoneEventFormat> {
+    let mappings: Vec<rvoip_rtp_core::transport::TelephoneEventFormat> = formats
+        .iter()
+        .filter_map(|format| format.parse::<u8>().ok())
+        .filter_map(|payload_type| {
+            telephone_event_rate(described, payload_type).map(|clock_rate| {
+                rvoip_rtp_core::transport::TelephoneEventFormat {
+                    payload_type,
+                    clock_rate,
+                }
+            })
+        })
+        .collect();
+    mappings
+        .iter()
+        .find(|mapping| mapping.clock_rate == audio_clock_rate)
+        .or_else(|| mappings.first())
+        .copied()
+}
+
+/// M5: a re-offer on a leg whose telephone-event mapping the peer chose
+/// keeps that mapping (RFC 3264 §8.3.2: a payload type keeps its meaning
+/// for the session), instead of this endpoint's own numbers.
+///
+/// Returns the formats to offer and the mapping to describe the peer's
+/// number with. When the peer's number is one this offer uses for a codec,
+/// the re-offer carries no telephone-event rather than two meanings for one
+/// number.
+fn offer_formats_keeping_telephone_event(
+    mut formats: Vec<u8>,
+    negotiated: Option<rvoip_rtp_core::transport::TelephoneEventFormat>,
+) -> (
+    Vec<u8>,
+    Option<rvoip_rtp_core::transport::TelephoneEventFormat>,
+) {
+    let Some(negotiated) = negotiated else {
+        return (formats, None);
+    };
+    let ours = matches!(
+        (negotiated.payload_type, negotiated.clock_rate),
+        (TELEPHONE_EVENT_PT, 8_000) | (TELEPHONE_EVENT_48K_PT, 48_000)
+    );
+    if ours
+        || !formats
+            .iter()
+            .any(|pt| matches!(*pt, TELEPHONE_EVENT_PT | TELEPHONE_EVENT_48K_PT))
+    {
+        return (formats, None);
+    }
+    formats.retain(|pt| !matches!(*pt, TELEPHONE_EVENT_PT | TELEPHONE_EVENT_48K_PT));
+    if formats.contains(&negotiated.payload_type) {
+        tracing::warn!(
+            payload_type = negotiated.payload_type,
+            "the peer's telephone-event payload type is a codec in this offer; \
+             offering no telephone-event"
+        );
+        return (formats, None);
+    }
+    formats.push(negotiated.payload_type);
+    (formats, Some(negotiated))
 }
 
 /// AMR-WB, bandwidth-efficient framing (the RFC 4867 default).
@@ -575,6 +696,16 @@ fn answer_rtpmap_for_pt(offer: &SdpSession, pt: u8) -> Option<String> {
 /// which modes may be used rather than how a frame is laid out, and an
 /// answerer states its own.
 fn answer_fmtp_for_pt(offer: &SdpSession, pt: u8, g729_annex_b: bool) -> Option<String> {
+    // M5: telephone-event is whatever number the offer mapped to it, and
+    // one of our own numbers is something else when the offer says so.
+    if telephone_event_rate(offer, pt).is_some() {
+        return Some(TELEPHONE_EVENT_FMTP.to_string());
+    }
+    if matches!(pt, TELEPHONE_EVENT_PT | TELEPHONE_EVENT_48K_PT)
+        && audio_rtpmap(offer, pt).is_some()
+    {
+        return None;
+    }
     if !sdp_payload_is_amr(offer, pt) {
         return fmtp_for_pt_with_g729_annex_b(pt, g729_annex_b).map(ToString::to_string);
     }
@@ -685,7 +816,7 @@ pub(crate) fn fmtp_for_pt_with_g729_annex_b(pt: u8, g729_annex_b: bool) -> Optio
     match pt {
         18 if g729_annex_b => Some("annexb=yes"),
         18 => Some("annexb=no"),
-        101 => Some("0-15"),
+        TELEPHONE_EVENT_PT | TELEPHONE_EVENT_48K_PT => Some(TELEPHONE_EVENT_FMTP),
         // `max-red=0` says this endpoint wants no redundant transmissions.
         // RFC 4867 §8.1 makes an *absent* max-red mean no limit, so a peer in
         // poor coverage may start repeating frames without asking — and this
@@ -748,11 +879,11 @@ fn negotiated_g729_annex_b(session: &SdpSession, local_annex_b: bool) -> bool {
     local_annex_b && audio_fmtp_annex_b(session, 18).unwrap_or(true)
 }
 
-fn select_primary_audio_payload(formats: &[String]) -> Option<u8> {
+fn select_primary_audio_payload(described: &SdpSession, formats: &[String]) -> Option<u8> {
     formats
         .iter()
         .filter_map(|format| format.parse::<u8>().ok())
-        .find(|payload_type| !matches!(*payload_type, 13 | 101))
+        .find(|payload_type| !is_auxiliary_payload(described, *payload_type))
 }
 
 #[cfg(test)]
@@ -761,7 +892,7 @@ fn select_primary_audio_payload_from_session(session: &SdpSession) -> Option<u8>
         .media_descriptions
         .iter()
         .find(|m| m.media == "audio")
-        .and_then(|m| select_primary_audio_payload(&m.formats))
+        .and_then(|m| select_primary_audio_payload(session, &m.formats))
 }
 
 #[cfg(test)]
@@ -784,7 +915,9 @@ fn codec_name_for_payload(payload_type: u8, g729_annex_b: bool) -> String {
 
 fn payload_codec_available(payload_type: u8) -> bool {
     match payload_type {
-        0 | 8 | 13 | 101 => true,
+        0 | 8 | 13 | TELEPHONE_EVENT_PT => true,
+        // Offered only next to Opus, whose clock it shares.
+        TELEPHONE_EVENT_48K_PT => cfg!(feature = "opus"),
         18 => cfg!(feature = "g729"),
         111 => cfg!(feature = "opus"),
         AMR_WB_BE_PT | AMR_WB_OA_PT => cfg!(feature = "amr-wb"),
@@ -815,14 +948,14 @@ fn sdp_payload_codec_available(session: &SdpSession, payload_type: u8) -> bool {
         8 => mapping.is_none() || mapping_matches("PCMA", 8_000, &[1]),
         13 => mapping.is_none() || mapping_matches("CN", 8_000, &[1]),
         18 => cfg!(feature = "g729") && (mapping.is_none() || mapping_matches("G729", 8_000, &[1])),
-        // Telephone-event uses a dynamic PT in this stack and therefore
-        // always requires an explicit RFC 4733 mapping.
-        101 => mapping_matches("telephone-event", 8_000, &[1]),
         // Dynamic payload types carry no fixed meaning, so dispatch on the
         // encoding name the peer declared rather than assuming one codec owns
-        // the whole range. This is what lets AMR and Opus coexist above 96.
+        // the whole range. This is what lets AMR and Opus coexist above 96,
+        // and telephone-event sit on any number (M5): it always requires an
+        // explicit RFC 4733 mapping.
         96..=127 => {
-            mapping_matches("opus", 48_000, &[1, 2]) && cfg!(feature = "opus")
+            telephone_event_rate(session, payload_type).is_some()
+                || mapping_matches("opus", 48_000, &[1, 2]) && cfg!(feature = "opus")
                 || mapping_matches("AMR-WB", 16_000, &[1]) && cfg!(feature = "amr-wb")
                 || mapping_matches("AMR", 8_000, &[1]) && cfg!(feature = "amr-nb")
         }
@@ -924,7 +1057,7 @@ fn negotiated_audio_shape_from_sdp(
         18 => canonical.starts_with("G729"),
         // Any dynamic payload type may carry any of these; the rtpmap decided
         // which, and the shape check above already validated the clock rate.
-        96..=127 if payload_type != 101 => {
+        96..=127 => {
             canonical.eq_ignore_ascii_case("opus")
                 || canonical.eq_ignore_ascii_case("AMR-WB")
                 || canonical.eq_ignore_ascii_case("AMR")
@@ -975,7 +1108,7 @@ fn validate_uac_audio_answer(
         if !sdp_payload_codec_available(answer, payload_type) {
             return Err(bounded_sdp_failure("remote-answer", "unsupported-payload"));
         }
-        if !matches!(payload_type, 13 | 101) {
+        if !is_auxiliary_payload(answer, payload_type) {
             // RFC 3264 permits an answer to retain multiple formats from the
             // offer. Validate every dynamic primary payload before choosing
             // the answerer's first (preferred) format for this media session.
@@ -1011,6 +1144,29 @@ fn validate_uac_audio_answer(
         negotiated_audio_shape_from_sdp(answer, payload_type, negotiated_annex_b)?;
 
     Ok((payload_type, codec, clock_rate, channels))
+}
+
+/// M5: the telephone-event mapping an answer agreed to: a format the offer
+/// listed and the answer kept and maps to `telephone-event`.
+fn answered_telephone_event(
+    offer: &SdpSession,
+    answer: &SdpSession,
+    audio_clock_rate: u32,
+) -> Option<rvoip_rtp_core::transport::TelephoneEventFormat> {
+    let audio = |session: &SdpSession| {
+        session
+            .media_descriptions
+            .iter()
+            .find(|media| media.media.eq_ignore_ascii_case("audio"))
+            .map(|media| media.formats.clone())
+            .unwrap_or_default()
+    };
+    let offered = audio(offer);
+    let kept: Vec<String> = audio(answer)
+        .into_iter()
+        .filter(|format| offered.contains(format))
+        .collect();
+    select_telephone_event(answer, &kept, audio_clock_rate)
 }
 
 fn exact_initial_uac_offer(session: &SessionState) -> Option<&str> {
@@ -1151,6 +1307,9 @@ struct StagedMediaNegotiation {
     /// The peer's RTCP address from its `a=rtcp:` line (RFC 3605), used by
     /// a separate RTCP socket when mux was not negotiated.
     remote_rtcp_addr: Option<SocketAddr>,
+    /// M5: the RFC 4733 telephone-event mapping both sides agreed, or
+    /// `None` when the exchange agreed none.
+    telephone_event: Option<rvoip_rtp_core::transport::TelephoneEventFormat>,
     #[cfg(feature = "dtls-srtp")]
     dtls: Option<StagedDtlsHandshake>,
     /// What the session's ICE runtime does when this exchange commits.
@@ -1257,6 +1416,8 @@ pub(crate) struct PreparedMediaNegotiation {
 struct PreparedLowerMediaNegotiation {
     exact_media: ExactMediaSession,
     previous_config: MediaConfig,
+    /// The telephone-event mapping before this exchange, for a rollback.
+    previous_telephone_event: Option<Option<rvoip_rtp_core::transport::TelephoneEventFormat>>,
     srtp_rollback: Option<rvoip_rtp_core::transport::SrtpContextRollback>,
     stable_local_direction: crate::types::MediaDirection,
 }
@@ -2168,17 +2329,29 @@ impl MediaAdapter {
     /// of DTMF (PT 101) when enabled, preserving the legacy ordering
     /// the byte-fixture tests pin.
     fn effective_offered_formats_for(&self, requested: &[u8]) -> Vec<u8> {
-        let offered: Vec<u8> = requested
+        let mut offered: Vec<u8> = requested
             .iter()
             .copied()
             .filter(|payload_type| payload_codec_available(*payload_type))
             .collect();
+        // M5: events use the audio codec's clock (RFC 4733 §2.1), so an
+        // endpoint that offers Opus and telephone-event offers the 48 kHz
+        // mapping next to the 8 kHz one. A peer that does not know it
+        // ignores it.
+        if offered.contains(&111)
+            && !offered.contains(&TELEPHONE_EVENT_48K_PT)
+            && payload_codec_available(TELEPHONE_EVENT_48K_PT)
+        {
+            if let Some(at) = offered.iter().position(|pt| *pt == TELEPHONE_EVENT_PT) {
+                offered.insert(at + 1, TELEPHONE_EVENT_48K_PT);
+            }
+        }
         if !self.comfort_noise_enabled {
             return offered;
         }
         let mut out = Vec::with_capacity(offered.len() + 1);
         for pt in &offered {
-            if *pt == 101 {
+            if *pt == TELEPHONE_EVENT_PT {
                 out.push(13);
             }
             out.push(*pt);
@@ -3404,6 +3577,11 @@ impl MediaAdapter {
                 rtcp_mux: audio_rtcp_mux(&parsed_offer) && audio_rtcp_mux(&parsed_answer),
                 rtcp_xr: sdp_requests_voip_metrics_xr(&parsed_answer),
                 remote_rtcp_addr: audio_rtcp_address(&parsed_answer, remote_ip),
+                telephone_event: answered_telephone_event(
+                    &parsed_offer,
+                    &parsed_answer,
+                    clock_rate,
+                ),
                 #[cfg(feature = "dtls-srtp")]
                 dtls: staged_dtls,
                 ice: staged_ice,
@@ -3894,6 +4072,7 @@ impl MediaAdapter {
                     rtcp_mux: false,
                     rtcp_xr: false,
                     remote_rtcp_addr: None,
+                    telephone_event: None,
                     #[cfg(feature = "dtls-srtp")]
                     dtls: None,
                     ice: None,
@@ -3916,7 +4095,7 @@ impl MediaAdapter {
             srtp_required,
             session.inbound_audio_codecs.as_deref(),
         )?;
-        let negotiated_payload_type = select_primary_audio_payload(&formats)
+        let negotiated_payload_type = select_primary_audio_payload(&parsed_offer, &formats)
             .ok_or_else(|| bounded_sdp_failure("remote-offer", "missing-primary-payload"))?;
         let negotiated_annex_b = if negotiated_payload_type == 18 {
             negotiated_g729_annex_b(&parsed_offer, self.g729_annex_b)
@@ -4192,6 +4371,7 @@ impl MediaAdapter {
                 rtcp_mux,
                 rtcp_xr: sdp_requests_voip_metrics_xr(&parsed_offer),
                 remote_rtcp_addr: audio_rtcp_address(&parsed_offer, remote_ip),
+                telephone_event: select_telephone_event(&parsed_offer, &formats, clock_rate),
                 #[cfg(feature = "dtls-srtp")]
                 dtls: staged_dtls,
                 ice: staged_ice,
@@ -4576,6 +4756,7 @@ impl MediaAdapter {
         let mut lower = PreparedLowerMediaNegotiation {
             exact_media,
             previous_config,
+            previous_telephone_event: self.controller.telephone_event(&dialog_id).await,
             srtp_rollback: None,
             stable_local_direction: staged.stable_local_direction,
         };
@@ -4599,6 +4780,16 @@ impl MediaAdapter {
                 staged.remote_rtcp_addr,
             )
             .await?;
+            // M5: events are read and sent on the mapping this exchange
+            // agreed, or not at all when it agreed none.
+            self.controller
+                .set_telephone_event(&dialog_id, staged.telephone_event)
+                .await
+                .map_err(|error| {
+                    SessionError::MediaError(format!(
+                        "Failed to apply the negotiated telephone-event mapping: {error}"
+                    ))
+                })?;
 
             if let Some((_, pair)) = self.negotiated_srtp.remove(&negotiation_key) {
                 let suite = pair.suite;
@@ -4916,6 +5107,16 @@ impl MediaAdapter {
             .is_err()
         {
             rollback_failures.push("configuration");
+        }
+        if let Some(previous) = lower.previous_telephone_event {
+            if self
+                .controller
+                .set_telephone_event(&dialog_id, previous)
+                .await
+                .is_err()
+            {
+                rollback_failures.push("telephone-event");
+            }
         }
         let stable_direction = match lower.stable_local_direction {
             crate::types::MediaDirection::SendRecv => {
@@ -5814,7 +6015,7 @@ impl MediaAdapter {
         if !self
             .effective_offered_formats_for(offered_codecs)
             .into_iter()
-            .any(|payload_type| !matches!(payload_type, 13 | 101))
+            .any(|payload_type| !is_local_auxiliary_pt(payload_type))
         {
             return Err(SessionError::SDPNegotiationFailed(
                 "per-session offer contains no available audio codec".to_string(),
@@ -5833,7 +6034,7 @@ impl MediaAdapter {
         if !self
             .effective_offered_formats_for(offered_codecs)
             .into_iter()
-            .any(|payload_type| !matches!(payload_type, 13 | 101))
+            .any(|payload_type| !is_local_auxiliary_pt(payload_type))
         {
             return Err(SessionError::SDPNegotiationFailed(
                 "per-session offer contains no available audio codec".to_string(),
@@ -6119,6 +6320,11 @@ impl MediaAdapter {
         );
         let format_pts =
             apply_inbound_offer_policy(format_pts, session.inbound_audio_codecs.as_deref())?;
+        // M5: a re-offer keeps the telephone-event number the peer chose.
+        let (format_pts, peer_telephone_event) = offer_formats_keeping_telephone_event(
+            format_pts,
+            self.controller.telephone_event(dialog_id).await.flatten(),
+        );
         let format_strings: Vec<String> = format_pts.iter().map(|pt| pt.to_string()).collect();
         let formats_ref: Vec<&str> = format_strings.iter().map(|s| s.as_str()).collect();
         let mut sdp_builder = SdpBuilder::new("Session")
@@ -6171,6 +6377,15 @@ impl MediaAdapter {
             }
         }
         for (pt, pt_str) in format_pts.iter().zip(format_strings.iter()) {
+            if let Some(event) = peer_telephone_event.filter(|event| event.payload_type == *pt) {
+                media_builder = media_builder
+                    .rtpmap(
+                        pt_str.as_str(),
+                        format!("telephone-event/{}", event.clock_rate),
+                    )
+                    .fmtp(pt_str.as_str(), TELEPHONE_EVENT_FMTP);
+                continue;
+            }
             if let Some(rtpmap) = rtpmap_for_pt(*pt) {
                 media_builder = media_builder.rtpmap(pt_str.as_str(), rtpmap);
             }
@@ -7419,7 +7634,11 @@ fn apply_inbound_offer_policy(formats: Vec<u8>, policy: Option<&[String]>) -> Re
     if selected.is_empty() {
         return Err(bounded_sdp_failure("local-offer", "no-policy-overlap"));
     }
-    selected.extend(formats.into_iter().filter(|pt| matches!(pt, 13 | 101)));
+    // The 48 kHz telephone-event mapping goes with Opus only.
+    let opus = selected.contains(&111);
+    selected.extend(formats.into_iter().filter(|pt| {
+        matches!(*pt, 13 | TELEPHONE_EVENT_PT) || (*pt == TELEPHONE_EVENT_48K_PT && opus)
+    }));
     Ok(selected)
 }
 
@@ -7452,7 +7671,36 @@ fn compute_answer_formats_with_policy(
     srtp_required: bool,
     policy: Option<&[String]>,
 ) -> Result<Vec<String>> {
-    let mut supported: Vec<String> = offered_codecs.iter().map(|pt| pt.to_string()).collect();
+    // M5: telephone-event is matched by its rtpmap, never by number: the
+    // offer may put it on any dynamic payload type, and may use one of our
+    // own numbers for a codec.
+    let telephone_event_enabled = offered_codecs
+        .iter()
+        .any(|pt| matches!(*pt, TELEPHONE_EVENT_PT | TELEPHONE_EVENT_48K_PT));
+    let mut supported: Vec<String> = offered_codecs
+        .iter()
+        .filter(|pt| !matches!(**pt, TELEPHONE_EVENT_PT | TELEPHONE_EVENT_48K_PT))
+        .map(|pt| pt.to_string())
+        .collect();
+    if telephone_event_enabled {
+        if let Some(audio) = offer
+            .media_descriptions
+            .iter()
+            .find(|media| media.media.eq_ignore_ascii_case("audio"))
+        {
+            for format in &audio.formats {
+                let Ok(payload_type) = format.parse::<u8>() else {
+                    continue;
+                };
+                if (96..=127).contains(&payload_type)
+                    && telephone_event_rate(offer, payload_type).is_some()
+                    && !supported.contains(format)
+                {
+                    supported.push(format.clone());
+                }
+            }
+        }
+    }
 
     // Dynamic payload numbers belong to the offer, not to a codec. Our
     // capability list uses fixed numbers to *represent* support; when the peer
@@ -7477,7 +7725,7 @@ fn compute_answer_formats_with_policy(
                 let Ok(payload_type) = format.parse::<u8>() else {
                     continue;
                 };
-                if !(96..=127).contains(&payload_type) || payload_type == 101 {
+                if !(96..=127).contains(&payload_type) {
                     continue;
                 }
                 let Some(mapping) = audio_rtpmap(offer, payload_type) else {
@@ -7507,7 +7755,6 @@ fn compute_answer_formats_with_policy(
                     continue;
                 };
                 if (96..=127).contains(&payload_type)
-                    && payload_type != 101
                     && audio_rtpmap(offer, payload_type)
                         .is_some_and(|mapping| mapping.encoding_name.eq_ignore_ascii_case("opus"))
                     && !supported.contains(format)
@@ -7566,7 +7813,7 @@ fn compute_answer_formats_with_policy(
         if !sdp_payload_codec_available(offer, payload_type) {
             continue;
         }
-        if matches!(payload_type, 13 | 101) {
+        if is_auxiliary_payload(offer, payload_type) {
             auxiliary.push(format);
         } else {
             let rank = match policy {
@@ -7591,6 +7838,21 @@ fn compute_answer_formats_with_policy(
     }
 
     let primary = primary.ok_or_else(|| bounded_sdp_failure("format-match", "no-primary"))?;
+    // M5: one telephone-event mapping is answered: the one at the chosen
+    // codec's clock rate (a browser offers 48000 and 8000 next to Opus and
+    // G.711), or the offer's first when none matches.
+    let audio_clock_rate = primary
+        .parse::<u8>()
+        .ok()
+        .and_then(|pt| negotiated_audio_shape_from_sdp(offer, pt, false).ok())
+        .map_or(8_000, |(_, clock_rate, _)| clock_rate);
+    let telephone_event =
+        select_telephone_event(offer, &auxiliary, audio_clock_rate).map(|te| te.payload_type);
+    auxiliary.retain(|format| {
+        format.parse::<u8>().is_ok_and(|pt| {
+            telephone_event_rate(offer, pt).is_none() || Some(pt) == telephone_event
+        })
+    });
     let mut answer = Vec::with_capacity(1 + auxiliary.len());
     answer.push(primary);
     answer.extend(auxiliary);
@@ -7690,6 +7952,259 @@ mod sdp_format_tests {
         )
         .unwrap();
         assert_eq!(formats, vec!["96", "101"]);
+    }
+
+    /// What a browser offers: Opus with `telephone-event/48000` on 110,
+    /// G.711 with `telephone-event/8000` on 126.
+    fn browser_audio_offer() -> SdpSession {
+        SdpBuilder::new("Session")
+            .origin("-", "0", "0", "IN", "IP4", "127.0.0.1")
+            .connection("IN", "IP4", "127.0.0.1")
+            .time("0", "0")
+            .media_audio(9, "RTP/AVP")
+            .formats(&["111", "0", "8", "110", "126"])
+            .rtpmap("111", "opus/48000/2")
+            .rtpmap("0", "PCMU/8000")
+            .rtpmap("8", "PCMA/8000")
+            .rtpmap("110", "telephone-event/48000")
+            .rtpmap("126", "telephone-event/8000")
+            .done()
+            .build()
+            .unwrap()
+    }
+
+    /// M5: the event clock follows the audio codec (RFC 4733 2.1). A
+    /// browser's offer answered with Opus keeps `telephone-event/48000`;
+    /// answered with G.711 it keeps `telephone-event/8000`.
+    #[test]
+    fn m5_the_answered_telephone_event_matches_the_audio_clock() {
+        let offer = browser_audio_offer();
+        if cfg!(feature = "opus") {
+            let formats =
+                compute_answer_formats(&offer, &[111, 0, 8, 101], true, false, false).unwrap();
+            assert_eq!(formats, vec!["111", "110"]);
+            assert_eq!(
+                select_telephone_event(&offer, &formats, 48_000),
+                Some(rvoip_rtp_core::transport::TelephoneEventFormat {
+                    payload_type: 110,
+                    clock_rate: 48_000
+                })
+            );
+        }
+        let formats = compute_answer_formats(&offer, &[0, 8, 101], true, false, false).unwrap();
+        assert_eq!(formats, vec!["0", "126"]);
+        assert_eq!(
+            select_telephone_event(&offer, &formats, 8_000),
+            Some(rvoip_rtp_core::transport::TelephoneEventFormat {
+                payload_type: 126,
+                clock_rate: 8_000
+            })
+        );
+        assert_eq!(
+            answer_rtpmap_for_pt(&offer, 126).as_deref(),
+            Some("telephone-event/8000")
+        );
+        assert_eq!(
+            answer_rtpmap_for_pt(&offer, 110).as_deref(),
+            Some("telephone-event/48000")
+        );
+        // The fmtp follows the mapping, not the number.
+        assert_eq!(
+            answer_fmtp_for_pt(&offer, 126, false).as_deref(),
+            Some("0-15")
+        );
+        assert_eq!(
+            answer_fmtp_for_pt(&offer, 110, false).as_deref(),
+            Some("0-15")
+        );
+    }
+
+    /// M5: a peer that maps events only at another rate than its audio
+    /// (Opus with `telephone-event/8000`) still gets them, on its clock; a
+    /// peer that offers none gets none, which the application can see.
+    #[test]
+    fn m5_a_lone_or_missing_telephone_event_mapping_is_reported_as_it_is() {
+        let build = |formats: &[&str], with_event: bool| {
+            let mut media = SdpBuilder::new("Session")
+                .origin("-", "0", "0", "IN", "IP4", "127.0.0.1")
+                .connection("IN", "IP4", "127.0.0.1")
+                .time("0", "0")
+                .media_audio(9, "RTP/AVP")
+                .formats(formats)
+                .rtpmap("0", "PCMU/8000")
+                .rtpmap("96", "opus/48000/2");
+            if with_event {
+                media = media.rtpmap("100", "telephone-event/8000");
+            }
+            media.done().build().unwrap()
+        };
+        if cfg!(feature = "opus") {
+            let offer = build(&["96", "100"], true);
+            let formats =
+                compute_answer_formats(&offer, &[111, 0, 101], true, false, false).unwrap();
+            assert_eq!(formats, vec!["96", "100"]);
+            assert_eq!(
+                select_telephone_event(&offer, &formats, 48_000),
+                Some(rvoip_rtp_core::transport::TelephoneEventFormat {
+                    payload_type: 100,
+                    clock_rate: 8_000
+                })
+            );
+        }
+        let offer = build(&["0"], false);
+        let formats = compute_answer_formats(&offer, &[0, 8, 101], true, false, false).unwrap();
+        assert_eq!(formats, vec!["0"]);
+        assert_eq!(select_telephone_event(&offer, &formats, 8_000), None);
+        // Payload type 101 listed without a telephone-event rtpmap is not one.
+        let unmapped = build(&["0", "101"], false);
+        let formats = compute_answer_formats(&unmapped, &[0, 8, 101], true, false, false).unwrap();
+        assert_eq!(formats, vec!["0"]);
+    }
+
+    /// M5: our own number for telephone-event may be the peer's number for
+    /// a codec. The rtpmap decides.
+    #[cfg(feature = "opus")]
+    #[test]
+    fn m5_payload_type_101_can_be_the_peers_opus() {
+        let offer = SdpBuilder::new("Session")
+            .origin("-", "0", "0", "IN", "IP4", "127.0.0.1")
+            .connection("IN", "IP4", "127.0.0.1")
+            .time("0", "0")
+            .media_audio(9, "RTP/AVP")
+            .formats(&["101", "97"])
+            .rtpmap("101", "opus/48000/2")
+            .rtpmap("97", "telephone-event/48000")
+            .done()
+            .build()
+            .unwrap();
+        let formats = compute_answer_formats(&offer, &[111, 0, 101], true, false, false).unwrap();
+        assert_eq!(formats, vec!["101", "97"]);
+        assert_eq!(select_primary_audio_payload(&offer, &formats), Some(101));
+        assert_eq!(answer_fmtp_for_pt(&offer, 101, false), None);
+        // Without Opus in our own list, 101 is not acceptable as a codec.
+        assert!(compute_answer_formats(&offer, &[0, 101], true, false, false).is_err());
+    }
+
+    /// M5: as the offerer, the answer's kept mapping decides, at the audio
+    /// clock: an Opus answer selects our `telephone-event/48000` (110), a
+    /// G.711 answer our `telephone-event/8000` (101), an answer without
+    /// telephone-event none.
+    #[test]
+    fn m5_the_offerer_reads_the_mapping_from_the_answer() {
+        let ours = |formats: &[&str]| {
+            SdpBuilder::new("Session")
+                .origin("-", "0", "0", "IN", "IP4", "127.0.0.1")
+                .connection("IN", "IP4", "127.0.0.1")
+                .time("0", "0")
+                .media_audio(9, "RTP/AVP")
+                .formats(formats)
+                .rtpmap("111", "opus/48000/2")
+                .rtpmap("0", "PCMU/8000")
+                .rtpmap("101", "telephone-event/8000")
+                .rtpmap("110", "telephone-event/48000")
+                .done()
+                .build()
+                .unwrap()
+        };
+        let offer = ours(&["111", "0", "101", "110"]);
+        let event = |payload_type, clock_rate| {
+            Some(rvoip_rtp_core::transport::TelephoneEventFormat {
+                payload_type,
+                clock_rate,
+            })
+        };
+        assert_eq!(
+            answered_telephone_event(&offer, &ours(&["111", "110", "101"]), 48_000),
+            event(110, 48_000)
+        );
+        assert_eq!(
+            answered_telephone_event(&offer, &ours(&["0", "101"]), 8_000),
+            event(101, 8_000)
+        );
+        // An Opus answer that kept only the 8 kHz mapping uses that one.
+        assert_eq!(
+            answered_telephone_event(&offer, &ours(&["111", "101"]), 48_000),
+            event(101, 8_000)
+        );
+        assert_eq!(answered_telephone_event(&offer, &ours(&["0"]), 8_000), None);
+        // A mapping the offer did not list is not ours to use.
+        let narrow_offer = ours(&["0", "101"]);
+        assert_eq!(
+            answered_telephone_event(&narrow_offer, &ours(&["0", "110"]), 8_000),
+            None
+        );
+    }
+
+    /// M5: a re-offer keeps the telephone-event number the peer chose, and
+    /// our own numbers otherwise.
+    #[test]
+    fn m5_a_reoffer_keeps_the_peers_telephone_event_number() {
+        let event = |payload_type, clock_rate| {
+            Some(rvoip_rtp_core::transport::TelephoneEventFormat {
+                payload_type,
+                clock_rate,
+            })
+        };
+        assert_eq!(
+            offer_formats_keeping_telephone_event(vec![0, 8, 101], event(96, 8_000)),
+            (vec![0, 8, 96], event(96, 8_000))
+        );
+        assert_eq!(
+            offer_formats_keeping_telephone_event(vec![111, 0, 101, 110], event(126, 48_000)),
+            (vec![111, 0, 126], event(126, 48_000))
+        );
+        // Our own mappings, a leg with none, and an offer without
+        // telephone-event are left as they are.
+        assert_eq!(
+            offer_formats_keeping_telephone_event(vec![0, 8, 101], event(101, 8_000)),
+            (vec![0, 8, 101], None)
+        );
+        assert_eq!(
+            offer_formats_keeping_telephone_event(vec![0, 8, 101], None),
+            (vec![0, 8, 101], None)
+        );
+        assert_eq!(
+            offer_formats_keeping_telephone_event(vec![0, 8], event(96, 8_000)),
+            (vec![0, 8], None)
+        );
+        // The peer's number is a codec in this offer: no telephone-event.
+        assert_eq!(
+            offer_formats_keeping_telephone_event(vec![111, 0, 101], event(111, 8_000)),
+            (vec![111, 0], None)
+        );
+    }
+
+    /// M5: telephone-event is a dynamic payload: the offer picks its number
+    /// and the answer uses that number, whatever it is.
+    #[test]
+    fn m5_telephone_event_is_answered_on_the_offered_payload_type() {
+        for payload_type in ["96", "100", "126"] {
+            let offer = SdpBuilder::new("Session")
+                .origin("-", "0", "0", "IN", "IP4", "127.0.0.1")
+                .connection("IN", "IP4", "127.0.0.1")
+                .time("0", "0")
+                .media_audio(9, "RTP/AVP")
+                .formats(&["0", "8", payload_type])
+                .rtpmap("0", "PCMU/8000")
+                .rtpmap("8", "PCMA/8000")
+                .rtpmap(payload_type, "telephone-event/8000")
+                .fmtp(payload_type, "0-16")
+                .done()
+                .build()
+                .unwrap();
+            for strict in [true, false] {
+                assert_eq!(
+                    compute_answer_formats(&offer, &[0, 8, 101], strict, false, false).unwrap(),
+                    vec!["0", payload_type],
+                    "telephone-event offered on {payload_type} was not answered on it"
+                );
+            }
+            // An endpoint that does not do telephone-event does not answer it.
+            assert_eq!(
+                compute_answer_formats(&offer, &[0, 8], true, false, false).unwrap(),
+                vec!["0"]
+            );
+        }
     }
 
     #[test]
@@ -8931,6 +9446,208 @@ mod sdp_format_tests {
                 "{what} connection address: {refused:?}"
             );
         }
+    }
+
+    /// An audio offer with the given formats; `rtpmaps` are `(pt, mapping)`.
+    fn m5_offer(formats: &[&str], rtpmaps: &[(&str, &str)]) -> String {
+        let mut media = SdpBuilder::new("Session")
+            .origin("-", "1", "0", "IN", "IP4", "127.0.0.1")
+            .connection("IN", "IP4", "127.0.0.1")
+            .time("0", "0")
+            .media_audio(40_000, "RTP/AVP")
+            .formats(formats);
+        for (payload_type, mapping) in rtpmaps {
+            media = media.rtpmap(*payload_type, *mapping);
+        }
+        media
+            .attribute("sendrecv", None::<String>)
+            .done()
+            .build()
+            .expect("offer")
+            .to_string()
+    }
+
+    /// M5: telephone-event offered on payload types 96, 100 and 126 is
+    /// answered on that number with its rtpmap and fmtp, the leg then reads
+    /// and sends events on it, and a later re-offer keeps the number.
+    #[tokio::test]
+    async fn m5_an_offered_telephone_event_number_is_answered_used_and_kept() {
+        for (index, payload_type) in ["96", "100", "126"].into_iter().enumerate() {
+            let (adapter, controller, session_id) = s8_leg(
+                &format!("m5-answer-{payload_type}"),
+                38_000 + 200 * index as u16,
+            )
+            .await;
+            let offer = m5_offer(
+                &["0", payload_type],
+                &[("0", "PCMU/8000"), (payload_type, "telephone-event/8000")],
+            );
+            let (answer, _) = adapter
+                .negotiate_sdp_as_uas(&session_id, &offer)
+                .await
+                .expect("answer");
+            assert!(
+                answer.contains(&format!(" RTP/AVP 0 {payload_type}\r\n")),
+                "telephone-event on {payload_type} was not answered: {answer}"
+            );
+            assert!(
+                answer.contains(&format!("a=rtpmap:{payload_type} telephone-event/8000\r\n")),
+                "{answer}"
+            );
+            assert!(
+                answer.contains(&format!("a=fmtp:{payload_type} 0-15\r\n")),
+                "{answer}"
+            );
+            let number: u8 = payload_type.parse().unwrap();
+            if number != 101 {
+                assert!(!answer.contains("a=rtpmap:101 "), "{answer}");
+            }
+            let dialog = adapter.current_media(&session_id).expect("media").dialog_id;
+            let expected = rvoip_rtp_core::transport::TelephoneEventFormat {
+                payload_type: number,
+                clock_rate: 8_000,
+            };
+            assert_eq!(
+                controller.telephone_event(&dialog).await,
+                Some(Some(expected))
+            );
+            assert_eq!(
+                adapter
+                    .media_diagnostics(&session_id)
+                    .await
+                    .expect("diagnostics")
+                    .telephone_event,
+                Some(expected),
+                "the application cannot see the negotiated mapping"
+            );
+            adapter
+                .send_dtmf_rfc4733(&session_id, '5', 100)
+                .await
+                .expect("a digit on the negotiated mapping");
+
+            // Our own re-offer on this leg keeps the peer's number.
+            let reoffer = adapter
+                .generate_local_sdp(&session_id)
+                .await
+                .expect("re-offer");
+            assert!(
+                reoffer.contains(&format!("a=rtpmap:{payload_type} telephone-event/8000\r\n"))
+                    && reoffer.contains(&format!("a=fmtp:{payload_type} 0-15\r\n")),
+                "the re-offer moved telephone-event off {payload_type}: {reoffer}"
+            );
+            assert!(
+                !reoffer.contains("a=rtpmap:101 telephone-event"),
+                "{reoffer}"
+            );
+        }
+    }
+
+    /// M5: a browser's offer (Opus, G.711, `telephone-event/48000` on 110
+    /// and `/8000` on 126) answered with Opus keeps the 48 kHz mapping, and
+    /// the leg uses it.
+    #[cfg(feature = "opus")]
+    #[tokio::test]
+    async fn m5_an_opus_leg_takes_the_48k_telephone_event() {
+        let (mut adapter, controller, session_id) = s8_leg("m5-browser", 38_800).await;
+        adapter.set_offered_codecs(vec![111, 0, 8, 101]);
+        let offer = m5_offer(
+            &["111", "0", "8", "110", "126"],
+            &[
+                ("111", "opus/48000/2"),
+                ("0", "PCMU/8000"),
+                ("8", "PCMA/8000"),
+                ("110", "telephone-event/48000"),
+                ("126", "telephone-event/8000"),
+            ],
+        );
+        let (answer, _) = adapter
+            .negotiate_sdp_as_uas(&session_id, &offer)
+            .await
+            .expect("answer");
+        assert!(answer.contains(" RTP/AVP 111 110\r\n"), "{answer}");
+        assert!(
+            answer.contains("a=rtpmap:110 telephone-event/48000\r\n")
+                && answer.contains("a=fmtp:110 0-15\r\n"),
+            "{answer}"
+        );
+        assert!(!answer.contains("telephone-event/8000"), "{answer}");
+        let dialog = adapter.current_media(&session_id).expect("media").dialog_id;
+        assert_eq!(
+            controller.telephone_event(&dialog).await,
+            Some(Some(rvoip_rtp_core::transport::TelephoneEventFormat {
+                payload_type: 110,
+                clock_rate: 48_000,
+            }))
+        );
+
+        // As the offerer, Opus brings the 48 kHz mapping with it.
+        let (mut adapter, _controller, session_id) = s8_leg("m5-opus-offer", 39_000).await;
+        adapter.set_offered_codecs(vec![111, 0, 8, 101]);
+        let ours = adapter
+            .generate_local_sdp(&session_id)
+            .await
+            .expect("offer");
+        assert!(ours.contains(" 111 0 8 101 110\r\n"), "{ours}");
+        assert!(
+            ours.contains("a=rtpmap:101 telephone-event/8000\r\n")
+                && ours.contains("a=rtpmap:110 telephone-event/48000\r\n")
+                && ours.contains("a=fmtp:110 0-15\r\n"),
+            "{ours}"
+        );
+        // Without Opus there is no 48 kHz mapping to offer.
+        let (adapter, _controller, session_id) = s8_leg("m5-g711-offer", 39_200).await;
+        let ours = adapter
+            .generate_local_sdp(&session_id)
+            .await
+            .expect("offer");
+        assert!(!ours.contains("telephone-event/48000"), "{ours}");
+    }
+
+    /// M5: a leg whose offer carried no telephone-event has none: the
+    /// application sees that and RFC 4733 sending fails, so it can use SIP
+    /// INFO. A later exchange that adds the mapping turns it on.
+    #[tokio::test]
+    async fn m5_a_leg_without_telephone_event_says_so() {
+        let (adapter, controller, session_id) = s8_leg("m5-none", 39_400).await;
+        let (answer, _) = adapter
+            .negotiate_sdp_as_uas(&session_id, &m5_offer(&["0"], &[("0", "PCMU/8000")]))
+            .await
+            .expect("answer");
+        assert!(!answer.contains("telephone-event"), "{answer}");
+        let dialog = adapter.current_media(&session_id).expect("media").dialog_id;
+        assert_eq!(controller.telephone_event(&dialog).await, Some(None));
+        assert_eq!(
+            adapter
+                .media_diagnostics(&session_id)
+                .await
+                .expect("diagnostics")
+                .telephone_event,
+            None
+        );
+        assert!(
+            adapter
+                .send_dtmf_rfc4733(&session_id, '5', 100)
+                .await
+                .is_err(),
+            "RFC 4733 was sent to a leg that did not negotiate it"
+        );
+
+        let with = m5_offer(
+            &["0", "97"],
+            &[("0", "PCMU/8000"), ("97", "telephone-event/8000")],
+        )
+        .replace("o=- 1 0", "o=- 1 1");
+        adapter
+            .negotiate_sdp_as_uas(&session_id, &with)
+            .await
+            .expect("re-offer with telephone-event");
+        assert_eq!(
+            controller.telephone_event(&dialog).await,
+            Some(Some(rvoip_rtp_core::transport::TelephoneEventFormat {
+                payload_type: 97,
+                clock_rate: 8_000,
+            }))
+        );
     }
 
     /// H6: Opus is framed at 20 ms; offers and answers say so.
@@ -11495,7 +12212,9 @@ a=rtpmap:101 telephone-event/8000\r\n";
     #[test]
     fn auxiliary_only_audio_formats_do_not_fall_back_to_pcmu() {
         let formats = vec!["13".to_string(), "101".to_string()];
-        assert_eq!(select_primary_audio_payload(&formats), None);
+        // Auxiliary formats are told from codecs by their rtpmap (M5).
+        let described = dynamic_audio_offer("101", "telephone-event/8000");
+        assert_eq!(select_primary_audio_payload(&described, &formats), None);
     }
 
     /// A minimal audio offer with one dynamic payload type and its rtpmap.
@@ -12244,6 +12963,7 @@ a=rtpmap:101 telephone-event/8000\r\n";
             rtcp_mux: false,
             rtcp_xr: false,
             remote_rtcp_addr: None,
+            telephone_event: Some(Default::default()),
             #[cfg(feature = "dtls-srtp")]
             dtls: None,
             ice: None,
@@ -12442,6 +13162,7 @@ a=rtpmap:101 telephone-event/8000\r\n";
             rtcp_mux: false,
             rtcp_xr: false,
             remote_rtcp_addr: None,
+            telephone_event: Some(Default::default()),
             #[cfg(feature = "dtls-srtp")]
             dtls: None,
             ice: None,
@@ -12550,6 +13271,7 @@ a=rtpmap:101 telephone-event/8000\r\n";
                 rtcp_mux: false,
                 rtcp_xr: false,
                 remote_rtcp_addr: None,
+                telephone_event: Some(Default::default()),
                 #[cfg(feature = "dtls-srtp")]
                 dtls: None,
                 ice: None,
@@ -12753,6 +13475,7 @@ a=rtpmap:101 telephone-event/8000\r\n";
                 rtcp_mux: false,
                 rtcp_xr: false,
                 remote_rtcp_addr: None,
+                telephone_event: Some(Default::default()),
                 #[cfg(feature = "dtls-srtp")]
                 dtls: None,
                 ice: None,

@@ -150,7 +150,9 @@ fn validate_codec_shape(codec: &NegotiatedAudioCodec) -> Result<()> {
     }
 
     if codec.name.eq_ignore_ascii_case("opus") {
-        if codec.payload_type < 96 || codec.payload_type == 101 {
+        // Any dynamic number: which one carries telephone-event is the
+        // peer's choice too (M5), so 101 is not reserved for it.
+        if codec.payload_type < 96 {
             return Err(CodecError::InvalidParameters {
                 details: format!(
                     "Opus requires a negotiated dynamic RTP payload type, got {}",
@@ -196,7 +198,9 @@ fn validate_codec_shape(codec: &NegotiatedAudioCodec) -> Result<()> {
         // **This arm must stay immediately before the catch-all below.** That
         // catch-all demands 8000 Hz, and AMR-WB is 16000; reaching it refuses
         // every wideband session with a message about narrowband's rate.
-        if codec.payload_type < 96 || codec.payload_type == 101 {
+        // Any dynamic number: which one carries telephone-event is the
+        // peer's choice too (M5), so 101 is not reserved for it.
+        if codec.payload_type < 96 {
             return Err(CodecError::InvalidParameters {
                 details: format!(
                     "{} requires a negotiated dynamic RTP payload type, got {}",
@@ -831,12 +835,14 @@ mod tests {
     #[test]
     #[cfg(feature = "amr-nb")]
     fn amr_requires_a_dynamic_payload_type() {
-        for payload_type in [0u8, 8, 18, 95, 101] {
+        for payload_type in [0u8, 8, 18, 95] {
             let err = resolve_codec(&amr_config("AMR", payload_type, 8_000, ""))
                 .expect_err("a non-dynamic payload type must be refused");
             assert!(err.to_string().contains("dynamic"), "{payload_type}: {err}");
         }
         assert!(resolve_codec(&amr_config("AMR", 96, 8_000, "")).is_ok());
+        // M5: 101 is dynamic; telephone-event has no claim on it.
+        assert!(resolve_codec(&amr_config("AMR", 101, 8_000, "")).is_ok());
         assert!(resolve_codec(&amr_config("AMR", 127, 8_000, "")).is_ok());
     }
 
@@ -1261,14 +1267,23 @@ mod tests {
 
     #[cfg(feature = "opus")]
     #[test]
-    fn opus_requires_a_dynamic_non_dtmf_payload() {
-        for payload_type in [0, 8, 18, 101] {
+    fn opus_requires_a_dynamic_payload() {
+        for payload_type in [0, 8, 18] {
             let invalid =
                 config("opus").with_negotiated_audio_codec("opus", payload_type, 48_000, 2);
             assert!(matches!(
                 resolve_codec(&invalid),
                 Err(Error::Codec(CodecError::InvalidParameters { .. }))
             ));
+        }
+        // M5: 101 is a dynamic number like any other. A peer that maps Opus
+        // to it (and telephone-event elsewhere) gets Opus.
+        for payload_type in [96, 101, 111, 127] {
+            let valid = config("opus").with_negotiated_audio_codec("opus", payload_type, 48_000, 2);
+            assert_eq!(
+                resolve_codec(&valid).expect("dynamic Opus").payload_type,
+                payload_type
+            );
         }
     }
 

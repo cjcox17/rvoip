@@ -1212,6 +1212,8 @@ pub mod types;
 pub mod zero_copy;
 
 #[cfg(test)]
+mod telephone_event_tests;
+#[cfg(test)]
 mod tests;
 
 // Re-export important types
@@ -1522,8 +1524,9 @@ pub struct DtmfNotification {
     /// mapped to `'?'` so the callback consumer can choose to ignore.
     pub digit: char,
     /// Duration of the event at the time we observed `E=1`, converted
-    /// from RTP timestamp units to milliseconds assuming the standard
-    /// 8 kHz telephone-event clock.
+    /// from RTP timestamp units to milliseconds with the clock rate of the
+    /// leg's negotiated telephone-event mapping (8 kHz unless the SDP
+    /// agreed `telephone-event/48000` or another rate).
     pub duration_ms: u32,
     /// Sending SSRC — for b2bua disambiguation when multiple streams
     /// share a socket.
@@ -1604,6 +1607,12 @@ pub struct MediaSessionController {
     /// end-of-event frame), deduping the two extra RFC 4733 §2.5.1.3
     /// retransmissions on the sender side.
     pub(super) dtmf_callbacks: Arc<DashMap<DialogId, mpsc::Sender<DtmfNotification>>>,
+
+    /// M5: the RFC 4733 telephone-event mapping each dialog negotiated
+    /// (`None`: its SDP agreed none). A dialog without an entry has the
+    /// default mapping, `101 telephone-event/8000`.
+    pub(super) telephone_events:
+        Arc<DashMap<DialogId, Option<rvoip_rtp_core::transport::TelephoneEventFormat>>>,
 
     /// Codec mapper for payload type resolution
     pub(super) codec_mapper: Arc<CodecMapper>,
@@ -1769,6 +1778,7 @@ impl MediaSessionController {
             transcode_inputs: Arc::new(DashMap::new()),
             audio_frame_callbacks: Arc::new(DashMap::with_capacity(capacity_hint)),
             dtmf_callbacks: Arc::new(DashMap::with_capacity(capacity_hint)),
+            telephone_events: Arc::new(DashMap::new()),
             codec_mapper,
             rtp_bridge,
             bridges: Arc::default(),
@@ -2110,6 +2120,7 @@ impl MediaSessionController {
             transcode_inputs: Arc::new(DashMap::new()),
             audio_frame_callbacks: Arc::new(DashMap::new()),
             dtmf_callbacks: Arc::new(DashMap::new()),
+            telephone_events: Arc::new(DashMap::new()),
             codec_mapper,
             rtp_bridge,
             bridges: Arc::default(),
@@ -2795,6 +2806,7 @@ impl MediaSessionController {
         self.advanced_processors.remove(dialog_id);
         self.audio_frame_callbacks.remove(dialog_id);
         self.dtmf_callbacks.remove(dialog_id);
+        self.telephone_events.remove(dialog_id);
         self.cn_gate_state.remove(dialog_id);
         self.codec_runtimes.remove(dialog_id);
         self.dtls_status.remove(dialog_id);
@@ -3283,6 +3295,7 @@ impl MediaSessionController {
         let audio_frame_callbacks = self.audio_frame_callbacks.clone();
         let transcode_inputs = self.transcode_inputs.clone();
         let dtmf_callbacks = self.dtmf_callbacks.clone();
+        let telephone_events = self.telephone_events.clone();
         let codec_runtimes = self.codec_runtimes.clone();
         let media_directions = self.media_directions.clone();
 
@@ -3374,11 +3387,13 @@ impl MediaSessionController {
                                     );
                                     // A delayed audio packet from an earlier negotiation
                                     // must never become raw audio on the other leg.
-                                    let non_audio = matches!(
-                                        packet.header.payload_type,
-                                        crate::codec::audio::payload_type::COMFORT_NOISE
-                                            | bridge::TELEPHONE_EVENT_PAYLOAD_TYPE
-                                    );
+                                    // M5: a telephone-event on the leg's negotiated
+                                    // payload type never gets here (the transport
+                                    // hands it up as a typed event). A packet on
+                                    // 101 when the leg agreed another mapping, or
+                                    // none, is not an event and is not forwarded.
+                                    let non_audio = packet.header.payload_type
+                                        == crate::codec::audio::payload_type::COMFORT_NOISE;
                                     // Telephone-event and comfort-noise packets share
                                     // the audio SSRC's sequence space. The reorder
                                     // window must step over them, or it waits for
@@ -3614,10 +3629,18 @@ impl MediaSessionController {
                                     12..=15 => (b'A' + (event - 12)) as char,
                                     _ => '?',
                                 };
-                                // RFC 4733 telephone-event clock is
-                                // 8 kHz by default; one timestamp tick
-                                // is 1/8 ms, hence / 8.
-                                let duration_ms = (duration as u32) / 8;
+                                // M5: the duration field counts in the
+                                // clock of the leg's telephone-event
+                                // mapping (8 kHz next to G.711, 48 kHz
+                                // next to Opus).
+                                let duration_ms = telephone_events
+                                    .get(&dialog_id)
+                                    .map_or_else(
+                                        || Some(Default::default()),
+                                        |entry| *entry.value(),
+                                    )
+                                    .unwrap_or_default()
+                                    .duration_ms(duration);
                                 let notification = DtmfNotification {
                                     digit,
                                     duration_ms,

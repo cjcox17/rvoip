@@ -311,6 +311,61 @@ pub struct TransportReceiveDiagnostics {
 /// Payload type RFC 4733 telephone-events use unless the SDP mapped another.
 pub const DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE: u8 = 101;
 
+/// Clock rate of `telephone-event/8000`, the mapping a leg has until its SDP
+/// says otherwise.
+pub const DEFAULT_TELEPHONE_EVENT_CLOCK_RATE: u32 = 8_000;
+
+/// Stored payload type meaning "no telephone-event on this leg" (payload
+/// types are 7 bits, so 0xFF is never one).
+const NO_TELEPHONE_EVENT: u8 = 0xFF;
+
+/// The RFC 4733 `telephone-event` mapping one leg negotiated: the payload
+/// type its SDP gave the events and the clock their duration field counts
+/// in. RFC 4733 §2.1 ties that clock to the audio codec's RTP clock, so an
+/// Opus leg uses `telephone-event/48000` and a G.711 leg
+/// `telephone-event/8000`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TelephoneEventFormat {
+    /// RTP payload type (0..=127) carrying the events on this leg.
+    pub payload_type: u8,
+    /// Clock rate of the rtpmap, in Hz. The duration field of an event is
+    /// in these units.
+    pub clock_rate: u32,
+}
+
+impl Default for TelephoneEventFormat {
+    fn default() -> Self {
+        Self {
+            payload_type: DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE,
+            clock_rate: DEFAULT_TELEPHONE_EVENT_CLOCK_RATE,
+        }
+    }
+}
+
+impl TelephoneEventFormat {
+    /// Milliseconds an event's duration field stands for on this leg.
+    pub fn duration_ms(&self, duration: u16) -> u32 {
+        let rate = u64::from(self.clock_rate.max(1));
+        ((u64::from(duration) * 1000 + rate / 2) / rate) as u32
+    }
+
+    /// The duration field for `duration_ms` on this leg. The field is 16
+    /// bits (RFC 4733 §2.3.5), so a longer event saturates at 0xFFFF:
+    /// 8.19 s at 8 kHz, 1.36 s at 48 kHz.
+    pub fn duration_units(&self, duration_ms: u32) -> u16 {
+        let units = u64::from(duration_ms) * u64::from(self.clock_rate) / 1000;
+        u16::try_from(units).unwrap_or(u16::MAX)
+    }
+
+    /// Re-express a duration field counted on this leg's clock in
+    /// `other`'s clock (a digit relayed between an 8 kHz and a 48 kHz leg).
+    pub fn rescale_duration(&self, duration: u16, other: &TelephoneEventFormat) -> u16 {
+        let from = u64::from(self.clock_rate.max(1));
+        let units = (u64::from(duration) * u64::from(other.clock_rate) + from / 2) / from;
+        u16::try_from(units).unwrap_or(u16::MAX)
+    }
+}
+
 #[derive(Debug, Default)]
 struct ReceiveCounters {
     datagrams: AtomicU64,
@@ -505,6 +560,8 @@ pub struct UdpRtpTransport {
     /// Payload type of RFC 4733 telephone-event packets on this leg
     /// ([`Self::set_telephone_event_payload_type`]).
     telephone_event_pt: Arc<std::sync::atomic::AtomicU8>,
+    /// Clock rate of this leg's telephone-event mapping.
+    telephone_event_clock_rate: Arc<std::sync::atomic::AtomicU32>,
 
     /// When the transport was made, and how long after that the last RTP
     /// packet from the peer was accepted, in milliseconds
@@ -794,6 +851,9 @@ impl UdpRtpTransport {
             dtls_ice_only: Arc::new(AtomicBool::new(false)),
             telephone_event_pt: Arc::new(std::sync::atomic::AtomicU8::new(
                 DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE,
+            )),
+            telephone_event_clock_rate: Arc::new(std::sync::atomic::AtomicU32::new(
+                DEFAULT_TELEPHONE_EVENT_CLOCK_RATE,
             )),
             created_at: Instant::now(),
             last_rtp_received_ms: Arc::new(AtomicU64::new(u64::MAX)),
@@ -1723,8 +1783,39 @@ impl UdpRtpTransport {
     }
 
     /// The payload type treated as RFC 4733 telephone-event on this leg.
+    /// When the leg negotiated none ([`Self::telephone_event`] is `None`)
+    /// this is a value no RTP packet carries.
     pub fn telephone_event_payload_type(&self) -> u8 {
         self.telephone_event_pt.load(Ordering::Relaxed)
+    }
+
+    /// M5: set the telephone-event mapping this leg negotiated, or `None`
+    /// when its SDP agreed none. With `None` no received packet is read as
+    /// a telephone-event (the payload type is then just an unnegotiated
+    /// one) and the sender has nothing to send events on.
+    pub fn set_telephone_event(&self, format: Option<TelephoneEventFormat>) {
+        match format {
+            Some(format) => {
+                self.telephone_event_clock_rate
+                    .store(format.clock_rate.max(1), Ordering::Relaxed);
+                self.telephone_event_pt
+                    .store(format.payload_type & 0x7F, Ordering::Relaxed);
+            }
+            None => self
+                .telephone_event_pt
+                .store(NO_TELEPHONE_EVENT, Ordering::Relaxed),
+        }
+    }
+
+    /// M5: the telephone-event mapping of this leg; `None` when its SDP
+    /// agreed none. A leg nobody configured has the default
+    /// (`101 telephone-event/8000`).
+    pub fn telephone_event(&self) -> Option<TelephoneEventFormat> {
+        let payload_type = self.telephone_event_pt.load(Ordering::Relaxed);
+        (payload_type != NO_TELEPHONE_EVENT).then(|| TelephoneEventFormat {
+            payload_type,
+            clock_rate: self.telephone_event_clock_rate.load(Ordering::Relaxed),
+        })
     }
 
     /// H9: how long the peer has sent no RTP: the time since the last RTP
@@ -3100,6 +3191,105 @@ mod tests {
         );
         assert!(transport.rtp_ever_received());
         assert!(transport.rtp_silent_for() < Duration::from_millis(100));
+    }
+
+    /// M5: a leg that negotiated no telephone-event reads no packet as one
+    /// (not even payload type 101), and a leg that negotiated
+    /// `telephone-event/48000` on another payload type reads that one.
+    #[tokio::test]
+    async fn m5_telephone_event_follows_the_negotiated_mapping_or_none() {
+        let config = RtpTransportConfig {
+            local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+            local_rtcp_addr: None,
+            symmetric_rtp: false,
+            rtcp_mux: true,
+            session_id: Some("m5-none".to_string()),
+            use_port_allocator: false,
+            buffer_config: Default::default(),
+        };
+        let transport = UdpRtpTransport::new(config).await.unwrap();
+        assert_eq!(
+            transport.telephone_event(),
+            Some(TelephoneEventFormat {
+                payload_type: 101,
+                clock_rate: 8_000
+            }),
+            "an unconfigured leg keeps the default mapping"
+        );
+        let ours = transport.local_rtp_addr().unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut events = transport.subscribe();
+
+        transport.set_telephone_event(None);
+        assert_eq!(transport.telephone_event(), None);
+        let stray = RtpPacket::new(
+            RtpHeader::new(101, 1, 160, 0x5151_5151),
+            Bytes::from_static(&[7, 0x8A, 0x03, 0x20]),
+        );
+        peer.send_to(&stray.serialize().unwrap(), ours)
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                event,
+                RtpEvent::MediaReceived {
+                    payload_type: 101,
+                    ..
+                }
+            ),
+            "payload type 101 was read as a telephone-event on a leg without one: {event:?}"
+        );
+
+        let browser = TelephoneEventFormat {
+            payload_type: 110,
+            clock_rate: 48_000,
+        };
+        transport.set_telephone_event(Some(browser));
+        assert_eq!(transport.telephone_event(), Some(browser));
+        let digit = RtpPacket::new(
+            RtpHeader::new(110, 2, 960, 0x5151_5151),
+            Bytes::from_static(&[5, 0x8A, 0x12, 0xC0]),
+        );
+        peer.send_to(&digit.serialize().unwrap(), ours)
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            RtpEvent::DtmfEvent {
+                event: 5,
+                end_of_event: true,
+                duration,
+                ..
+            } => assert_eq!(browser.duration_ms(duration), 100),
+            other => panic!("expected the event on payload type 110, got {other:?}"),
+        }
+    }
+
+    /// M5: durations move between the 8 kHz and 48 kHz event clocks without
+    /// changing the time they stand for.
+    #[test]
+    fn m5_event_durations_rescale_between_clock_rates() {
+        let narrow = TelephoneEventFormat::default();
+        let wide = TelephoneEventFormat {
+            payload_type: 110,
+            clock_rate: 48_000,
+        };
+        assert_eq!(narrow.duration_ms(800), 100);
+        assert_eq!(wide.duration_ms(4_800), 100);
+        assert_eq!(narrow.rescale_duration(800, &wide), 4_800);
+        assert_eq!(wide.rescale_duration(4_800, &narrow), 800);
+        assert_eq!(narrow.duration_units(100), 800);
+        assert_eq!(wide.duration_units(100), 4_800);
+        // The field is 16 bits: a long event saturates, it does not wrap.
+        assert_eq!(wide.duration_units(2_000), u16::MAX);
+        assert_eq!(narrow.rescale_duration(40_000, &wide), u16::MAX);
     }
 
     #[tokio::test]

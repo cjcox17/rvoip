@@ -63,12 +63,6 @@ use super::codec_runtime::normalized_codec_name;
 use super::types::{MediaConfig, NEGOTIATED_FMTP_PARAMETER};
 use super::{MediaSessionController, TranscodeInput, TranscodeInputs, RTP_REORDER_MAX_PACKETS};
 
-/// RFC 4733 telephone-event payload type. Both legs of a bridged call
-/// advertise it at the 8 kHz telephone-event clock, so in transcode mode these
-/// packets are relayed with their payload unchanged instead of being decoded
-/// as audio.
-pub(super) const TELEPHONE_EVENT_PAYLOAD_TYPE: u8 = 101;
-
 /// How a bridge moves payloads between its two legs.
 ///
 /// [`BridgeMode::Relay`] forwards RTP payloads byte-for-byte (the historical
@@ -283,8 +277,10 @@ impl MediaSessionController {
     /// direction decodes with the *source* leg's negotiated codec, converts the
     /// decoded PCM to the *destination* leg's negotiated rate/channel shape,
     /// and re-encodes with the destination codec. Both codecs must be
-    /// encodable/decodable in this build. RFC 4733 telephone-event packets
-    /// (payload type 101) are still relayed with their payload unchanged.
+    /// encodable/decodable in this build. RFC 4733 telephone-events are not
+    /// relayed as packets in either mode: each leg's events arrive as typed
+    /// DTMF notifications and the application sends the digit on the other
+    /// leg, with that leg's own payload type and event clock.
     ///
     /// In both modes the destination leg sends every packet on its one
     /// outgoing RTP timeline: the forwarded audio keeps its relative timing,
@@ -752,12 +748,19 @@ fn g729_annexb(fmtp: &str) -> bool {
 /// packet's payload, payload type, timestamp and marker as an outbound packet
 /// on `dst`.
 ///
-/// The destination RTP session assigns its own sequence number and SSRC, and
-/// it rebases the timestamp onto its one outgoing timeline. The forwarder is
-/// its own [`TimelineSource`], one stream per inbound SSRC, so whatever else
-/// the destination sends before, between or after (its own prompts, another
+/// The destination RTP session sends with its own SSRC, and it rebases the
+/// timestamp onto its one outgoing timeline. The forwarder is its own
+/// [`TimelineSource`], one stream per inbound SSRC, so whatever else the
+/// destination sends before, between or after (its own prompts, another
 /// bridge) the stream never steps back, while the relayed audio keeps its
 /// relative timing.
+///
+/// Sequence numbers keep their place in the source stream: a packet the
+/// source leg lost is missing on the destination leg too, and a reordered
+/// packet leaves reordered, so the far end's jitter buffer, concealment and
+/// RTCP loss figures see what happened. Packets of the source stream that
+/// are not relayed on purpose (telephone-events, payload types the
+/// destination did not negotiate) are stepped over and do not show as loss.
 ///
 /// If a lock-free `RtpSendHandle` was successfully snapshot at bridge
 /// setup, the per-packet send goes through it without locking
@@ -838,10 +841,9 @@ async fn forward_rtp(
 /// as Opus may be 111 on one leg and 96 on the other. So the source leg's
 /// audio payload type becomes the destination leg's. Comfort noise (static
 /// PT 13) passes only where this controller sends comfort noise itself and
-/// the destination codec carries it, and telephone-events keep the one
-/// telephone-event payload type this layer uses. Anything else has no
-/// meaning the destination agreed to and is dropped rather than forwarded
-/// unmapped.
+/// the destination codec carries it. Anything else, a stray telephone-event
+/// payload type included, has no meaning the destination agreed to and is
+/// dropped rather than forwarded unmapped.
 fn relay_payload_type(
     payload_type: u8,
     src: &DialogId,
@@ -865,7 +867,12 @@ fn relay_payload_type(
         {
             Some(COMFORT_NOISE_PAYLOAD_TYPE)
         }
-        TELEPHONE_EVENT_PAYLOAD_TYPE => Some(TELEPHONE_EVENT_PAYLOAD_TYPE),
+        // M5: telephone-events are not relayed as packets. The transport
+        // hands an event on the leg's negotiated payload type up as a typed
+        // DTMF event, and the application sends the digit on the other leg
+        // with that leg's own payload type and clock. A packet that gets
+        // here on some other payload type (101 on a leg that agreed another
+        // mapping, or none) is nothing the destination negotiated.
         _ => None,
     }
 }
