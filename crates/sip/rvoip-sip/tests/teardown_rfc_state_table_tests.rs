@@ -347,3 +347,26 @@ fn uas_matched_cancel_commits_cancellation_once_from_every_pre_answer_state() {
         );
     }
 }
+
+/// M13: a REFER that arrives while this side holds the call is answered the
+/// same way as one that arrives on an active call. Without a row the REFER
+/// got no final response.
+#[test]
+fn m13_refer_while_on_hold_is_accepted_like_on_an_active_call() {
+    let table = load();
+    let refer = || EventType::TransferRequested {
+        refer_to: String::new(),
+        transfer_type: String::new(),
+        transaction_id: String::new(),
+    };
+    let active = transition(&table, Role::Both, CallState::Active, refer());
+    let held = table
+        .get(&StateKey {
+            role: Role::Both,
+            state: CallState::OnHold,
+            event: refer(),
+        })
+        .expect("REFER while OnHold has no transition");
+    assert_eq!(held.next_state, Some(CallState::OnHold));
+    assert_eq!(held.actions, active.actions);
+}

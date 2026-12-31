@@ -1029,6 +1029,19 @@ transitions:
       - type: "SendReferAccepted"
     description: "Handle REFER - always accept (SimplePeer gets event via SessionCrossCrateEventHandler)"
 
+  # A REFER can arrive while this side holds the call (hold, then transfer,
+  # from the far end's point of view an ordinary transfer). Same answer as on
+  # an active call; the call stays held.
+  - role: "Both"
+    state: "OnHold"
+    event:
+      type: "TransferRequested"
+    next_state: "OnHold"
+    actions:
+      - type: "SendRefer100Trying"
+      - type: "SendReferAccepted"
+    description: "Handle REFER while on hold - same acceptance as Active"
+
   # --------------------------------------------------------------------
   # UAS-side re-INVITE / UPDATE (RFC 3261 §14, RFC 3311, RFC 4028 §9)
   # --------------------------------------------------------------------

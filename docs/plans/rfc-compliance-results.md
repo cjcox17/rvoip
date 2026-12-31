@@ -313,6 +313,28 @@ the same link). Nothing inside `dimpl` was changed.
   called, not changed). Live test: a hold or resume from a PBX that sends
   re-INVITE without SDP.
 
+### M13: transfer edge cases: partly fixed
+
+- REFER while on hold: fixed. Failing test first,
+  `rvoip-sip/tests/teardown_rfc_state_table_tests.rs`
+  `m13_refer_while_on_hold_is_accepted_like_on_an_active_call`
+  (`REFER while OnHold has no transition`); `TransferRequested` had a row for
+  `Active` only, so a REFER arriving while this side holds the call got no
+  final response. New `OnHold` row in `default.yaml`, same actions, state
+  stays `OnHold`. After: `cargo test -p rvoip-sip --test teardown_rfc_state_table_tests --test state_machine_wiring_manifest`
+  exit 0 (14 + 13 passed). Table-level test only; no end-to-end REFER-on-hold
+  call was run.
+- Final NOTIFY report: not reproduced by reading, no test written. rvoip
+  sends the final sipfrag with `Subscription-State: terminated;reason=noresource`
+  (`dialog_adapter.rs` ~5670) from `SendTransferNotifySuccess` /
+  `SendTransferNotifyFailure`. Whether the node triggers those for its own
+  B2BUA transfers is a node question (builder D).
+- Success before the target answers: not reproduced by reading, no test
+  written. As transferor, rvoip publishes `ReferCompleted` only on a final
+  2xx sipfrag and `ReferProgress` on 1xx (`session_event_handler.rs` ~6890);
+  as transferee, `SendTransferNotifySuccess` is tied to the transfer leg being
+  established. If the node reports success earlier, that is in sudosip.
+
 ## For builder D
 
 ### S2: redirect event and switch
