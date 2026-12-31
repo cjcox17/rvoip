@@ -362,7 +362,7 @@ pub use handle::{
 };
 
 // DialogIdentity (used when orchestrating attended transfer from a higher layer)
-pub use types::DialogIdentity;
+pub use types::{DialogIdentity, ReplacesRequest};
 
 // IncomingCall / IncomingCallGuard / IncomingRequest / IncomingResponse / IncomingRegister
 pub use incoming::{

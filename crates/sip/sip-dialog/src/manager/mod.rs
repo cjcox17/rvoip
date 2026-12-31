@@ -32,6 +32,7 @@ pub mod transaction {
 
 // Re-export the main DialogManager
 pub use core::DialogManager;
+pub use core::ReplacesMatch;
 
 // Re-export the STIR/SHAKEN verify-decision type for the one event-hub
 // publish path without reaching into `manager::core`.

@@ -632,7 +632,7 @@ pub use api::unified::{
 };
 pub use api::{
     Config, DtlsSetupRole, MediaMode, RegistrationHandle, RegistrationInfo, RegistrationStatus,
-    SdesBase64Mode, SipContactMode, SipTlsMode, SrtpKeyingMode, SrtpSuitePolicy,
+    ReplacesRequest, SdesBase64Mode, SipContactMode, SipTlsMode, SrtpKeyingMode, SrtpSuitePolicy,
     UnifiedCoordinator,
 };
 #[cfg(feature = "dtls-srtp")]

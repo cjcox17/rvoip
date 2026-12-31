@@ -12941,6 +12941,46 @@ impl UnifiedCoordinator {
         self.dialog_adapter.dialog_identity(session_id).await
     }
 
+    /// Resolve the `Replaces` header (RFC 3891) of an incoming INVITE to
+    /// the call of this endpoint it names. `None` when the request has no
+    /// such header or it names no live call that may be replaced.
+    ///
+    /// [`IncomingCall::replaces`](crate::api::incoming::IncomingCall::replaces)
+    /// calls this with the INVITE it holds. Nothing is replaced here; see
+    /// [`ReplacesRequest`](crate::api::types::ReplacesRequest).
+    pub async fn replaces_for_invite(
+        &self,
+        request: &rvoip_sip_core::Request,
+    ) -> Option<crate::api::types::ReplacesRequest> {
+        use rvoip_sip_dialog::manager::ReplacesMatch;
+
+        let dialog_core = self.dialog_adapter.dialog_api.dialog_manager().core();
+        let ReplacesMatch::Dialog {
+            dialog_id,
+            early,
+            early_only,
+            initiated_locally,
+        } = dialog_core.match_replaces(request)
+        else {
+            return None;
+        };
+        if (early_only && !early) || (early && !initiated_locally) {
+            return None;
+        }
+        let dialog_id: crate::state_table::DialogId = dialog_id.into();
+        let session = self
+            .helpers
+            .state_machine
+            .store
+            .find_by_dialog(&dialog_id)
+            .await?;
+        Some(crate::api::types::ReplacesRequest {
+            replaced_call: session.session_id,
+            early_only,
+            replaced_is_early: early,
+        })
+    }
+
     pub(crate) async fn dialog_identity_exact(
         &self,
         handle: &SessionRegistryHandle,

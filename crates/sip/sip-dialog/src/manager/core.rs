@@ -623,6 +623,31 @@ impl TerminatedByeDeadlineQueue {
     }
 }
 
+/// How the `Replaces` header of an INVITE (RFC 3891) relates to the dialogs
+/// of this UA. See [`DialogManager::match_replaces`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplacesMatch {
+    /// The request has no `Replaces` header.
+    NoHeader,
+    /// More than one header, or one without Call-ID, `to-tag` or `from-tag`.
+    Malformed,
+    /// The header names no dialog of this UA.
+    NoDialog,
+    /// The header names a dialog that has ended.
+    Terminated,
+    /// The header names a live dialog.
+    Dialog {
+        /// The dialog the INVITE asks to replace.
+        dialog_id: DialogId,
+        /// Whether that dialog is still early (not answered).
+        early: bool,
+        /// The header carries `early-only`.
+        early_only: bool,
+        /// Whether this UA sent the INVITE that created that dialog.
+        initiated_locally: bool,
+    },
+}
+
 /// Smallest `merged_invite_guard` size that triggers a sweep of entries
 /// whose transaction is gone.
 const MERGED_INVITE_GUARD_MIN_SWEEP: usize = 1_024;
@@ -2707,9 +2732,8 @@ impl DialogManager {
                 // initial INVITE handling. Same pattern as the REFER arm
                 // below.
                 if request.to().and_then(|to| to.tag()).is_none() {
-                    if let Some(response) = self
-                        .refuse_initial_invite(transaction_id, &request)
-                        .await
+                    if let Some(response) =
+                        self.refuse_initial_invite(transaction_id, &request).await
                     {
                         warn!(
                             "initial INVITE from {} refused with {}",
@@ -2880,18 +2904,27 @@ impl DialogManager {
                 request,
             ));
         }
-        if let Some((call_id, to_tag, from_tag)) = response_builders::replaces_target(request) {
-            let (key1, key2) = crate::manager::utils::DialogUtils::create_bidirectional_keys(
-                &call_id, &to_tag, &from_tag,
-            );
-            let known =
-                self.dialog_lookup.contains_key(&key1) || self.dialog_lookup.contains_key(&key2);
-            if !known {
-                return Some(response_builders::create_response(
-                    request,
-                    StatusCode::CallOrTransactionDoesNotExist,
-                ));
-            }
+        // RFC 3891 section 3. What passes here reaches the application as
+        // an ordinary incoming call that names the dialog it wants to
+        // replace; nothing is replaced unless the application does it.
+        let replaces_refusal = match self.match_replaces(request) {
+            ReplacesMatch::NoHeader => None,
+            ReplacesMatch::Malformed => Some(StatusCode::BadRequest),
+            ReplacesMatch::NoDialog => Some(StatusCode::CallOrTransactionDoesNotExist),
+            ReplacesMatch::Terminated => Some(StatusCode::Decline),
+            ReplacesMatch::Dialog {
+                early, early_only, ..
+            } if early_only && !early => Some(StatusCode::BusyHere),
+            // An early dialog can be replaced only by the UA that started it.
+            ReplacesMatch::Dialog {
+                early,
+                initiated_locally,
+                ..
+            } if early && !initiated_locally => Some(StatusCode::CallOrTransactionDoesNotExist),
+            ReplacesMatch::Dialog { .. } => None,
+        };
+        if let Some(status) = replaces_refusal {
+            return Some(response_builders::create_response(request, status));
         }
         if let Some(dialog_id) = self.find_dialog_for_request(request).await {
             let same_cseq = self
@@ -2925,6 +2958,60 @@ impl DialogManager {
             }
         }
         None
+    }
+
+    /// Resolve the `Replaces` header of an INVITE against the dialogs of
+    /// this UA (RFC 3891 section 3): `to-tag` is compared with the local
+    /// tag and `from-tag` with the remote tag.
+    pub fn match_replaces(&self, request: &Request) -> ReplacesMatch {
+        use crate::manager::utils::DialogUtils;
+        use crate::transaction::utils::response_builders::{parse_replaces, ReplacesParse};
+
+        let header = match parse_replaces(request) {
+            ReplacesParse::Absent => return ReplacesMatch::NoHeader,
+            ReplacesParse::Malformed => return ReplacesMatch::Malformed,
+            ReplacesParse::One(header) => header,
+        };
+        let confirmed_key =
+            DialogUtils::create_lookup_key(&header.call_id, &header.to_tag, &header.from_tag);
+        let early_key = DialogUtils::create_early_lookup_key(&header.call_id, &header.from_tag);
+        let candidates = [
+            self.dialog_lookup
+                .get(&confirmed_key)
+                .map(|entry| entry.value().clone()),
+            self.early_dialog_lookup
+                .get(&early_key)
+                .map(|entry| entry.value().clone()),
+        ];
+        for dialog_id in candidates.into_iter().flatten() {
+            let Some(dialog) = self.dialogs.get(&dialog_id) else {
+                continue;
+            };
+            if dialog.call_id != header.call_id
+                || dialog.local_tag.as_deref() != Some(header.to_tag.as_str())
+                || dialog.remote_tag.as_deref() != Some(header.from_tag.as_str())
+            {
+                continue;
+            }
+            return match &dialog.state {
+                DialogState::Terminated => ReplacesMatch::Terminated,
+                state => ReplacesMatch::Dialog {
+                    dialog_id: dialog_id.clone(),
+                    early: matches!(state, DialogState::Initial | DialogState::Early),
+                    early_only: header.early_only,
+                    initiated_locally: dialog.is_initiator,
+                },
+            };
+        }
+        // A tombstone carries no direction: a dialog that ended with these
+        // identifiers is reported as terminated only for the tag order a
+        // live dialog would have matched or its mirror.
+        let ended =
+            TerminatedByeDialogKey::canonical(&header.call_id, &header.to_tag, &header.from_tag);
+        if self.terminated_bye_lookup.contains_key(&ended) {
+            return ReplacesMatch::Terminated;
+        }
+        ReplacesMatch::NoDialog
     }
 
     /// Record an accepted initial INVITE for merged-request detection.
