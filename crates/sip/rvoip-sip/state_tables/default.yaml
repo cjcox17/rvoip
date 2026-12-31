@@ -2433,6 +2433,33 @@ transitions:
       - type: "SendREFERWithOptions"
     description: "Builder-staged REFER dispatch (UAS)"
 
+  # A held call is ended by the BYE builder exactly as an active one is.
+  - role: "Both"
+    state: "OnHold"
+    event:
+      type: "SendOutboundBye"
+    actions:
+      - type: "SendBYEWithOptions"
+    description: "Builder-staged BYE dispatch while locally held"
+
+  # A held call can be transferred (hold, then REFER, is the usual order)
+  # and still owes NOTIFYs for a REFER it accepted before or during the hold.
+  - role: "Both"
+    state: "OnHold"
+    event:
+      type: "SendOutboundRefer"
+    actions:
+      - type: "SendREFERWithOptions"
+    description: "Builder-staged REFER dispatch while locally held"
+
+  - role: "Both"
+    state: "OnHold"
+    event:
+      type: "SendOutboundNotify"
+    actions:
+      - type: "SendNOTIFYWithOptions"
+    description: "Builder-staged NOTIFY dispatch while locally held"
+
   - role: "UAC"
     state: "Active"
     event:

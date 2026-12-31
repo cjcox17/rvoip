@@ -417,3 +417,71 @@ async fn a_6xx_is_reported_with_its_status_and_the_call_is_not_retried() {
         assert_max_forwards_70(&seen);
     }
 }
+
+/// A held call can still be transferred and can still send NOTIFY: hold,
+/// then REFER, is the ordinary way to transfer a call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refer_and_notify_are_sent_from_a_held_call() {
+    let far = FarEnd::new(Answer::Accept).await;
+    let peer = uac("m7-held").await;
+    let call = peer
+        .invite(format!("sip:far@{}", far.addr))
+        .send()
+        .await
+        .expect("INVITE");
+    far.wait_for("ACK", 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let handle = peer.session(&call);
+    handle.hold().await.expect("hold");
+    far.wait_for("ACK", 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let notify = handle
+        .send_notify("dialog", None, Some("active;expires=60".to_string()))
+        .await;
+    assert!(notify.is_ok(), "NOTIFY on a held call: {notify:?}");
+    far.wait_for("NOTIFY", 1).await;
+    let refer = handle.refer("sip:elsewhere@127.0.0.1:9").send().await;
+    assert!(refer.is_ok(), "REFER on a held call: {refer:?}");
+    far.wait_for("REFER", 1).await;
+    assert_max_forwards_70(&far.seen());
+}
+
+/// A held call can be ended with the BYE builder (the one that carries a
+/// `Reason` header), not only with the plain hangup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_bye_builder_ends_a_held_call() {
+    let far = FarEnd::new(Answer::Accept).await;
+    let peer = uac("m7-held-bye").await;
+    let call = peer
+        .invite(format!("sip:far@{}", far.addr))
+        .send()
+        .await
+        .expect("INVITE");
+    far.wait_for("ACK", 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let handle = peer.session(&call);
+    handle.hold().await.expect("hold");
+    far.wait_for("ACK", 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let bye = handle
+        .bye()
+        .with_sip_reason(rvoip_sip::SipReason::sip(480, "Temporarily Unavailable"))
+        .send()
+        .await;
+    assert!(bye.is_ok(), "BYE builder on a held call: {bye:?}");
+    far.wait_for("BYE", 1).await;
+    let seen = far.seen();
+    let bye = seen
+        .iter()
+        .find(|request| request.starts_with("BYE "))
+        .expect("BYE");
+    assert!(
+        bye.to_ascii_lowercase()
+            .replace(' ', "")
+            .contains("reason:sip;cause=480"),
+        "{bye}"
+    );
+    assert_max_forwards_70(&seen);
+}
