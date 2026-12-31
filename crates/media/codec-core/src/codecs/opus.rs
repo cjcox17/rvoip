@@ -227,6 +227,66 @@ impl OpusCodec {
         Ok(())
     }
 
+    /// Cap the audio bandwidth the encoder codes, from the highest sample
+    /// rate the receiver plays (`maxplaybackrate`, RFC 7587 section 6.1).
+    /// Anything above half that rate would be thrown away by the receiver.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if libopus rejects the update.
+    pub fn set_max_playback_rate(&mut self, hz: u32) -> Result<()> {
+        let bandwidth = match hz {
+            0..=8_000 => opus::Bandwidth::Narrowband,
+            8_001..=12_000 => opus::Bandwidth::Mediumband,
+            12_001..=16_000 => opus::Bandwidth::Wideband,
+            16_001..=24_000 => opus::Bandwidth::Superwideband,
+            _ => opus::Bandwidth::Fullband,
+        };
+        self.encoder
+            .get_mut()
+            .map_err(|_| CodecError::internal_error("Opus encoder lock was poisoned"))?
+            .set_max_bandwidth(bandwidth)
+            .map_err(|error| {
+                CodecError::encoding_failed(format!("libopus bandwidth update failed: {error}"))
+            })
+    }
+
+    /// What the libopus encoder is set to, read back from libopus itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if libopus refuses a query.
+    pub fn encoder_state(&mut self) -> Result<OpusEncoderState> {
+        let encoder = self
+            .encoder
+            .get_mut()
+            .map_err(|_| CodecError::internal_error("Opus encoder lock was poisoned"))?;
+        let query = |error: opus::Error| {
+            CodecError::internal_error(format!("libopus encoder query failed: {error}"))
+        };
+        Ok(OpusEncoderState {
+            force_mono: matches!(
+                encoder.get_force_channels().map_err(query)?,
+                Some(opus::Channels::Mono)
+            ),
+            bitrate: match encoder.get_bitrate().map_err(query)? {
+                opus::Bitrate::Bits(bits) => u32::try_from(bits).ok(),
+                _ => None,
+            },
+            inband_fec: encoder.get_inband_fec().map_err(query)?,
+            packet_loss_perc: u8::try_from(encoder.get_packet_loss_perc().map_err(query)?)
+                .unwrap_or(0),
+            dtx: encoder.get_dtx().map_err(query)?,
+            max_playback_rate: match encoder.get_max_bandwidth().map_err(query)? {
+                opus::Bandwidth::Narrowband => 8_000,
+                opus::Bandwidth::Mediumband => 12_000,
+                opus::Bandwidth::Wideband => 16_000,
+                opus::Bandwidth::Superwideband => 24_000,
+                _ => 48_000,
+            },
+        })
+    }
+
     /// Set complexity level (0-10).
     ///
     /// # Errors
@@ -264,6 +324,34 @@ impl OpusCodec {
             SampleRate::from_hz(self.sample_rate),
         )
     }
+}
+
+/// The settings of a libopus encoder that follow from what the receiver
+/// asked for in its `a=fmtp` (RFC 7587 section 6.1).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpusEncoderState {
+    /// The encoder codes one channel whatever its input.
+    pub force_mono: bool,
+    /// Target bitrate in bits per second; `None` when libopus chooses.
+    pub bitrate: Option<u32>,
+    /// In-band forward error correction is on.
+    pub inband_fec: bool,
+    /// Expected packet loss, in percent, that FEC is sized for.
+    pub packet_loss_perc: u8,
+    /// Discontinuous transmission is on.
+    pub dtx: bool,
+    /// Highest sample rate the coded audio bandwidth corresponds to.
+    pub max_playback_rate: u32,
+}
+
+/// The number of channels an Opus packet is coded with (its TOC byte's
+/// stereo flag), or `None` for an empty packet.
+#[must_use]
+pub fn opus_packet_channels(packet: &[u8]) -> Option<u8> {
+    packet
+        .first()
+        .map(|toc| if toc & 0x04 == 0 { 1 } else { 2 })
 }
 
 fn opus_frame_size(sample_rate: u32, frame_duration_ms: f32) -> Option<usize> {
