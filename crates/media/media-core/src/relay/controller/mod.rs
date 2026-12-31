@@ -1650,6 +1650,9 @@ pub struct MediaSessionController {
     /// `session-core::Config::comfort_noise_enabled` via
     /// [`Self::set_comfort_noise_enabled`].
     pub(super) comfort_noise_enabled: Arc<std::sync::atomic::AtomicBool>,
+    /// Per leg, whether comfort noise (PT 13) was negotiated with the peer;
+    /// see [`Self::set_comfort_noise_negotiated`].
+    pub(super) comfort_noise_legs: Arc<DashMap<DialogId, bool>>,
 
     /// Per-dialog RTP/audio direction. This is the media-core enforcement
     /// point for SIP hold/resume and remote direction changes.
@@ -1789,6 +1792,7 @@ impl MediaSessionController {
             )),
             cn_gate_state: Arc::new(DashMap::with_capacity(capacity_hint)),
             comfort_noise_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            comfort_noise_legs: Arc::new(DashMap::new()),
             media_directions: Arc::new(DashMap::with_capacity(capacity_hint)),
             codec_runtimes: Arc::new(DashMap::with_capacity(capacity_hint)),
             rtp_session_buffer_config,
@@ -1812,6 +1816,9 @@ impl MediaSessionController {
     /// (speech→silence transition / §4.1 refresh). Wired from
     /// `session-core::Config::comfort_noise_enabled` at coordinator
     /// boot via the media adapter.
+    ///
+    /// The switch alone does not send comfort noise to a leg whose peer did
+    /// not negotiate it; see [`Self::set_comfort_noise_negotiated`].
     pub fn set_comfort_noise_enabled(&self, enabled: bool) {
         self.comfort_noise_enabled
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
@@ -1820,6 +1827,28 @@ impl MediaSessionController {
             // re-enabled the gate will rebuild fresh.
             self.cn_gate_state.clear();
         }
+    }
+
+    /// Record whether comfort noise (RFC 3389, payload type 13) was
+    /// negotiated on a leg: both sides listed it in the offer/answer.
+    ///
+    /// With `false`, no PT 13 packet is sent to the leg: the silence gate
+    /// sends its audio, and a bridge drops comfort noise relayed from the
+    /// other leg. A leg this was never called for is governed by
+    /// [`Self::set_comfort_noise_enabled`] and its codec alone.
+    pub fn set_comfort_noise_negotiated(&self, dialog_id: &DialogId, negotiated: bool) {
+        self.comfort_noise_legs
+            .insert(dialog_id.clone(), negotiated);
+        if !negotiated {
+            self.cn_gate_state.remove(dialog_id);
+        }
+    }
+
+    /// What [`Self::set_comfort_noise_negotiated`] recorded for the leg.
+    pub fn comfort_noise_negotiated(&self, dialog_id: &DialogId) -> Option<bool> {
+        self.comfort_noise_legs
+            .get(dialog_id)
+            .map(|negotiated| *negotiated)
     }
 
     /// Register an RTP event callback with the RTP bridge
@@ -2131,6 +2160,7 @@ impl MediaSessionController {
             )),
             cn_gate_state: Arc::new(DashMap::new()),
             comfort_noise_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            comfort_noise_legs: Arc::new(DashMap::new()),
             media_directions: Arc::new(DashMap::new()),
             codec_runtimes: Arc::new(DashMap::new()),
             rtp_session_buffer_config: RtpSessionBufferConfig::default(),
@@ -2807,6 +2837,7 @@ impl MediaSessionController {
         self.audio_frame_callbacks.remove(dialog_id);
         self.dtmf_callbacks.remove(dialog_id);
         self.telephone_events.remove(dialog_id);
+        self.comfort_noise_legs.remove(dialog_id);
         self.cn_gate_state.remove(dialog_id);
         self.codec_runtimes.remove(dialog_id);
         self.dtls_status.remove(dialog_id);

@@ -1094,12 +1094,13 @@ impl MediaSessionController {
         // audio normally, suppress it (a recent CN packet already
         // covers this silence run), or emit one PT 13 CN packet now
         // and then suppress.
-        if crate::relay::controller::cn_gate::supports_rfc3389_comfort_noise(
+        if crate::relay::controller::cn_gate::leg_takes_comfort_noise(
+            self.comfort_noise_enabled
+                .load(std::sync::atomic::Ordering::Relaxed),
+            &self.comfort_noise_legs,
+            dialog_id,
             &codec_runtime.format.name,
-        ) && self
-            .comfort_noise_enabled
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        ) {
             // Build (or retrieve) the per-dialog gate. The gate's
             // CnTransmitter shares this dialog's RtpSession arc so PT
             // 13 packets ride the existing SSRC + timestamp cursor.

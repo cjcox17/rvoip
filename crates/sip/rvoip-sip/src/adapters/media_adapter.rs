@@ -1169,6 +1169,17 @@ fn answered_telephone_event(
     select_telephone_event(answer, &kept, audio_clock_rate)
 }
 
+/// Whether the audio section lists comfort noise: static payload type 13,
+/// not remapped to something else.
+fn audio_lists_comfort_noise(session: &SdpSession) -> bool {
+    session
+        .media_descriptions
+        .iter()
+        .find(|media| media.media.eq_ignore_ascii_case("audio"))
+        .is_some_and(|media| media.formats.iter().any(|format| format == "13"))
+        && sdp_payload_codec_available(session, 13)
+}
+
 fn exact_initial_uac_offer(session: &SessionState) -> Option<&str> {
     session
         .initial_invite_offer_sdp
@@ -1310,6 +1321,9 @@ struct StagedMediaNegotiation {
     /// M5: the RFC 4733 telephone-event mapping both sides agreed, or
     /// `None` when the exchange agreed none.
     telephone_event: Option<rvoip_rtp_core::transport::TelephoneEventFormat>,
+    /// Whether comfort noise (RFC 3389, payload type 13) is in both the
+    /// offer and the answer. Without it no PT 13 packet is sent to the peer.
+    comfort_noise: bool,
     #[cfg(feature = "dtls-srtp")]
     dtls: Option<StagedDtlsHandshake>,
     /// What the session's ICE runtime does when this exchange commits.
@@ -1418,6 +1432,7 @@ struct PreparedLowerMediaNegotiation {
     previous_config: MediaConfig,
     /// The telephone-event mapping before this exchange, for a rollback.
     previous_telephone_event: Option<Option<rvoip_rtp_core::transport::TelephoneEventFormat>>,
+    previous_comfort_noise: Option<bool>,
     srtp_rollback: Option<rvoip_rtp_core::transport::SrtpContextRollback>,
     stable_local_direction: crate::types::MediaDirection,
 }
@@ -3589,6 +3604,8 @@ impl MediaAdapter {
         );
 
         // Event publishing will be handled by SessionCrossCrateEventHandler
+                comfort_noise: audio_lists_comfort_noise(&parsed_offer)
+                    && audio_lists_comfort_noise(&parsed_answer),
 
         Ok(config)
     }
@@ -4080,6 +4097,7 @@ impl MediaAdapter {
             );
             return Ok((sdp_answer, config));
         }
+                    comfort_noise: false,
 
         let signaling_only_port = self.signaling_only_local_port();
         let local_port = match signaling_only_port {
@@ -4379,6 +4397,8 @@ impl MediaAdapter {
         );
 
         // Event publishing will be handled by SessionCrossCrateEventHandler
+                comfort_noise: audio_lists_comfort_noise(&parsed_offer)
+                    && formats.iter().any(|format| format == "13"),
 
         // Media flow is already represented by MediaStreamStarted above
 
@@ -4776,6 +4796,7 @@ impl MediaAdapter {
                 &dialog_id,
                 &staged.config,
                 staged.rtcp_mux,
+            previous_comfort_noise: self.controller.comfort_noise_negotiated(&dialog_id),
                 staged.rtcp_xr,
                 staged.remote_rtcp_addr,
             )
@@ -4809,6 +4830,9 @@ impl MediaAdapter {
                 }
             }
 
+            // Comfort noise goes only to a peer that listed it.
+            self.controller
+                .set_comfort_noise_negotiated(&dialog_id, staged.comfort_noise);
             #[cfg(test)]
             if lower.srtp_rollback.is_some()
                 && self
@@ -5137,6 +5161,10 @@ impl MediaAdapter {
             .set_media_direction(&dialog_id, stable_direction)
             .await
             .is_err()
+        if let Some(previous) = lower.previous_comfort_noise {
+            self.controller
+                .set_comfort_noise_negotiated(&dialog_id, previous);
+        }
         {
             rollback_failures.push("direction");
         }
@@ -9671,6 +9699,54 @@ m=audio 40000 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n";
             .await
             .expect("opus offer");
         assert!(
+    /// Item 8c: comfort noise is sent to a leg only when the peer listed
+    /// payload type 13 and this endpoint answered it. The local switch
+    /// alone does not make a leg take it.
+    #[tokio::test]
+    async fn low8c_comfort_noise_is_negotiated_per_leg() {
+        let with_noise = m5_offer(
+            &["0", "13", "101"],
+            &[
+                ("0", "PCMU/8000"),
+                ("13", "CN/8000"),
+                ("101", "telephone-event/8000"),
+            ],
+        );
+        let without = m5_offer(
+            &["0", "101"],
+            &[("0", "PCMU/8000"), ("101", "telephone-event/8000")],
+        );
+        // (comfort noise switched on locally, the peer's offer, negotiated)
+        for (index, (enabled, offer, expected)) in [
+            (true, &with_noise, true),
+            (true, &without, false),
+            (false, &with_noise, false),
+            (false, &without, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut adapter, controller, session_id) =
+                s8_leg(&format!("low8c-{index}"), 39_600 + 200 * index as u16).await;
+            adapter.set_comfort_noise(enabled);
+            let (answer, _) = adapter
+                .negotiate_sdp_as_uas(&session_id, offer)
+                .await
+                .expect("answer");
+            assert_eq!(
+                answer.contains(" 13") && answer.contains("a=rtpmap:13 CN/8000"),
+                expected,
+                "enabled={enabled}: {answer}"
+            );
+            let dialog = adapter.current_media(&session_id).expect("media").dialog_id;
+            assert_eq!(
+                controller.comfort_noise_negotiated(&dialog),
+                Some(expected),
+                "enabled={enabled}: {answer}"
+            );
+        }
+    }
+
             answer.contains("a=ptime:20"),
             "answer without ptime: {answer}"
         );
@@ -12985,6 +13061,7 @@ a=rtpmap:101 telephone-event/8000\r\n";
                 rid_extension_id: None,
                 mid_extension_id: None,
                 local_ssrc: Some(ssrc),
+            comfort_noise: false,
                 remote_ssrcs: Vec::new(),
                 content: None,
             }]
@@ -13184,6 +13261,7 @@ a=rtpmap:101 telephone-event/8000\r\n";
         working.lifecycle_handle = Some(generation_b.clone());
         adapter
             .finalize_prepared_media_negotiation_lane_owned(&mut working, prepared)
+            comfort_noise: false,
             .await
             .expect_err("stale prepared authority must fail closed");
 
@@ -13293,6 +13371,7 @@ a=rtpmap:101 telephone-event/8000\r\n";
         assert_eq!(working.media_security, None);
 
         let after = controller
+                comfort_noise: false,
             .get_session_info(&dialog_id)
             .await
             .expect("restored lower media");
@@ -13497,6 +13576,7 @@ a=rtpmap:101 telephone-event/8000\r\n";
                 if detail.contains("media was quarantined") && detail.contains("injected")
         ));
         assert_eq!(working.media_session_id, None);
+                comfort_noise: false,
         assert!(!working.media_session_ready);
         assert_eq!(working.media_security, None);
         assert!(

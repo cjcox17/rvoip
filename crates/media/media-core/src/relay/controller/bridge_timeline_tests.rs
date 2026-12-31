@@ -608,3 +608,198 @@ async fn relayed_audio_keeps_the_sources_sequence_gaps_and_order() {
         "relayed sequence numbers"
     );
 }
+
+const PCMA_FRAME: usize = FRAME as usize;
+const COMFORT_NOISE: u8 = 13;
+
+/// A far party with silence suppression: `speech` frames of audio, one
+/// RFC 3389 comfort-noise packet at the start of a 200 ms pause, then
+/// `speech` frames again (marker on the first, as a talkspurt starts).
+async fn speech_pause_speech(far: &mut Far, leg: &Leg, speech: u32) {
+    far.send(leg, speech, &[]).await;
+    let noise = RtpPacket::new_with_payload(
+        COMFORT_NOISE,
+        far.sequence,
+        far.timestamp,
+        far.ssrc,
+        Bytes::from_static(&[60]),
+    );
+    leg.peer
+        .send_to(&noise.serialize().unwrap(), ("127.0.0.1", leg.port))
+        .await
+        .unwrap();
+    far.sequence = far.sequence.wrapping_add(1);
+    far.timestamp = far.timestamp.wrapping_add(10 * FRAME);
+    tokio::time::sleep(10 * PACE).await;
+    far.send(leg, speech, &[]).await;
+}
+
+/// Item 8c: comfort noise received on one leg of a bridge reaches the other
+/// leg only where that leg negotiated it and the controller sends comfort
+/// noise at all. Otherwise the relayed stream pauses (silence at the far
+/// end): no PT 13 packet, nothing decoded from the noise byte, and on the
+/// pass-through relay no hole in the sequence numbers.
+#[tokio::test]
+async fn comfort_noise_is_relayed_only_to_a_leg_that_negotiated_it() {
+    // (destination codec, controller sends CN, what the leg negotiated,
+    //  expect PT 13 on the wire)
+    let cases: [(&str, bool, Option<bool>, bool); 8] = [
+        // Transcoding bridge (PCMU -> PCMA).
+        ("PCMA", false, None, false),
+        ("PCMA", true, Some(false), false),
+        ("PCMA", true, Some(true), true),
+        ("PCMA", true, None, true),
+        // Pass-through relay (PCMU -> PCMU).
+        ("PCMU", false, None, false),
+        ("PCMU", true, Some(false), false),
+        ("PCMU", true, Some(true), true),
+        ("PCMU", true, None, true),
+    ];
+    for (index, (codec, enabled, negotiated, expect_noise)) in cases.into_iter().enumerate() {
+        let case = format!("{codec} enabled={enabled} negotiated={negotiated:?}");
+        let controller = MediaSessionController::new();
+        controller.set_comfort_noise_enabled(enabled);
+        let observed = leg(&controller, &format!("cn-observed-{index}"), codec).await;
+        let far = leg(&controller, &format!("cn-far-{index}"), "PCMU").await;
+        if let Some(negotiated) = negotiated {
+            controller.set_comfort_noise_negotiated(&observed.id, negotiated);
+        }
+        let audio = if codec == "PCMA" { PCMA } else { PCMU };
+        let observer = observe(&observed, &[PCMU, PCMA, COMFORT_NOISE]);
+        let mode = if codec == "PCMA" {
+            BridgeMode::Transcode
+        } else {
+            BridgeMode::Relay
+        };
+        let bridge = controller
+            .bridge_sessions_with_mode(far.id.clone(), observed.id.clone(), mode)
+            .await
+            .unwrap();
+        let mut a = Far {
+            ssrc: 0xC0C0_0013,
+            sequence: 700,
+            timestamp: 1_000_000,
+            pt: PCMU,
+            fill: FAR_A,
+        };
+        speech_pause_speech(&mut a, &far, 6).await;
+        let packets = finish(observer).await;
+        drop(bridge);
+
+        let noise = packets
+            .iter()
+            .filter(|p| p.header.payload_type == COMFORT_NOISE)
+            .count();
+        assert_eq!(
+            noise,
+            usize::from(expect_noise),
+            "{case}: comfort-noise packets sent: {:?}",
+            summary(&packets)
+        );
+        let speech: Vec<&RtpPacket> = packets
+            .iter()
+            .filter(|p| p.header.payload_type == audio)
+            .collect();
+        assert!(
+            packets
+                .iter()
+                .all(|p| p.header.payload_type == audio || p.header.payload_type == COMFORT_NOISE),
+            "{case}: {:?}",
+            summary(&packets)
+        );
+        // The noise byte was not decoded into audio: what leaves is the
+        // twelve speech frames, each a whole 20 ms frame.
+        assert!(
+            (11..=12).contains(&speech.len()),
+            "{case}: {} audio packets: {:?}",
+            speech.len(),
+            summary(&packets)
+        );
+        assert!(
+            speech.iter().all(|p| p.payload.len() == PCMA_FRAME),
+            "{case}"
+        );
+        // The pause is a pause: the timestamps step over it once.
+        let pauses = speech
+            .windows(2)
+            .filter(|pair| {
+                pair[1]
+                    .header
+                    .timestamp
+                    .wrapping_sub(pair[0].header.timestamp)
+                    > 4 * FRAME
+            })
+            .count();
+        assert_eq!(pauses, 1, "{case}: {:?}", summary(&packets));
+        if codec == "PCMU" && !expect_noise {
+            // The dropped packet used a source sequence number; the relay
+            // stepped over it rather than report a loss.
+            for pair in packets.windows(2) {
+                assert_eq!(
+                    pair[1].header.sequence_number,
+                    pair[0].header.sequence_number.wrapping_add(1),
+                    "{case}: {:?}",
+                    summary(&packets)
+                );
+            }
+        }
+    }
+}
+
+/// Item 8c: the controller's own silence gate sends comfort noise only to
+/// a leg that negotiated it. On a leg that did not, silence is sent as
+/// audio.
+#[tokio::test]
+async fn the_silence_gate_sends_no_comfort_noise_to_a_leg_that_did_not_negotiate_it() {
+    for (index, (negotiated, expect_noise)) in
+        [(Some(false), false), (Some(true), true), (None, true)]
+            .into_iter()
+            .enumerate()
+    {
+        let controller = MediaSessionController::new();
+        controller.set_comfort_noise_enabled(true);
+        let observed = leg(&controller, &format!("cn-gate-{index}"), "PCMU").await;
+        if let Some(negotiated) = negotiated {
+            controller.set_comfort_noise_negotiated(&observed.id, negotiated);
+        }
+        let observer = observe(&observed, &[PCMU, COMFORT_NOISE]);
+        // Speech, then digital silence.
+        app_audio(&controller, &observed, 4_000, 5).await;
+        for i in 0..25u32 {
+            let frame = AudioFrame::new(vec![0; FRAME as usize], 8_000, 1, 4_000 + (5 + i) * FRAME);
+            controller
+                .encode_and_send_audio(&observed.id, frame)
+                .await
+                .unwrap();
+            tokio::time::sleep(PACE).await;
+        }
+        let packets = finish(observer).await;
+        let noise = packets
+            .iter()
+            .filter(|p| p.header.payload_type == COMFORT_NOISE)
+            .count();
+        let audio = packets
+            .iter()
+            .filter(|p| p.header.payload_type == PCMU)
+            .count();
+        if expect_noise {
+            assert!(
+                noise >= 1,
+                "negotiated={negotiated:?}: {:?}",
+                summary(&packets)
+            );
+            assert!(
+                audio < 30,
+                "negotiated={negotiated:?}: silence was sent as audio"
+            );
+        } else {
+            assert_eq!(
+                noise,
+                0,
+                "negotiated={negotiated:?}: {:?}",
+                summary(&packets)
+            );
+            assert_eq!(audio, 30, "negotiated={negotiated:?}: audio was withheld");
+        }
+    }
+}

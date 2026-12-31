@@ -399,6 +399,7 @@ impl MediaSessionController {
                         b_send_handle,
                         Arc::clone(&self.codec_runtimes),
                         Arc::clone(&self.comfort_noise_enabled),
+                        Arc::clone(&self.comfort_noise_legs),
                         cancel.clone(),
                     ),
                 ));
@@ -412,6 +413,7 @@ impl MediaSessionController {
                         a_send_handle,
                         Arc::clone(&self.codec_runtimes),
                         Arc::clone(&self.comfort_noise_enabled),
+                        Arc::clone(&self.comfort_noise_legs),
                         cancel.clone(),
                     ),
                 ));
@@ -431,6 +433,8 @@ impl MediaSessionController {
                         b_send_handle,
                         b_session_arc.clone(),
                         Arc::clone(&self.codec_runtimes),
+                        Arc::clone(&self.comfort_noise_enabled),
+                        Arc::clone(&self.comfort_noise_legs),
                         cancel.clone(),
                     ),
                 ));
@@ -443,6 +447,8 @@ impl MediaSessionController {
                         a_send_handle,
                         a_session_arc.clone(),
                         Arc::clone(&self.codec_runtimes),
+                        Arc::clone(&self.comfort_noise_enabled),
+                        Arc::clone(&self.comfort_noise_legs),
                         cancel.clone(),
                     ),
                 ));
@@ -774,6 +780,7 @@ async fn forward_rtp(
     dst_send_handle: Option<rvoip_rtp_core::RtpSendHandle>,
     codec_runtimes: Arc<DashMap<DialogId, Arc<super::codec_runtime::DialogCodecRuntime>>>,
     comfort_noise_enabled: Arc<AtomicBool>,
+    comfort_noise_legs: Arc<DashMap<DialogId, bool>>,
     cancel: Arc<AtomicBool>,
 ) {
     debug!("🔗 bridge forwarder started: {} -> {}", src, dst);
@@ -794,6 +801,7 @@ async fn forward_rtp(
                     &dst,
                     &codec_runtimes,
                     comfort_noise_enabled.load(Ordering::Relaxed),
+                    &comfort_noise_legs,
                 ) else {
                     debug!(
                         "bridge forward {}->{} dropped PT {} the destination did not negotiate",
@@ -888,8 +896,8 @@ async fn skip_relayed_sequence(
 /// Each leg numbers its payloads as it negotiated them: a dynamic codec such
 /// as Opus may be 111 on one leg and 96 on the other. So the source leg's
 /// audio payload type becomes the destination leg's. Comfort noise (static
-/// PT 13) passes only where this controller sends comfort noise itself and
-/// the destination codec carries it. Anything else, a stray telephone-event
+/// PT 13) passes only where this controller sends comfort noise itself, the
+/// destination codec carries it and the destination leg negotiated it. Anything else, a stray telephone-event
 /// payload type included, has no meaning the destination agreed to and is
 /// dropped rather than forwarded unmapped.
 fn relay_payload_type(
@@ -898,6 +906,7 @@ fn relay_payload_type(
     dst: &DialogId,
     codec_runtimes: &DashMap<DialogId, Arc<super::codec_runtime::DialogCodecRuntime>>,
     comfort_noise_enabled: bool,
+    comfort_noise_legs: &DashMap<DialogId, bool>,
 ) -> Option<u8> {
     let format = |id: &DialogId| {
         codec_runtimes
@@ -910,8 +919,12 @@ fn relay_payload_type(
     }
     match payload_type {
         COMFORT_NOISE_PAYLOAD_TYPE
-            if comfort_noise_enabled
-                && super::cn_gate::supports_rfc3389_comfort_noise(&destination.name) =>
+            if super::cn_gate::leg_takes_comfort_noise(
+                comfort_noise_enabled,
+                comfort_noise_legs,
+                dst,
+                &destination.name,
+            ) =>
         {
             Some(COMFORT_NOISE_PAYLOAD_TYPE)
         }
@@ -981,6 +994,8 @@ async fn forward_rtp_transcode(
     dst_send_handle: Option<RtpSendHandle>,
     dst_session: Arc<Mutex<RtpSession>>,
     codec_runtimes: Arc<DashMap<DialogId, Arc<super::codec_runtime::DialogCodecRuntime>>>,
+    comfort_noise_enabled: Arc<AtomicBool>,
+    comfort_noise_legs: Arc<DashMap<DialogId, bool>>,
     cancel: Arc<AtomicBool>,
 ) {
     let mut converter = FormatConverter::new();
@@ -996,10 +1011,24 @@ async fn forward_rtp_transcode(
             TranscodeInput::Audio(frame) => frame,
             TranscodeInput::Auxiliary(packet) => {
                 let h = packet.header;
-                if codec_runtimes
-                    .get(&dst)
-                    .is_none_or(|r| r.format.payload_type == h.payload_type)
-                {
+                // The only auxiliary packet is comfort noise. It reaches
+                // the destination under the rule the pass-through relay
+                // applies: this controller sends comfort noise, the
+                // destination codec carries it and the destination leg
+                // negotiated it. Otherwise the stream just pauses, which
+                // the far end plays as silence; a PT 13 packet it never
+                // agreed to is not sent.
+                let allowed = h.payload_type == COMFORT_NOISE_PAYLOAD_TYPE
+                    && codec_runtimes.get(&dst).is_some_and(|runtime| {
+                        runtime.format.payload_type != h.payload_type
+                            && super::cn_gate::leg_takes_comfort_noise(
+                                comfort_noise_enabled.load(Ordering::Relaxed),
+                                &comfort_noise_legs,
+                                &dst,
+                                &runtime.format.name,
+                            )
+                    });
+                if !allowed {
                     continue;
                 }
                 let source = origin.with_stream(h.ssrc.max(1));
